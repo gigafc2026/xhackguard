@@ -1,0 +1,14 @@
+{
+  "app_name": "XHackGuard",
+  "version": "1.0.0",
+  "plugin_dirs": [],
+  "exclude_dirs": [
+    ".git", ".svn", ".hg", "node_modules", "vendor", "dist", "build",
+    "__pycache__", ".venv", "venv", ".idea", ".vscode"
+  ],
+  "max_files": 20000,
+  "max_file_bytes": 2097152,
+  "plugin_timeout_seconds": 180,
+  "default_min_severity": "info",
+  "open_html_when_finished": false
+}

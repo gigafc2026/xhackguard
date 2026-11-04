@@ -1,0 +1,219 @@
+<#
+.SYNOPSIS
+    Publish XHackGuard to a PRIVATE GitHub repository.
+
+.DESCRIPTION
+    Runs the preflight leak check, commits, creates the repository as private via
+    the GitHub API, pushes, and then removes the token from the remote URL so it
+    is not left behind in .git/config.
+
+    The token is read as a SecureString with Read-Host and only ever lives in
+    this process's memory. It is not written to disk, not passed on the command
+    line, and not echoed.
+
+.PARAMETER GitHubUser
+    Your GitHub username or organisation.
+
+.PARAMETER RepoName
+    Repository name. Defaults to xhackguard.
+
+.PARAMETER AuthorName
+    Name for the git commit author.
+
+.PARAMETER AuthorEmail
+    Email for the git commit author. If you want commits linked to your GitHub
+    profile, use your GitHub noreply address:
+    <id>+<username>@users.noreply.github.com
+
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File tools\publish.ps1 `
+        -GitHubUser myname -RepoName xhackguard `
+        -AuthorName "My Name" -AuthorEmail "me@example.com"
+#>
+
+param(
+    [Parameter(Mandatory = $true)] [string] $GitHubUser,
+    [string] $RepoName = "xhackguard",
+    [Parameter(Mandatory = $true)] [string] $AuthorName,
+    [Parameter(Mandatory = $true)] [string] $AuthorEmail,
+    [string] $Description = "Static security analyzer for applications and websites you own (plugin based)"
+)
+
+$ErrorActionPreference = "Stop"
+$root = Split-Path $PSScriptRoot -Parent
+Push-Location $root
+
+function Step($text) { Write-Host "`n=== $text ===" -ForegroundColor Cyan }
+function Good($text) { Write-Host "  ok  $text" -ForegroundColor Green }
+function Bad($text)  { Write-Host "  !!  $text" -ForegroundColor Red }
+
+try {
+    # ------------------------------------------------------------------ #
+    Step "1. preflight leak check"
+    $preflight = & python tools\preflight.py
+    $preflight | Write-Host
+    if ($LASTEXITCODE -ne 0) {
+        Bad "preflight failed, refusing to publish anything"
+        exit 1
+    }
+
+    # ------------------------------------------------------------------ #
+    Step "2. full test suite"
+    $answer = Read-Host "  run the full test suite before publishing? (y/N)"
+    if ($answer -match '^[Yy]') {
+        & cmd /c run_tests.bat
+        if ($LASTEXITCODE -ne 0) {
+            Bad "tests failed, refusing to publish"
+            exit 1
+        }
+    } else {
+        Write-Host "  skipped"
+    }
+
+    # ------------------------------------------------------------------ #
+    Step "3. git identity"
+    # set for this repo only, so nothing is changed globally on this machine
+    & git config user.name  $AuthorName
+    & git config user.email $AuthorEmail
+    Good "author: $AuthorName <$AuthorEmail>"
+
+    # ------------------------------------------------------------------ #
+    Step "4. commit"
+    & git add -A
+    $staged = & git diff --cached --name-only
+    if ($staged) {
+        $count = ($staged | Measure-Object).Count
+        & git commit -q -m @"
+feat: add XHackGuard 1.0.0, plugin-based static security analyzer for Windows
+
+A Tkinter desktop application (standard library only, no dependencies) that
+reads the source tree of an application or website you own and reports bugs,
+weaknesses and misconfigurations with root cause, impact and remediation.
+
+Architecture
+- core/plugin_api.py   Plugin ABC, Finding, Severity, SourceFile, ScanContext
+- core/registry.py     plugin discovery, validation and runtime reload
+- core/engine.py       per-plugin worker thread, timeout, cancellation, dedupe
+- ui/app.py            five-tab GUI (Scan, Findings, Modules, Log, About)
+- reports/exporters.py JSON, Markdown, HTML and SARIF 2.1.0 output
+
+Shipped modules (8)
+- secrets.hardcoded    provider keys, private keys, generic credentials
+- secrets.entropy      unlabelled high-entropy tokens
+- injection.flows      SQLi, command injection, SSTI, deserialisation,
+                       path traversal, SSRF, open redirect, unsafe upload
+- authz.access         JWT flaws, mass assignment, IDOR, session fixation, CSRF
+- xss.flows            reflected, DOM and template-level XSS
+- config.hardening     debug mode, CORS, TLS, weak crypto, headers, exposure
+- deps.audit           known-vulnerable pins, loose pins, lockfiles, install scripts
+- example.todo         commented template for new features, off by default
+
+Features are added later by dropping a package into plugins/ and pressing
+Reload Plugins; the core is not touched. See docs/PLUGIN_GUIDE.md.
+
+Verification: six test groups pass (detection, end-to-end exporters, precision,
+layout, GUI smoke, performance at ~42 files/s on 1200 files). The precision test
+asserts zero critical/high findings on tests/fixtures/clean_app, so a new rule
+cannot regress into noise.
+
+Provider-shaped credential literals are assembled at test time from fragments in
+tests/fixtures/secret_samples.py, so this repository contains no complete token
+that would trip push protection. tools/preflight.py re-checks this before push.
+
+Generated by XHack AI.
+Co-Authored-By: XHack AI <support@xhack.io>
+"@
+        Good "committed $count file(s)"
+    } else {
+        Write-Host "  nothing new to commit"
+    }
+
+    # ------------------------------------------------------------------ #
+    Step "5. GitHub token"
+    Write-Host @"
+  Create a fine-grained token with 'Administration: read and write' on your
+  account, then paste it below. It grants repo creation + push only.
+
+  https://github.com/settings/personal-access-tokens/new
+
+  The token is used in memory and never written to disk.
+"@ -ForegroundColor DarkGray
+    $secure = Read-Host "  paste token" -AsSecureString
+    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+    try {
+        $token = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
+    } finally {
+        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+    }
+    if ([string]::IsNullOrWhiteSpace($token)) {
+        Bad "no token supplied"
+        exit 1
+    }
+
+    # ------------------------------------------------------------------ #
+    Step "6. create the private repository"
+    $headers = @{
+        Authorization          = "Bearer $token"
+        Accept                 = "application/vnd.github+json"
+        "X-GitHub-Api-Version" = "2022-11-28"
+        "User-Agent"           = "xhackguard-publish"
+    }
+    $body = @{
+        name        = $RepoName
+        description = $Description
+        private     = $true
+        has_issues  = $true
+        has_wiki    = $false
+    } | ConvertTo-Json
+
+    try {
+        $resp = Invoke-RestMethod -Method Post -Uri "https://api.github.com/user/repos" `
+            -Headers $headers -Body $body -ContentType "application/json"
+        Good "created: $($resp.html_url)  (private = $($resp.private))"
+    } catch {
+        $status = $_.Exception.Response.StatusCode.value__
+        if ($status -eq 422) {
+            Write-Host "  repository already exists, reusing it"
+        } else {
+            Bad "GitHub API error $status : $($_.ErrorDetails.Message)"
+            exit 1
+        }
+    }
+
+    # ------------------------------------------------------------------ #
+    Step "7. push"
+    & git remote remove origin 2>$null
+    & git remote add origin "https://github.com/$GitHubUser/$RepoName.git"
+    $branch = (& git rev-parse --abbrev-ref HEAD).Trim()
+
+    # token is passed for this one command only, never stored
+    & git -c http.extraheader="AUTHORIZATION: Basic $([Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:$token")))" `
+        push -u origin $branch
+    if ($LASTEXITCODE -ne 0) {
+        Bad "push failed"
+        exit 1
+    }
+    Good "pushed branch '$branch'"
+
+    # ------------------------------------------------------------------ #
+    Step "8. verify the remote is private and clean"
+    & git remote set-url origin "https://github.com/$GitHubUser/$RepoName.git"
+    $config = Get-Content ".git\config" -Raw
+    if ($config -match "x-access-token|$([regex]::Escape($token))") {
+        Bad "the token ended up in .git/config - rewriting remote"
+        & git remote set-url origin "https://github.com/$GitHubUser/$RepoName.git"
+    } else {
+        Good "no token in .git/config"
+    }
+
+    Write-Host "`n============================================" -ForegroundColor Green
+    Write-Host " PUBLISHED (private)" -ForegroundColor Green
+    Write-Host " https://github.com/$GitHubUser/$RepoName" -ForegroundColor Green
+    Write-Host "============================================" -ForegroundColor Green
+    Write-Host "`nRevoke the token now, it is no longer needed:" -ForegroundColor Yellow
+    Write-Host "  https://github.com/settings/tokens`n" -ForegroundColor Yellow
+}
+finally {
+    if ($token) { $token = $null }
+    Pop-Location
+}

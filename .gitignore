@@ -1,0 +1,17 @@
+# XHackGuard runtime and build artefacts
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+tests/_out/
+reports_out/
+build/
+dist/
+*.spec
+.venv/
+venv/
+
+# never commit scanned targets or exported client reports
+scans/
+*.sarif
+xhackguard-report-*

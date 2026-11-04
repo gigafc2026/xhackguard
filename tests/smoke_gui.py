@@ -1,0 +1,99 @@
+"""
+GUI smoke test - builds the full window, exercises the widget tree, and tears
+it down. Run with:  python tests/smoke_gui.py
+
+This catches the two things that break a Tkinter app in practice: a bad style
+name (raises TclError at build time) and a callback that touches a widget from
+the worker thread.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+BASE = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(BASE))
+
+from tkinter import Tk
+
+from ui.app import XHackGuardApp
+
+
+def main() -> int:
+    root = Tk()
+    root.withdraw()  # don't flash a window during the test
+    app = XHackGuardApp(root)
+    root.update_idletasks()
+    root.update()
+
+    problems = []
+
+    # --- modules loaded ------------------------------------------------- #
+    n = len(app.registry.records)
+    print(f"modules discovered : {n}")
+    if n < 8:
+        problems.append(f"expected at least 8 modules, got {n}")
+
+    for err in app.registry.load_errors:
+        problems.append("plugin load error: " + err.splitlines()[0])
+
+    # --- widget tree ---------------------------------------------------- #
+    for name, widget in (
+        ("plugin checklist", app.plugin_frame),
+        ("findings tree", app.tree),
+        ("modules tree", app.mod_tree),
+        ("log text", app.log_text),
+        ("target entry", app.entry_target),
+    ):
+        if not widget.winfo_exists():
+            problems.append(f"{name} was not built")
+
+    rows = len(app.plugin_vars)
+    print(f"plugin checkboxes  : {rows}")
+    if rows != n:
+        problems.append(f"checkbox count {rows} != module count {n}")
+
+    mod_rows = len(app.mod_tree.get_children())
+    print(f"module table rows  : {mod_rows}")
+    if mod_rows < n:
+        problems.append("module table is missing rows")
+
+    # --- tabs ----------------------------------------------------------- #
+    tabs = [app.nb.tab(i, "text").strip() for i in range(app.nb.index("end"))]
+    print(f"tabs               : {tabs}")
+    for wanted in ("Scan", "Findings", "Modules", "Log", "About"):
+        if wanted not in tabs:
+            problems.append(f"missing tab: {wanted}")
+
+    # --- interaction smoke ---------------------------------------------- #
+    app._set_all_plugins(False)
+    if any(v.get() for v in app.plugin_vars.values()):
+        problems.append("'None' button did not clear the plugin selection")
+    app._set_all_plugins(True)
+    # the example plugin ships off by default and must stay off
+    off = [pid for pid, v in app.plugin_vars.items() if not v.get()]
+    if off and set(off) - {"example.todo"}:
+        problems.append(f"unexpected unresolved plugins: {off}")
+
+    app._log("smoke test line")
+    if "smoke test line" not in app.log_text.get("1.0", "end"):
+        problems.append("log view did not receive the message")
+
+    # an empty report must not crash the findings view
+    app.refresh_findings()
+
+    root.destroy()
+
+    print()
+    if problems:
+        for p in problems:
+            print("FAIL: " + p)
+        print("GUI SMOKE TEST FAILED")
+        return 1
+    print("GUI SMOKE TEST PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
