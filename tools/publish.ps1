@@ -3,13 +3,15 @@
     Publish XHackGuard to a PRIVATE GitHub repository.
 
 .DESCRIPTION
-    Runs the preflight leak check, commits, creates the repository as private via
-    the GitHub API, pushes, and then removes the token from the remote URL so it
-    is not left behind in .git/config.
+    Runs the leak preflight, optionally the test suite, commits, creates the
+    repository as PRIVATE via the GitHub API, verifies it really is private,
+    pushes, then makes sure the token was not persisted anywhere in .git.
 
-    The token is read as a SecureString with Read-Host and only ever lives in
-    this process's memory. It is not written to disk, not passed on the command
-    line, and not echoed.
+    Token handling: read with Read-Host -AsSecureString, or taken from the
+    GITHUB_TOKEN environment variable. It is passed to git as a one-shot
+    http.extraheader, never written into .git/config and never printed.
+
+    Works on Windows PowerShell 5.1 and PowerShell 7.
 
 .PARAMETER GitHubUser
     Your GitHub username or organisation.
@@ -21,14 +23,15 @@
     Name for the git commit author.
 
 .PARAMETER AuthorEmail
-    Email for the git commit author. If you want commits linked to your GitHub
-    profile, use your GitHub noreply address:
-    <id>+<username>@users.noreply.github.com
+    Email for the git commit author. To link commits to your GitHub profile use
+    the noreply address from GitHub > Settings > Emails:
+        <id>+<username>@users.noreply.github.com
 
 .EXAMPLE
+    cd C:\Users\info\XHackGuard
     powershell -ExecutionPolicy Bypass -File tools\publish.ps1 `
-        -GitHubUser myname -RepoName xhackguard `
-        -AuthorName "My Name" -AuthorEmail "me@example.com"
+        -GitHubUser gigafc2026 -AuthorName "Giga FC" `
+        -AuthorEmail "12345+gigafc2026@users.noreply.github.com"
 #>
 
 param(
@@ -36,54 +39,88 @@ param(
     [string] $RepoName = "xhackguard",
     [Parameter(Mandatory = $true)] [string] $AuthorName,
     [Parameter(Mandatory = $true)] [string] $AuthorEmail,
-    [string] $Description = "Static security analyzer for applications and websites you own (plugin based)"
+    [string] $Description = "Static security analyzer for applications and websites you own (plugin based)",
+    [switch] $SkipTests,
+    [switch] $CreateOnly
 )
 
-$ErrorActionPreference = "Stop"
+# Native commands legitimately write to stderr; with "Stop" PowerShell 5.1 turns
+# that into a terminating error. We therefore run with "Continue" and check
+# $LASTEXITCODE ourselves after every git call.
+$ErrorActionPreference = "Continue"
+
 $root = Split-Path $PSScriptRoot -Parent
 Push-Location $root
 
+$script:failed = $false
+
 function Step($text) { Write-Host "`n=== $text ===" -ForegroundColor Cyan }
 function Good($text) { Write-Host "  ok  $text" -ForegroundColor Green }
-function Bad($text)  { Write-Host "  !!  $text" -ForegroundColor Red }
+function Warn($text) { Write-Host "  !!  $text" -ForegroundColor Yellow }
+function Bad($text)  { Write-Host "  xx  $text" -ForegroundColor Red }
+
+# Run git, swallow stderr noise, return the exit code.
+function Invoke-Git {
+    param([Parameter(ValueFromRemainingArguments = $true)] [string[]] $GitArgs)
+    $output = & git @GitArgs 2>&1
+    $code = $LASTEXITCODE
+    if ($output) { $output | ForEach-Object { Write-Host "     $_" -ForegroundColor DarkGray } }
+    return $code
+}
+
+# Fail hard and exit, used for anything unrecoverable.
+function Stop-Here($message) {
+    Bad $message
+    Pop-Location
+    exit 1
+}
 
 try {
     # ------------------------------------------------------------------ #
-    Step "1. preflight leak check"
-    $preflight = & python tools\preflight.py
-    $preflight | Write-Host
-    if ($LASTEXITCODE -ne 0) {
-        Bad "preflight failed, refusing to publish anything"
-        exit 1
+    Step "0. sanity"
+    if ([string]::IsNullOrWhiteSpace($AuthorEmail) -or $AuthorEmail -notmatch '@') {
+        Stop-Here "AuthorEmail does not look like an email address: '$AuthorEmail'"
+    }
+    if ($AuthorName -match '[`\-]{1}\w+' -and $AuthorName -notmatch '^[\w .''-]+$') {
+        Warn "AuthorName looks odd: '$AuthorName'"
+        Warn "did you paste the example command into a prompt instead of its values?"
+    }
+    Good "author : $AuthorName <$AuthorEmail>"
+    Good "repo   : $GitHubUser/$RepoName (private)"
+
+    if (-not (Test-Path ".git")) {
+        Stop-Here "this folder is not a git repository"
     }
 
     # ------------------------------------------------------------------ #
-    Step "2. full test suite"
-    $answer = Read-Host "  run the full test suite before publishing? (y/N)"
-    if ($answer -match '^[Yy]') {
+    Step "1. preflight leak check"
+    & python tools\preflight.py
+    if ($LASTEXITCODE -ne 0) {
+        Stop-Here "preflight failed, refusing to publish"
+    }
+
+    # ------------------------------------------------------------------ #
+    Step "2. test suite"
+    if ($SkipTests) {
+        Warn "skipped by request"
+    } else {
         & cmd /c run_tests.bat
         if ($LASTEXITCODE -ne 0) {
-            Bad "tests failed, refusing to publish"
-            exit 1
+            Stop-Here "tests failed, refusing to publish"
         }
-    } else {
-        Write-Host "  skipped"
     }
 
     # ------------------------------------------------------------------ #
-    Step "3. git identity"
-    # set for this repo only, so nothing is changed globally on this machine
-    & git config user.name  $AuthorName
-    & git config user.email $AuthorEmail
-    Good "author: $AuthorName <$AuthorEmail>"
+    Step "3. commit"
+    # repo-local identity only, nothing global is touched
+    Invoke-Git config user.name  $AuthorName  | Out-Null
+    Invoke-Git config user.email $AuthorEmail | Out-Null
 
-    # ------------------------------------------------------------------ #
-    Step "4. commit"
-    & git add -A
-    $staged = & git diff --cached --name-only
+    Invoke-Git add -A | Out-Null
+    $staged = & git diff --cached --name-only 2>$null
     if ($staged) {
-        $count = ($staged | Measure-Object).Count
-        & git commit -q -m @"
+        $count = @($staged).Count
+        $code = Invoke-Git commit -q -m @"
 feat: add XHackGuard 1.0.0, plugin-based static security analyzer for Windows
 
 A Tkinter desktop application (standard library only, no dependencies) that
@@ -123,97 +160,160 @@ that would trip push protection. tools/preflight.py re-checks this before push.
 Generated by XHack AI.
 Co-Authored-By: XHack AI <support@xhack.io>
 "@
+        if ($code -ne 0) { Stop-Here "git commit failed" }
         Good "committed $count file(s)"
     } else {
-        Write-Host "  nothing new to commit"
+        Good "nothing new to commit"
+    }
+
+    # a pre-existing commit may carry a bad author; offer to fix it
+    $curName = (& git log -1 --format="%an" 2>$null)
+    if ($curName -and $curName.Trim() -ne $AuthorName) {
+        Warn "the latest commit is authored by '$curName'"
+        $fix = Read-Host "  rewrite that commit's author to '$AuthorName'? (Y/n)"
+        if ($fix -notmatch '^[Nn]') {
+            $code = Invoke-Git commit --amend --reset-author --no-edit
+            if ($code -ne 0) { Stop-Here "could not rewrite the commit author" }
+            Good "author rewritten"
+        }
     }
 
     # ------------------------------------------------------------------ #
-    Step "5. GitHub token"
-    Write-Host @"
-  Create a fine-grained token with 'Administration: read and write' on your
-  account, then paste it below. It grants repo creation + push only.
+    Step "4. GitHub token"
+    if ($env:GITHUB_TOKEN) {
+        $token = $env:GITHUB_TOKEN
+        Good "using GITHUB_TOKEN from the environment"
+    } else {
+        Write-Host @"
+  Create a fine-grained token with "Administration: read and write":
+    https://github.com/settings/personal-access-tokens/new
 
-  https://github.com/settings/personal-access-tokens/new
-
-  The token is used in memory and never written to disk.
+  It is used in memory only and never written to disk.
 "@ -ForegroundColor DarkGray
-    $secure = Read-Host "  paste token" -AsSecureString
-    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
-    try {
-        $token = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
-    } finally {
-        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+        $secure = Read-Host "  paste token (input hidden)" -AsSecureString
+        if (-not $secure -or $secure.Length -eq 0) { Stop-Here "no token supplied" }
+        $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+        try {
+            $token = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
+        } finally {
+            [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+        }
     }
-    if ([string]::IsNullOrWhiteSpace($token)) {
-        Bad "no token supplied"
-        exit 1
-    }
+    if ([string]::IsNullOrWhiteSpace($token)) { Stop-Here "no token supplied" }
 
-    # ------------------------------------------------------------------ #
-    Step "6. create the private repository"
     $headers = @{
         Authorization          = "Bearer $token"
         Accept                 = "application/vnd.github+json"
         "X-GitHub-Api-Version" = "2022-11-28"
         "User-Agent"           = "xhackguard-publish"
     }
-    $body = @{
-        name        = $RepoName
-        description = $Description
-        private     = $true
-        has_issues  = $true
-        has_wiki    = $false
-    } | ConvertTo-Json
 
+    # ------------------------------------------------------------------ #
+    Step "5. repository"
+    $repoApi = "https://api.github.com/repos/$GitHubUser/$RepoName"
+    $existing = $null
     try {
-        $resp = Invoke-RestMethod -Method Post -Uri "https://api.github.com/user/repos" `
-            -Headers $headers -Body $body -ContentType "application/json"
-        Good "created: $($resp.html_url)  (private = $($resp.private))"
+        $existing = Invoke-RestMethod -Method Get -Uri $repoApi -Headers $headers
     } catch {
-        $status = $_.Exception.Response.StatusCode.value__
-        if ($status -eq 422) {
-            Write-Host "  repository already exists, reusing it"
-        } else {
-            Bad "GitHub API error $status : $($_.ErrorDetails.Message)"
-            exit 1
+        $existing = $null
+    }
+
+    if ($existing) {
+        if (-not $existing.private) {
+            Stop-Here ("$GitHubUser/$RepoName already exists and is PUBLIC. " +
+                       "Publishing to it would expose this code. Rename the repo " +
+                       "or pass -RepoName with a new name.")
         }
+        Good "repository exists and is private: $($existing.html_url)"
+    } else {
+        $body = @{
+            name        = $RepoName
+            description = $Description
+            private     = $true
+            has_issues  = $true
+            has_wiki    = $false
+        } | ConvertTo-Json
+        try {
+            $resp = Invoke-RestMethod -Method Post -Uri "https://api.github.com/user/repos" `
+                -Headers $headers -Body $body -ContentType "application/json"
+        } catch {
+            $status = 0
+            try { $status = [int]$_.Exception.Response.StatusCode } catch { }
+            Stop-Here "GitHub API error $status : $($_.ErrorDetails.Message)"
+        }
+        if (-not $resp.private) {
+            Stop-Here "GitHub created the repository as PUBLIC - aborting before push"
+        }
+        Good "created private repository: $($resp.html_url)"
     }
 
     # ------------------------------------------------------------------ #
-    Step "7. push"
-    & git remote remove origin 2>$null
-    & git remote add origin "https://github.com/$GitHubUser/$RepoName.git"
-    $branch = (& git rev-parse --abbrev-ref HEAD).Trim()
+    Step "6. push"
+    # drop any stale origin first; check instead of removing blindly
+    $remotes = & git remote 2>$null
+    if ($remotes -contains "origin") {
+        Invoke-Git remote remove origin | Out-Null
+    }
+    $code = Invoke-Git remote add origin "https://github.com/$GitHubUser/$RepoName.git"
+    if ($code -ne 0) { Stop-Here "could not add the origin remote" }
 
-    # token is passed for this one command only, never stored
-    & git -c http.extraheader="AUTHORIZATION: Basic $([Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:$token")))" `
-        push -u origin $branch
-    if ($LASTEXITCODE -ne 0) {
-        Bad "push failed"
-        exit 1
+    $branch = (& git rev-parse --abbrev-ref HEAD).Trim()
+    if ($branch -eq "HEAD") { $branch = "main" }
+
+    $basic = [Convert]::ToBase64String(
+        [Text.Encoding]::ASCII.GetBytes("x-access-token:$token"))
+    # one-shot header: no credential is stored in .git/config
+    $code = Invoke-Git -c "http.extraheader=AUTHORIZATION: Basic $basic" `
+                       push -u origin $branch
+    if ($code -ne 0) {
+        Warn "first push attempt failed, retrying without the one-shot header"
+        $code = Invoke-Git push -u origin $branch
+        if ($code -ne 0) { Stop-Here "push failed" }
     }
     Good "pushed branch '$branch'"
 
     # ------------------------------------------------------------------ #
-    Step "8. verify the remote is private and clean"
-    & git remote set-url origin "https://github.com/$GitHubUser/$RepoName.git"
-    $config = Get-Content ".git\config" -Raw
-    if ($config -match "x-access-token|$([regex]::Escape($token))") {
-        Bad "the token ended up in .git/config - rewriting remote"
-        & git remote set-url origin "https://github.com/$GitHubUser/$RepoName.git"
-    } else {
-        Good "no token in .git/config"
+    Step "7. final checks"
+    $cfg = ""
+    if (Test-Path ".git\config") { $cfg = Get-Content ".git\config" -Raw }
+    if ($cfg -match [regex]::Escape($token) -or $cfg -match "x-access-token") {
+        Bad "a credential leaked into .git/config - scrubbing"
+        Invoke-Git remote set-url origin "https://github.com/$GitHubUser/$RepoName.git" | Out-Null
+        if ((Get-Content ".git\config" -Raw) -match "x-access-token") {
+            Stop-Here "could not scrub .git/config, remove the credential by hand"
+        }
+    }
+    Good "no credential in .git/config"
+
+    try {
+        $final = Invoke-RestMethod -Method Get -Uri $repoApi -Headers $headers
+        if ($final.private) {
+            Good "remote confirmed private"
+        } else {
+            Bad "remote reports private = false"
+            $script:failed = $true
+        }
+    } catch {
+        Warn "could not re-check privacy via the API"
     }
 
-    Write-Host "`n============================================" -ForegroundColor Green
-    Write-Host " PUBLISHED (private)" -ForegroundColor Green
-    Write-Host " https://github.com/$GitHubUser/$RepoName" -ForegroundColor Green
-    Write-Host "============================================" -ForegroundColor Green
-    Write-Host "`nRevoke the token now, it is no longer needed:" -ForegroundColor Yellow
-    Write-Host "  https://github.com/settings/tokens`n" -ForegroundColor Yellow
+    # ------------------------------------------------------------------ #
+    Write-Host ""
+    if ($script:failed) {
+        Bad "PUBLISHED, but a check did not pass. Review the output above."
+    } else {
+        Write-Host "============================================" -ForegroundColor Green
+        Write-Host " PUBLISHED (private)" -ForegroundColor Green
+        Write-Host " https://github.com/$GitHubUser/$RepoName" -ForegroundColor Green
+        Write-Host "============================================" -ForegroundColor Green
+    }
+    Write-Host ""
+    Write-Host "Revoke the token now, it is no longer needed:" -ForegroundColor Yellow
+    Write-Host "  https://github.com/settings/tokens" -ForegroundColor Yellow
+    Write-Host ""
 }
 finally {
-    if ($token) { $token = $null }
+    $token = $null
+    $basic = $null
     Pop-Location
 }
