@@ -11,12 +11,17 @@ File syntax, one rule per line:
     # comment
     staging.example.com              whole host
     *.example.com/api/*              host glob + path glob
-    https://shop.example.com/cart    scheme is ignored, host + path are used
+    https://shop.example.com/cart    scheme is ignored; host + path prefix rule
     re:^api\\.example\\.com/v[12]/      regular expression over host + path
     !staging.example.com/logout      deny (wins over any allow)
 
-An empty scope allows everything, which keeps single-target runs unchanged.
-The scan target's own host is always allowed unless explicitly denied.
+A scope file is authoritative: the target host is not implicitly allowed, so
+path rules on the target host mean what they say. Without a scope file the
+engine builds one from the target host alone via :meth:`Scope.for_target`.
+An empty scope allows everything, which keeps library use unchanged.
+
+A path rule without a trailing wildcard behaves as a prefix:
+``shop.example.com/cart`` allows ``/cart`` and ``/cart/1``.
 """
 
 from __future__ import annotations
@@ -48,7 +53,12 @@ class Rule:
         if self.regex:
             return re.search(self.pattern, full, re.IGNORECASE) is not None
         if "/" in self.pattern:
-            return fnmatch.fnmatch(f"{host}{path}".lower(), self.pattern.lower())
+            target = full.lower()
+            pattern = self.pattern.lower()
+            if fnmatch.fnmatch(target, pattern):
+                return True
+            # a path rule is also a prefix rule: /cart covers /cart/1
+            return target == pattern or target.startswith(pattern.rstrip("/") + "/")
         return fnmatch.fnmatch(host.lower(), self.pattern.lower())
 
 
@@ -102,22 +112,25 @@ class Scope:
     @classmethod
     def for_target(cls, target: str) -> "Scope":
         """Scope that permits exactly the target host."""
-        return cls(target_host=urlsplit(target).netloc.lower(),
-                   source="<target host only>")
+        host = urlsplit(target).netloc.lower()
+        if not host:
+            return cls(source="<target host only>")
+        return cls(
+            allow=[Rule(raw=host, deny=False, regex=False, pattern=host)],
+            target_host=host, source="<target host only>")
 
     # -- evaluation -------------------------------------------------------- #
     def _parts(self, url: str) -> tuple:
         parts = urlsplit(url)
         path = parts.path or "/"
-        return parts.netloc.lower(), path, f"{parts.netloc.lower()}{path}"
+        host = parts.netloc.lower()
+        return host, path, f"{host}{path}"
 
     def allows(self, url: str) -> bool:
         host, path, full = self._parts(url)
         if any(rule.matches(host, path, full) for rule in self.deny):
             return False
         if not self.allow:
-            return True
-        if self.target_host and host == self.target_host:
             return True
         return any(rule.matches(host, path, full) for rule in self.allow)
 
