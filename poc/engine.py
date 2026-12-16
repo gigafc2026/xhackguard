@@ -4,7 +4,7 @@ Login
 -----
 With ``login_url`` the engine submits the form before anything else. A failed
 account A aborts the run unless ``require_login`` is off. Account B gets its own
-client, used only by modules that compare sessions.
+client on the same scope, used only by modules that compare sessions.
 
 State discipline
 ----------------
@@ -21,7 +21,7 @@ import time
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
 from core.http_client import BudgetExceeded, HttpClient
@@ -143,16 +143,16 @@ class PocEngine:
         return endpoints
 
     # -- login ------------------------------------------------------------- #
-    def _login(self, options: PocOptions, http: HttpClient,
+    def _login(self, options: PocOptions, http: HttpClient, scope: Scope,
                log: Callable[[str], None],
-               config: Dict[str, object]) -> Optional[HttpClient]:
-        """Authenticate account A on ``http`` and optionally B on a new client.
+               config: Dict[str, object]) -> Tuple[bool, Optional[HttpClient]]:
+        """Authenticate A on ``http`` and B on its own client.
 
-        Returns the B client, or ``None``. Raises :class:`auth.AuthError` when A
+        Returns ``(a_ok, b_client)``. Raises :class:`auth.AuthError` when A
         fails and ``require_login`` is set.
         """
         if not options.login_url:
-            return None
+            return True, None
 
         spec = auth.LoginSpec(
             url=options.login_url,
@@ -169,7 +169,7 @@ class PocEngine:
             raise auth.AuthError("login failed for account A: " + result_a.reason)
 
         if not options.account_b:
-            return None
+            return result_a.ok, None
 
         user_b, pass_b = auth.split_credentials(options.account_b)
         session_b = HttpClient(
@@ -178,15 +178,15 @@ class PocEngine:
             rate=options.rate or 0.0,
             max_requests=min(120, (options.max_requests or 400) // 3),
             headers=options.headers,
-            scope=options.scope,
+            scope=scope,
         )
         result_b = auth.login(session_b, spec, user_b, pass_b)
         log(f"login B: {'ok' if result_b.ok else result_b.reason}")
         if result_b.ok:
             config["_clients"] = {"a": http, "b": session_b}
-            return session_b
+            return result_a.ok, session_b
         session_b.close()
-        return None
+        return result_a.ok, None
 
     # -- run --------------------------------------------------------------- #
     def run(self, options: PocOptions,
@@ -272,8 +272,8 @@ class PocEngine:
                 report.scan_report = options.from_scan
 
             if options.login_url:
-                session_b = self._login(options, http, log, config)
-                report.login = "ok" if http.export_cookies() else "attempted"
+                ok_a, session_b = self._login(options, http, scope, log, config)
+                report.login = "ok" if ok_a else "failed"
                 if session_b is not None:
                     report.login_b = "ok"
 
