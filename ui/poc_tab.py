@@ -1,9 +1,5 @@
-"""PoC tab: target, target map, profile, scope, resume, results, artifacts.
-
-The tab owns its worker thread and queue. Nothing here touches Tk from the
-worker. Every run is built as a PocOptions from the form, so the tab uses the
-same code path as the CLI.
-"""
+# ui/poc_tab.py
+# PoC tab: target, target map, login, profile, scope, resume, results, artifacts.
 
 from __future__ import annotations
 
@@ -50,42 +46,45 @@ class PocTab(ttk.Frame):
         self._build()
         self.after(80, self._drain)
 
-    # ------------------------------------------------------------------ #
-    # layout helpers
-    # ------------------------------------------------------------------ #
+    # -- layout helpers ---------------------------------------------- #
     @staticmethod
     def _row(parent, pady=(0, 2)):
         frame = ttk.Frame(parent)
         frame.pack(fill="x", pady=pady)
         return frame
 
-    def _browse(self, parent, var, command, pad=(0, 8)):
-        button = ttk.Button(parent, text="Browse", width=7, command=command)
+    def _browse(self, parent, command, pad=(0, 8)):
+        button = ttk.Button(parent, text="Browse", width=7)
+        button.config(command=command)
         button.pack(side="left", padx=pad)
         return button
 
-    # ------------------------------------------------------------------ #
-    # layout
-    # ------------------------------------------------------------------ #
+    # -- layout ------------------------------------------------------ #
     def _build(self):
         row = self._row(self, (0, 0))
         ttk.Label(row, text="Target URL").pack(side="left")
         self.var_url = tk.StringVar()
-        entry = ttk.Entry(row, textvariable=self.var_url, width=60)
-        entry.pack(side="left", padx=6, fill="x", expand=True)
-        self.btn_run = ttk.Button(row, text="Run PoC", command=self.start)
+        ttk.Entry(row, textvariable=self.var_url, width=60).pack(
+            side="left", padx=6, fill="x", expand=True)
+
+        self.btn_run = ttk.Button(row, text="Run PoC")
+        self.btn_run.config(command=self.start)
         self.btn_run.pack(side="left")
-        self.btn_stop = ttk.Button(row, text="Stop", command=self.stop)
-        self.btn_stop.config(state="disabled")
+
+        self.btn_stop = ttk.Button(row, text="Stop")
+        self.btn_stop.config(command=self.stop, state="disabled")
         self.btn_stop.pack(side="left", padx=4)
 
         opts = self._row(self, (6, 2))
         ttk.Label(opts, text="Profile").pack(side="left")
         self.var_profile = tk.StringVar(value=profiles.DEFAULT_PROFILE)
-        combo = ttk.Combobox(
-            opts, textvariable=self.var_profile, state="readonly", width=12,
-            values=sorted(profiles.PROFILES))
-        combo.pack(side="left", padx=(2, 10))
+        ttk.Combobox(
+            opts,
+            textvariable=self.var_profile,
+            state="readonly",
+            width=12,
+            values=sorted(profiles.PROFILES),
+        ).pack(side="left", padx=(2, 10))
 
         self.var_rate = tk.StringVar()
         self.var_max = tk.StringVar()
@@ -106,12 +105,30 @@ class PocTab(ttk.Frame):
         ttk.Entry(opts, textvariable=self.var_collab, width=20).pack(
             side="left", padx=(2, 10))
 
+        authrow = self._row(self)
+        ttk.Label(authrow, text="Login URL").pack(side="left")
+        self.var_login = tk.StringVar()
+        ttk.Entry(authrow, textvariable=self.var_login, width=32).pack(
+            side="left", padx=(2, 8))
+        ttk.Label(authrow, text="Fields").pack(side="left")
+        self.var_fields = tk.StringVar()
+        ttk.Entry(authrow, textvariable=self.var_fields, width=26).pack(
+            side="left", padx=(2, 8))
+        ttk.Label(authrow, text="A user:pass").pack(side="left")
+        self.var_as_a = tk.StringVar()
+        ttk.Entry(authrow, textvariable=self.var_as_a, width=16).pack(
+            side="left", padx=(2, 8))
+        ttk.Label(authrow, text="B user:pass").pack(side="left")
+        self.var_as_b = tk.StringVar()
+        ttk.Entry(authrow, textvariable=self.var_as_b, width=16).pack(
+            side="left", padx=(2, 0))
+
         mapped = self._row(self)
         ttk.Label(mapped, text="From scan").pack(side="left")
         self.var_scan = tk.StringVar()
         ttk.Entry(mapped, textvariable=self.var_scan, width=28).pack(
             side="left", padx=(2, 4))
-        self._browse(mapped, self.var_scan, self.pick_scan, (0, 8))
+        self._browse(mapped, self.pick_scan, (0, 8))
 
         ttk.Label(mapped, text="Map limit").pack(side="left")
         self.var_map_limit = tk.StringVar()
@@ -122,37 +139,45 @@ class PocTab(ttk.Frame):
         self.var_map_root = tk.StringVar()
         ttk.Entry(mapped, textvariable=self.var_map_root, width=22).pack(
             side="left", padx=(2, 4))
-        self._browse(mapped, self.var_map_root, self.pick_map_root, (0, 0))
+        self._browse(mapped, self.pick_map_root, (0, 0))
 
         guard = self._row(self, (0, 6))
         ttk.Label(guard, text="Scope file").pack(side="left")
         self.var_scope = tk.StringVar()
         ttk.Entry(guard, textvariable=self.var_scope, width=26).pack(
             side="left", padx=(2, 4))
-        self._browse(guard, self.var_scope, self.pick_scope, (0, 10))
+        self._browse(guard, self.pick_scope, (0, 10))
 
         ttk.Label(guard, text="Resume state").pack(side="left")
         self.var_state = tk.StringVar()
         ttk.Entry(guard, textvariable=self.var_state, width=26).pack(
             side="left", padx=(2, 4))
-        self._browse(guard, self.var_state, self.pick_state, (0, 6))
+        self._browse(guard, self.pick_state, (0, 6))
 
         self.var_state_on = tk.BooleanVar(value=False)
-        ttk.Checkbutton(guard, text="Resume", variable=self.var_state_on).pack(
-            side="left", padx=(0, 8))
+        ttk.Checkbutton(
+            guard,
+            text="Resume",
+            variable=self.var_state_on,
+        ).pack(side="left", padx=(0, 8))
 
         self.var_state_changing = tk.BooleanVar(value=False)
         ttk.Checkbutton(
-            guard, text="State-changing", variable=self.var_state_changing
+            guard,
+            text="State-changing",
+            variable=self.var_state_changing,
         ).pack(side="left", padx=(0, 8))
 
         self.var_insecure = tk.BooleanVar(value=False)
         ttk.Checkbutton(
-            guard, text="No TLS verify", variable=self.var_insecure
+            guard,
+            text="No TLS verify",
+            variable=self.var_insecure,
         ).pack(side="left")
 
         cols = ("status", "severity", "title", "location")
-        self.tree = ttk.Treeview(self, columns=cols, show="headings", height=11)
+        self.tree = ttk.Treeview(
+            self, columns=cols, show="headings", height=11)
         widths = {"status": 90, "severity": 80, "title": 360, "location": 320}
         for col in cols:
             self.tree.heading(col, text=col.title())
@@ -163,25 +188,36 @@ class PocTab(ttk.Frame):
         self.tree.bind("<<TreeviewSelect>>", self._show_detail)
 
         self.detail = tk.Text(
-            self, height=10, bg=BG, fg=FG, insertbackground=FG,
-            wrap="word", font=("Consolas", 9))
+            self,
+            height=10,
+            bg=BG,
+            fg=FG,
+            insertbackground=FG,
+            wrap="word",
+            font=("Consolas", 9),
+        )
         self.detail.pack(fill="both", expand=False)
 
         bottom = self._row(self, (4, 0))
-        ttk.Button(bottom, text="Open artifacts", command=self.open_artifacts).pack(
-            side="left")
-        ttk.Button(bottom, text="Export JSON", command=self.export_json).pack(
-            side="left", padx=6)
+        ttk.Button(bottom, text="Open artifacts").pack(side="left")
+        ttk.Button(bottom, text="Export JSON").pack(side="left", padx=6)
         self.var_status = tk.StringVar(value="idle")
         ttk.Label(bottom, textvariable=self.var_status, foreground=FG_DIM).pack(
             side="left", padx=10)
 
-    # ------------------------------------------------------------------ #
-    # pickers
-    # ------------------------------------------------------------------ #
+        for child in bottom.winfo_children():
+            text = child.cget("text")
+            if text == "Open artifacts":
+                child.config(command=self.open_artifacts)
+            elif text == "Export JSON":
+                child.config(command=self.export_json)
+
+    # -- pickers ----------------------------------------------------- #
     def pick_scan(self):
         path = filedialog.askopenfilename(
-            title="Scan report JSON", filetypes=[("JSON", "*.json")])
+            title="Scan report JSON",
+            filetypes=[("JSON", "*.json")],
+        )
         if path:
             self.var_scan.set(path)
 
@@ -192,28 +228,28 @@ class PocTab(ttk.Frame):
 
     def pick_scope(self):
         path = filedialog.askopenfilename(
-            title="Scope file", filetypes=[("Scope", "*.txt"), ("All", "*.*")])
+            title="Scope file",
+            filetypes=[("Scope", "*.txt"), ("All", "*.*")],
+        )
         if path:
             self.var_scope.set(path)
 
     def pick_state(self):
         path = filedialog.asksaveasfilename(
-            title="State file", defaultextension=".json",
-            filetypes=[("JSON", "*.json")])
+            title="State file",
+            defaultextension=".json",
+            filetypes=[("JSON", "*.json")],
+        )
         if path:
             self.var_state.set(path)
             self.var_state_on.set(True)
 
-    # ------------------------------------------------------------------ #
-    # module reload
-    # ------------------------------------------------------------------ #
+    # -- module reload ----------------------------------------------- #
     def reload_modules(self):
         self.plugins = self.registry.discover()
         return self.registry.errors
 
-    # ------------------------------------------------------------------ #
-    # run
-    # ------------------------------------------------------------------ #
+    # -- run --------------------------------------------------------- #
     def _int_or_none(self, raw):
         text = raw.strip()
         if not text:
@@ -221,7 +257,7 @@ class PocTab(ttk.Frame):
         try:
             return int(text)
         except ValueError:
-            raise ValueError("'" + text + "' is not a whole number") from None
+            raise ValueError(text + " is not a whole number") from None
 
     def start(self):
         url = self.var_url.get().strip()
@@ -249,8 +285,23 @@ class PocTab(ttk.Frame):
 
         scan = self.var_scan.get().strip()
         if scan and not Path(scan).is_file():
-            messagebox.showerror("PoC", "Scan report not found:\n" + scan)
+            messagebox.showerror("PoC", "Scan report not found: " + scan)
             return
+
+        login_url = self.var_login.get().strip()
+        fields = [p.strip() for p in self.var_fields.get().split(",") if p.strip()]
+        if fields and not login_url:
+            messagebox.showerror("PoC", "Login fields need a login URL.")
+            return
+        as_a = self.var_as_a.get().strip()
+        as_b = self.var_as_b.get().strip()
+        if (as_a or as_b) and not login_url:
+            messagebox.showerror("PoC", "Accounts need a login URL.")
+            return
+        for raw in (as_a, as_b):
+            if raw and ":" not in raw:
+                messagebox.showerror("PoC", raw + " must be user:password")
+                return
 
         try:
             rate = self._int_or_none(self.var_rate.get())
@@ -282,6 +333,10 @@ class PocTab(ttk.Frame):
             allow_state_changing=True if self.var_state_changing.get() else None,
             cookie=self.var_cookie.get(),
             collab=self.var_collab.get(),
+            login_url=login_url or None,
+            login_fields=fields,
+            account_a=as_a,
+            account_b=as_b,
             artifacts_dir=self.artifacts_dir,
         )
 
@@ -297,7 +352,8 @@ class PocTab(ttk.Frame):
             report = self.engine.run(
                 options,
                 on_log=lambda m: self.queue.put(("log", m)),
-                on_finding=lambda f: self.queue.put(("finding", f)))
+                on_finding=lambda f: self.queue.put(("finding", f)),
+            )
             self.queue.put(("done", report))
         except Exception:
             self.queue.put(("error", traceback.format_exc()))
@@ -307,9 +363,7 @@ class PocTab(ttk.Frame):
             self.engine.cancel()
             self.var_status.set("stopping")
 
-    # ------------------------------------------------------------------ #
-    # queue pump
-    # ------------------------------------------------------------------ #
+    # -- queue pump -------------------------------------------------- #
     def _drain(self):
         try:
             while True:
@@ -343,6 +397,10 @@ class PocTab(ttk.Frame):
             bits.append(str(report.blocked) + " blocked")
         if report.skipped:
             bits.append(str(len(report.skipped)) + " skipped")
+        if report.login:
+            bits.append("login A: " + report.login)
+        if report.login_b:
+            bits.append("login B: " + report.login_b)
         self.var_status.set(", ".join(bits))
         if self.artifacts_dir:
             try:
@@ -351,14 +409,19 @@ class PocTab(ttk.Frame):
             except OSError:
                 pass
 
-    # ------------------------------------------------------------------ #
-    # results
-    # ------------------------------------------------------------------ #
+    # -- results ----------------------------------------------------- #
     def _add(self, finding):
         iid = self.tree.insert(
-            "", "end", tags=(finding.severity.value,),
-            values=(finding.status.value, finding.severity.value,
-                    finding.title, finding.location()))
+            "",
+            "end",
+            tags=(finding.severity.value,),
+            values=(
+                finding.status.value,
+                finding.severity.value,
+                finding.title,
+                finding.location(),
+            ),
+        )
         self._items[iid] = finding
 
     def _show_detail(self, _event=None):
@@ -369,8 +432,8 @@ class PocTab(ttk.Frame):
         if not finding:
             return
         self.detail.delete("1.0", "end")
-        self.detail.insert(
-            "end", finding.title + "\n" + finding.location() + "\n\n")
+        self.detail.insert("end", finding.title + "\n")
+        self.detail.insert("end", finding.location() + "\n\n")
         pairs = (
             ("Description", finding.description),
             ("Impact", finding.impact),
@@ -392,6 +455,8 @@ class PocTab(ttk.Frame):
             messagebox.showinfo("PoC", "Run a PoC first.")
             return
         path = filedialog.asksaveasfilename(
-            defaultextension=".json", filetypes=[("JSON", "*.json")])
+            defaultextension=".json",
+            filetypes=[("JSON", "*.json")],
+        )
         if path:
             report_writer.write_json(self.report, Path(path))
