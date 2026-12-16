@@ -2,6 +2,9 @@
 
 Endpoints cover reflection, boolean SQLi, traversal, redirect, exposure, a
 login form with a CSRF token, a per-account note and an owner-only secret.
+
+Only the successful login sets a cookie; every other response leaves the jar
+alone so a session survives the crawl.
 """
 
 from __future__ import annotations
@@ -41,7 +44,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return value.strip()
         return ""
 
-    def _send(self, body, status=200, headers=None, set_cookie="sid=abc; Path=/"):
+    def _send(self, body, status=200, headers=None, set_cookie=None):
         data = body.encode()
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -105,7 +108,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if data.get("pass") == USERS.get(user):
                 return self._send("welcome", 200,
                                   set_cookie=f"sid={user}; Path=/")
-            return self._send("bad credentials", 200, set_cookie=None)
+            return self._send("bad credentials", 200)
         return self._send("<html>saved</html>")
 
     def do_OPTIONS(self):
