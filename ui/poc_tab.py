@@ -1,8 +1,8 @@
 """PoC tab: target, target map, profile, scope, resume, results, artifacts.
 
-The tab owns its worker thread and queue; nothing here touches Tk from the
-worker. Every run is built as a :class:`PocOptions` from the form, so the tab
-exercises the same code path as the CLI.
+The tab owns its worker thread and queue. Nothing here touches Tk from the
+worker. Every run is built as a PocOptions from the form, so the tab uses the
+same code path as the CLI.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ import traceback
 import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
+
 import tkinter as tk
 
 from core.scope import Scope, ScopeError
@@ -22,16 +23,24 @@ from poc.registry import PocRegistry
 from poc.state import RunState, StateError
 from poc import report as report_writer
 
-BG, FG, FG_DIM = "#151a21", "#e3e9f0", "#93a1b0"
-SEV_COLOR = {"critical": "#ff5c7a", "high": "#ff8a4c", "medium": "#e0b341",
-             "low": "#5aa9e6", "info": "#8a97a5"}
+BG = "#151a21"
+FG = "#e3e9f0"
+FG_DIM = "#93a1b0"
+
+SEV_COLOR = {
+    "critical": "#ff5c7a",
+    "high": "#ff8a4c",
+    "medium": "#e0b341",
+    "low": "#5aa9e6",
+    "info": "#8a97a5",
+}
 
 
 class PocTab(ttk.Frame):
     def __init__(self, master, app=None):
         super().__init__(master, padding=10)
         self.app = app
-        self.queue: "queue.Queue[tuple]" = queue.Queue()
+        self.queue = queue.Queue()
         self.engine = None
         self.registry = PocRegistry()
         self.plugins = self.registry.discover()
@@ -42,89 +51,230 @@ class PocTab(ttk.Frame):
         self.after(80, self._drain)
 
     # ------------------------------------------------------------------ #
+    # layout helpers
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _row(parent, pady=(0, 2)):
+        frame = ttk.Frame(parent)
+        frame.pack(fill="x", pady=pady)
+        return frame
+
+    def _browse(self, parent, var, command, pad=(0, 8)):
+        button = ttk.Button(parent, text="Browse", width=7, command=command)
+        button.pack(side="left", padx=pad)
+        return button
+
+    # ------------------------------------------------------------------ #
     # layout
     # ------------------------------------------------------------------ #
     def _build(self):
-        row = ttk.Frame(self)
-        row.pack(fill="x")
+        row = self._row(self, (0, 0))
         ttk.Label(row, text="Target URL").pack(side="left")
         self.var_url = tk.StringVar()
-        ttk.Entry(row, textvariable=self.var_url, width=64).pack(
-            side="left", padx=6, fill="x", expand=True)
+        entry = ttk.Entry(row, textvariable=self.var_url, width=60)
+        entry.pack(side="left", padx=6, fill="x", expand=True)
         self.btn_run = ttk.Button(row, text="Run PoC", command=self.start)
         self.btn_run.pack(side="left")
-        self.btn_stop = ttk.Button(row, text="Stop", command=self.stop, state="disabled")
+        self.btn_stop = ttk.Button(row, text="Stop", command=self.stop)
+        self.btn_stop.config(state="disabled")
         self.btn_stop.pack(side="left", padx=4)
 
-        # --- run shape ------------------------------------------------ #
-        opts = ttk.Frame(self)
-        opts.pack(fill="x", pady=(6, 2))
-        self.var_profile = tk.StringVar(value=profiles.DEFAULT_PROFILE)
+        opts = self._row(self, (6, 2))
         ttk.Label(opts, text="Profile").pack(side="left")
-        ttk.Combobox(opts, textvariable=self.var_profile, state="readonly", width=12,
-                     values=sorted(profiles.PROFILES)).pack(side="left", padx=(2, 10))
+        self.var_profile = tk.StringVar(value=profiles.DEFAULT_PROFILE)
+        combo = ttk.Combobox(
+            opts, textvariable=self.var_profile, state="readonly", width=12,
+            values=sorted(profiles.PROFILES))
+        combo.pack(side="left", padx=(2, 10))
+
         self.var_rate = tk.StringVar()
         self.var_max = tk.StringVar()
-        for label, var, width in (("Rate/s", self.var_rate, 5),
-                                  ("Max req", self.var_max, 6)):
-            ttk.Label(opts, text=label).pack(side="left")
-            ttk.Entry(opts, textvariable=var, width=width).pack(side="left", padx=(2, 10))
+        ttk.Label(opts, text="Rate/s").pack(side="left")
+        ttk.Entry(opts, textvariable=self.var_rate, width=5).pack(
+            side="left", padx=(2, 10))
+        ttk.Label(opts, text="Max req").pack(side="left")
+        ttk.Entry(opts, textvariable=self.var_max, width=6).pack(
+            side="left", padx=(2, 10))
+
         self.var_cookie = tk.StringVar()
         ttk.Label(opts, text="Cookie").pack(side="left")
-        ttk.Entry(opts, textvariable=self.var_cookie, width=22).pack(
+        ttk.Entry(opts, textvariable=self.var_cookie, width=20).pack(
             side="left", padx=(2, 10))
+
         self.var_collab = tk.StringVar()
         ttk.Label(opts, text="Collab").pack(side="left")
-        ttk.Entry(opts, textvariable=self.var_collab, width=22).pack(
+        ttk.Entry(opts, textvariable=self.var_collab, width=20).pack(
             side="left", padx=(2, 10))
 
-        # --- target map ------------------------------------------------ #
-        opts2 = ttk.Frame(self)
-        opts2.pack(fill="x", pady=(0, 2))
+        mapped = self._row(self)
+        ttk.Label(mapped, text="From scan").pack(side="left")
         self.var_scan = tk.StringVar()
-        ttk.Label(opts2, text="From scan").pack(side="left")
-        ttk.Entry(opts2, textvariable=self.var_scan, width=30).pack(
+        ttk.Entry(mapped, textvariable=self.var_scan, width=28).pack(
             side="left", padx=(2, 4))
-        ttk.Button(opts2, text="...", width=3,
-                   command=self.pick_scan).pack(side="left", padx=(0, 6))
+        self._browse(mapped, self.var_scan, self.pick_scan, (0, 8))
+
+        ttk.Label(mapped, text="Map limit").pack(side="left")
         self.var_map_limit = tk.StringVar()
-        ttk.Label(opts2, text="Map limit").pack(side="left")
-        ttk.Entry(opts2, textvariable=self.var_map_limit, width=6).pack(
+        ttk.Entry(mapped, textvariable=self.var_map_limit, width=6).pack(
             side="left", padx=(2, 10))
+
+        ttk.Label(mapped, text="Map root").pack(side="left")
         self.var_map_root = tk.StringVar()
-        ttk.Label(opts2, text="Map root").pack(side="left")
-        ttk.Entry(opts2, textvariable=self.var_map_root, width=24).pack(
+        ttk.Entry(mapped, textvariable=self.var_map_root, width=22).pack(
             side="left", padx=(2, 4))
-        ttk.Button(opts2, text="...", width=3,
-                   command=self.pick_map_root).pack(side="left", padx=(0, 10))
+        self._browse(mapped, self.var_map_root, self.pick_map_root, (0, 0))
 
-        # --- guardrails ------------------------------------------------ #
-        opts3 = ttk.Frame(self)
-        opts3.pack(fill="x", pady=(0, 6))
+        guard = self._row(self, (0, 6))
+        ttk.Label(guard, text="Scope file").pack(side="left")
         self.var_scope = tk.StringVar()
-        ttk.Label(opts3, text="Scope file").pack(side="left")
-        ttk.Entry(opts3, textvariable=self.var_scope, width=30).pack(
+        ttk.Entry(guard, textvariable=self.var_scope, width=26).pack(
             side="left", padx=(2, 4))
-        ttk.Button(opts3, text="...", width=3,
-                   command=self.pick_scope).pack(side="left", padx=(0, 10))
-        self.var_state = tk.StringVar()
-        ttk.Label(opts3, text="Resume state").pack(side="left")
-        ttk.Entry(opts3, textvariable=self.var_state, width=30).pack(
-            side="left", padx=(2, 4))
-        ttk.Button(opts3, text="...", width=3,
-                   command=self.pick_state).pack(side="left", padx=(0, 6))
-        self.var_state_on = tk.BooleanVar(value=False)
-        ttk.Checkbutton(opts3, text="Resume",
-                        variable=self.var_state_on).pack(side="left", padx=(0, 8))
-        self.var_state_changing = tk.BooleanVar(value=False)
-        ttk.Checkbutton(opts3, text="State-changing",
-                        variable=self.var_state_changing).pack(side="left", padx=(0, 8))
-        self.var_insecure = tk.BooleanVar(value=False)
-        ttk.Checkbutton(opts3, text="No TLS verify",
-                        variable=self.var_insecure).pack(side="left")
+        self._browse(guard, self.var_scope, self.pick_scope, (0, 10))
 
-        # --- results --------------------------------------------------- #
+        ttk.Label(guard, text="Resume state").pack(side="left")
+        self.var_state = tk.StringVar()
+        ttk.Entry(guard, textvariable=self.var_state, width=26).pack(
+            side="left", padx=(2, 4))
+        self._browse(guard, self.var_state, self.pick_state, (0, 6))
+
+        self.var_state_on = tk.BooleanVar(value=False)
+        ttk.Checkbutton(guard, text="Resume", variable=self.var_state_on).pack(
+            side="left", padx=(0, 8))
+
+        self.var_state_changing = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            guard, text="State-changing", variable=self.var_state_changing
+        ).pack(side="left", padx=(0, 8))
+
+        self.var_insecure = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            guard, text="No TLS verify", variable=self.var_insecure
+        ).pack(side="left")
+
         cols = ("status", "severity", "title", "location")
         self.tree = ttk.Treeview(self, columns=cols, show="headings", height=11)
-        for col, width in (("status", 90), ("severity", 80),
-                           ("title", 360), ("
+        widths = {"status": 90, "severity": 80, "title": 360, "location": 320}
+        for col in cols:
+            self.tree.heading(col, text=col.title())
+            self.tree.column(col, width=widths[col], anchor="w")
+        for sev, color in SEV_COLOR.items():
+            self.tree.tag_configure(sev, foreground=color)
+        self.tree.pack(fill="both", expand=True, pady=6)
+        self.tree.bind("<<TreeviewSelect>>", self._show_detail)
+
+        self.detail = tk.Text(
+            self, height=10, bg=BG, fg=FG, insertbackground=FG,
+            wrap="word", font=("Consolas", 9))
+        self.detail.pack(fill="both", expand=False)
+
+        bottom = self._row(self, (4, 0))
+        ttk.Button(bottom, text="Open artifacts", command=self.open_artifacts).pack(
+            side="left")
+        ttk.Button(bottom, text="Export JSON", command=self.export_json).pack(
+            side="left", padx=6)
+        self.var_status = tk.StringVar(value="idle")
+        ttk.Label(bottom, textvariable=self.var_status, foreground=FG_DIM).pack(
+            side="left", padx=10)
+
+    # ------------------------------------------------------------------ #
+    # pickers
+    # ------------------------------------------------------------------ #
+    def pick_scan(self):
+        path = filedialog.askopenfilename(
+            title="Scan report JSON", filetypes=[("JSON", "*.json")])
+        if path:
+            self.var_scan.set(path)
+
+    def pick_map_root(self):
+        path = filedialog.askdirectory(title="Source root for the scan report")
+        if path:
+            self.var_map_root.set(path)
+
+    def pick_scope(self):
+        path = filedialog.askopenfilename(
+            title="Scope file", filetypes=[("Scope", "*.txt"), ("All", "*.*")])
+        if path:
+            self.var_scope.set(path)
+
+    def pick_state(self):
+        path = filedialog.asksaveasfilename(
+            title="State file", defaultextension=".json",
+            filetypes=[("JSON", "*.json")])
+        if path:
+            self.var_state.set(path)
+            self.var_state_on.set(True)
+
+    # ------------------------------------------------------------------ #
+    # module reload
+    # ------------------------------------------------------------------ #
+    def reload_modules(self):
+        self.plugins = self.registry.discover()
+        return self.registry.errors
+
+    # ------------------------------------------------------------------ #
+    # run
+    # ------------------------------------------------------------------ #
+    def _int_or_none(self, raw):
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            return int(text)
+        except ValueError:
+            raise ValueError("'" + text + "' is not a whole number") from None
+
+    def start(self):
+        url = self.var_url.get().strip()
+        if not url.startswith(("http://", "https://")):
+            messagebox.showerror("PoC", "Enter an absolute http(s) URL.")
+            return
+
+        scope = None
+        scope_path = self.var_scope.get().strip()
+        if scope_path:
+            try:
+                scope = Scope.from_file(scope_path, url)
+            except ScopeError as exc:
+                messagebox.showerror("PoC", str(exc))
+                return
+
+        state = None
+        state_path = self.var_state.get().strip()
+        if self.var_state_on.get() and state_path:
+            try:
+                state = RunState.load(state_path, url)
+            except StateError as exc:
+                messagebox.showerror("PoC", str(exc))
+                return
+
+        scan = self.var_scan.get().strip()
+        if scan and not Path(scan).is_file():
+            messagebox.showerror("PoC", "Scan report not found:\n" + scan)
+            return
+
+        try:
+            rate = self._int_or_none(self.var_rate.get())
+            max_requests = self._int_or_none(self.var_max.get())
+            map_limit = self._int_or_none(self.var_map_limit.get())
+        except ValueError as exc:
+            messagebox.showerror("PoC", str(exc))
+            return
+
+        self.tree.delete(*self.tree.get_children())
+        self._items.clear()
+        self.detail.delete("1.0", "end")
+
+        host = url.split("//")[-1].split("/")[0].replace(":", "_")
+        self.artifacts_dir = Path("poc_out") / host
+
+        options = PocOptions(
+            url=url,
+            profile=self.var_profile.get(),
+            scope=scope,
+            state=state,
+            cache_ttl=300.0,
+            from_scan=scan or None,
+            map_root=self.var_map_root.get().strip() or None,
+            map_limit=map_limit or 200,
+            rate=float(rate) if rate is not None else None,
+            max_requests=max_requests
