@@ -6,7 +6,7 @@ import difflib
 import html
 import re
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, List, Sequence, Tuple
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 PARAM_HINTS = {
@@ -26,7 +26,8 @@ PARAM_HINTS = {
     "upload": ("file", "upload", "attachment", "image", "avatar", "photo", "doc"),
 }
 
-AUTH_HEADERS = {"authorization", "cookie", "set-cookie", "x-api-key", "proxy-authorization"}
+AUTH_HEADERS = {"authorization", "cookie", "set-cookie", "x-api-key",
+                "proxy-authorization"}
 
 
 @dataclass
@@ -37,6 +38,8 @@ class Endpoint:
     form_fields: List[str] = field(default_factory=list)
     has_token: bool = False
     enctype: str = ""
+    source_ref: str = ""
+    note: str = ""
 
     @property
     def is_form(self) -> bool:
@@ -61,23 +64,36 @@ def replace_param(url: str, name: str, value: str) -> str:
     if not replaced:
         out.append((name, value))
     query = urlencode(out, quote_via=quote, safe="")
-    return urlunsplit((*urlsplit(base)[:3], query, fragment))
+    parts = urlsplit(base)
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, query, fragment))
 
 
 def pick_params(endpoints: Sequence[Endpoint], target: str, kind: str,
                 limit: int = 10) -> List[Tuple[str, str]]:
+    """Rank (url, param) candidates.
+
+    Endpoints derived from a static report win: their parameters are the ones
+    the code actually reads. Otherwise hint matches come first and arbitrary
+    parameters last.
+    """
     hints = PARAM_HINTS.get(kind, ())
     base, pairs, _ = split_url(target)
-    candidates: List[Tuple[int, str, str]] = []
+    candidates: List[Tuple[int, int, str, str]] = []
+    order = 0
     for name, _value in pairs:
-        candidates.append((0 if name.lower() in hints else 2, base, name))
+        candidates.append((0 if name.lower() in hints else 2, order, base, name))
+        order += 1
     for endpoint in endpoints:
         for name in endpoint.params:
-            score = 0 if name.lower() in hints else 2
-            candidates.append((score, endpoint.url, name))
-    candidates.sort(key=lambda row: row[0])
+            if endpoint.source_ref:
+                score = 0
+            else:
+                score = 0 if name.lower() in hints else 2
+            candidates.append((score, order, endpoint.url, name))
+            order += 1
+    candidates.sort(key=lambda row: (row[0], row[1]))
     seen, out = set(), []
-    for score, url, name in candidates:
+    for _score, _order, url, name in candidates:
         key = (url.split("?")[0], name)
         if key in seen:
             continue
