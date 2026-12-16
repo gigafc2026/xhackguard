@@ -208,12 +208,45 @@ class PocEngine:
             "allow_state_changing": str(bool(options.allow_state_changing)),
             "max_params": int(options.max_params_per_module or 10),
         }
+session_b: Optional[HttpClient] = None
+        config_login = {
+            "login": "", "login_b": "",
+        }
 
         try:
             log(f"Target: {options.url}")
             log(f"Profile: {options.profile} "
                 f"(rate {http.rate}/s, budget {http.max_requests})")
             log(f"Scope: {scope.describe()}")
+            if options.login_url:
+                spec = auth.LoginSpec(
+                    url=options.login_url, fields=list(options.login_fields),
+                    json_body=options.login_json,
+                    ok_marker=options.login_ok, fail_marker=options.login_fail)
+                if options.account_a:
+                    user, password = auth.split_credentials(options.account_a)
+                    res_a = auth.login(http, spec, user, password)
+                    config_login["login"] = "ok" if res_a.ok else res_a.reason
+                    log(f"login A: {config_login['login']}")
+                    if not res_a.ok and options.require_login:
+                        report.results.append(PocResult(
+                            plugin_id="auth", plugin_name="auth", ok=False,
+                            error="login failed for account A: " + res_a.reason))
+                        return report
+                if options.account_b:
+                    user_b, pass_b = auth.split_credentials(options.account_b)
+                    session_b = HttpClient(
+                        timeout=options.timeout or 10.0,
+                        verify_tls=options.verify_tls,
+                        rate=options.rate or 0.0,
+                        max_requests=min(120, (options.max_requests or 400) // 3),
+                        headers=options.headers,
+                        scope=scope)
+                    res_b = auth.login(session_b, spec, user_b, pass_b)
+                    config_login["login_b"] = "ok" if res_b.ok else res_b.reason
+                    log(f"login B: {config_login['login_b']}")
+                    if res_b.ok:
+                        config["_clients"] = {"a": http, "b": session_b}
             if not options.verify_tls:
                 log("TLS verification disabled")
             if options.collab:
