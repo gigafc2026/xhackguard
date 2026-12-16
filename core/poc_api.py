@@ -246,8 +246,10 @@ class PocReport:
     blocked: int = 0
     cached: int = 0
     endpoints: int = 0
+    mapped: int = 0
     artifacts_dir: str = ""
     profile: str = ""
+    scan_report: str = ""
     resumed: bool = False
     skipped: List[str] = dataclasses.field(default_factory=list)
     results: List[PocResult] = dataclasses.field(default_factory=list)
@@ -283,12 +285,14 @@ class PocReport:
             "app_version": self.app_version,
             "target": self.target,
             "profile": self.profile,
+            "scan_report": self.scan_report,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "requests": self.requests,
             "blocked": self.blocked,
             "cached": self.cached,
             "endpoints": self.endpoints,
+            "mapped": self.mapped,
             "artifacts_dir": self.artifacts_dir,
             "resumed": self.resumed,
             "skipped": self.skipped,
