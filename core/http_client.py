@@ -3,8 +3,9 @@ XHackGuard - HTTP client for PoC mode
 =====================================
 
 Small, dependency-free wrapper over urllib with the guardrails an active
-verifier needs: request budget, rate limit, optional redirect following,
-TLS toggle, cookie jar, and a full request/response record for the report.
+verifier needs: scope enforcement, request budget, rate limit, optional
+redirect following, TLS toggle, cookie jar, response cache, and a full
+request/response record for the report.
 
 Nothing here is destructive on its own - the caller decides the method.
 """
@@ -12,6 +13,7 @@ Nothing here is destructive on its own - the caller decides the method.
 from __future__ import annotations
 
 import gzip
+import hashlib
 import http.cookiejar
 import socket
 import ssl
@@ -21,18 +23,17 @@ import urllib.error
 import urllib.request
 import zlib
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
+
+from .scope import Scope
 
 MAX_BODY = 512 * 1024
-DEFAULT_UA = "XHackGuard-PoC/1.0 (+static analyzer, authorised testing)"
+DEFAULT_UA = "XHackGuard-PoC/1.1 (+static analyzer, authorised testing)"
+SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
 
 
 class BudgetExceeded(Exception):
     """Raised when the request budget for the run is spent."""
-
-
-class HttpError(Exception):
-    pass
 
 
 @dataclass
@@ -45,7 +46,8 @@ class HttpResult:
     body: bytes = b""
     elapsed: float = 0.0
     error: str = ""
-    redirects: List[str] = field(default_factory=list)
+    cached: bool = False
+    blocked: bool = False
 
     def header(self, name: str, default: str = "") -> str:
         return self.headers.get(name.lower(), default)
@@ -79,17 +81,23 @@ class HttpClient:
                  follow_redirects: bool = False, rate: float = 4.0,
                  max_requests: int = 400, headers: Optional[Dict[str, str]] = None,
                  cookie: str = "", user_agent: str = DEFAULT_UA,
-                 proxy: str = ""):
+                 proxy: str = "", scope: Optional[Scope] = None,
+                 state=None, cache_ttl: float = 300.0):
         self.timeout = timeout
         self.verify_tls = verify_tls
         self.follow_redirects = follow_redirects
-        self.rate = max(0.0, rate)
+        self.rate = max(0.0, rate or 0.0)
         self.max_requests = max_requests
         self.headers = dict(headers or {})
         self.cookie = cookie
         self.user_agent = user_agent
         self.proxy = proxy
+        self.scope = scope
+        self.state = state
+        self.cache_ttl = cache_ttl
         self.count = 0
+        self.blocked = 0
+        self.cached = 0
         self.records: List[HttpResult] = []
         self._jar = http.cookiejar.CookieJar()
         self._lock = threading.Lock()
@@ -107,12 +115,24 @@ class HttpClient:
                 slot = max(self._next_slot, now)
                 self._next_slot = slot + (1.0 / self.rate)
                 wait = slot - now
+            else:
+                wait = 0.0
         if wait > 0:
             time.sleep(wait)
 
     @property
     def remaining(self) -> int:
         return max(0, self.max_requests - self.count)
+
+    # -- cache ------------------------------------------------------------- #
+    def _auth_token(self, headers: Dict[str, str]) -> str:
+        return (headers.get("Authorization") or headers.get("Cookie")
+                or self.cookie or "")
+
+    def _cache_key(self, method: str, url: str, headers: Dict[str, str]) -> str:
+        if not self.state or self.cache_ttl <= 0 or method not in SAFE_METHODS:
+            return ""
+        return self.state.cache_key(method, url, self._auth_token(headers))
 
     # -- transport --------------------------------------------------------- #
     def _opener(self, follow: bool) -> urllib.request.OpenerDirector:
@@ -137,6 +157,25 @@ class HttpClient:
                 headers: Optional[Dict[str, str]] = None,
                 follow: Optional[bool] = None) -> HttpResult:
         method = method.upper()
+
+        if self.scope is not None and not self.scope.allows(url):
+            result = HttpResult(url=url, method=method, error="out of scope",
+                                blocked=True)
+            with self._lock:
+                self.blocked += 1
+                self.records.append(result)
+            return result
+
+        merged_headers = dict(headers or {})
+        key = self._cache_key(method, url, merged_headers)
+        if key:
+            hit = self.state.get_cached(key, self.cache_ttl)
+            if hit is not None:
+                with self._lock:
+                    self.cached += 1
+                    self.records.append(hit)
+                return hit
+
         self._reserve()
         follow = self.follow_redirects if follow is None else follow
 
@@ -149,11 +188,11 @@ class HttpClient:
         hdrs.update(self.headers)
         if self.cookie:
             hdrs.setdefault("Cookie", self.cookie)
-        for key, value in (headers or {}).items():
+        for header_name, value in merged_headers.items():
             if value is not None:
-                hdrs[key] = value
+                hdrs[header_name] = value
 
-        body = data.encode("utf-8") if isinstance(body := data, str) else data
+        body = data.encode("utf-8") if isinstance(data, str) else data
         req = urllib.request.Request(url, data=body, method=method, headers=hdrs)
         started = time.perf_counter()
         result = HttpResult(url=url, method=method)
@@ -180,6 +219,8 @@ class HttpClient:
             result.elapsed = time.perf_counter() - started
             with self._lock:
                 self.records.append(result)
+            if key and not result.error and result.status < 400:
+                self.state.put_cached(key, result)
         return result
 
     @staticmethod
