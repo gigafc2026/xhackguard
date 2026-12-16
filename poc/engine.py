@@ -65,6 +65,15 @@ class PocOptions:
     jwt: str = ""
     artifacts_dir: Optional[Path] = None
     plugin_ids: Optional[Sequence[str]] = None
+    login_url: Optional[str] = None
+    login_fields: List[str] = field(default_factory=list)
+    login_ok: str = ""
+    login_fail: str = ""
+    login_json: bool = False
+    account_a: str = ""
+    account_b: str = ""
+    require_login: bool = True
+    idor_limit: int = 30
 
 
 class PocEngine:
