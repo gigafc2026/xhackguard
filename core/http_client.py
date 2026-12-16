@@ -124,6 +124,14 @@ class HttpClient:
     def remaining(self) -> int:
         return max(0, self.max_requests - self.count)
 
+    # -- cookie snapshot --------------------------------------------------- #
+    def export_cookies(self) -> Dict[str, str]:
+        return {cookie.name: cookie.value for cookie in self._jar}
+
+    def import_cookies(self, mapping: Dict[str, str]) -> None:
+        if mapping:
+            self.cookie = "; ".join(f"{k}={v}" for k, v in mapping.items())
+
     # -- cache ------------------------------------------------------------- #
     def _auth_token(self, headers: Dict[str, str]) -> str:
         return (headers.get("Authorization") or headers.get("Cookie")
@@ -247,12 +255,6 @@ class HttpClient:
 
     def post(self, url: str, **kw) -> HttpResult:
         return self.request("POST", url, **kw)
-def export_cookies(self) -> Dict[str, str]:
-        return {cookie.name: cookie.value for cookie in self._jar}
 
-    def import_cookies(self, mapping: Dict[str, str]) -> None:
-        if mapping:
-            self.cookie = "; ".join(f"{k}={v}" for k, v in mapping.items())
-            
     def close(self) -> None:
         self._openers.clear()
