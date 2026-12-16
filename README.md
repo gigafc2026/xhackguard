@@ -60,6 +60,11 @@ Go, Ruby, Rust, Swift, plus HTML/templates, SQL, shell, Docker, Terraform and
 all common config formats.
 
 ---
+## Active PoC mode (1.1.0)
+
+Static findings are leads. The PoC mode sends safe, rate-limited requests to a
+running instance you own and turns a lead into evidence, with a reproducible
+artifact for each one.
 
 ## The interface
 
