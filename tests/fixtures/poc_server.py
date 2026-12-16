@@ -1,4 +1,8 @@
-"""Deliberately weak HTTP server used by tests/test_poc.py."""
+"""Deliberately weak HTTP server used by the PoC tests.
+
+Endpoints cover reflection, boolean SQLi, traversal, redirect, exposure, a
+login form with a CSRF token, a per-account note and an owner-only secret.
+"""
 
 from __future__ import annotations
 
@@ -8,26 +12,42 @@ import urllib.parse
 
 ITEM_OK = "<html><body><h1>Item</h1><p>price 100</p></body></html>"
 ITEM_EMPTY = "<html><body><h1>No item</h1></body></html>"
+
 BASE = """<html><body>
 <a href="/search?q=hello">search</a>
 <a href="/item?id=1">item</a>
 <a href="/redirect?next=/home">redirect</a>
 <a href="/download?file=readme.txt">download</a>
+<a href="/note?id=1">note</a>
+<a href="/secret?id=1">secret</a>
 <form method="post" action="/profile"><input name="email"></form>
-<form method="post" action="/upload" enctype="multipart/form-data"><input type="file" name="file"></form>
+<form method="post" action="/upload" enctype="multipart/form-data">
+<input type="file" name="file"></form>
 </body></html>"""
+
+USERS = {"alice": "a", "bob": "b"}
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def _send(self, body, status=200, headers=None):
+    def _cookie(self, name):
+        raw = self.headers.get("Cookie") or ""
+        for part in raw.split(";"):
+            if "=" in part:
+                key, value = part.split("=", 1)
+                if key.strip() == name:
+                    return value.strip()
+        return ""
+
+    def _send(self, body, status=200, headers=None, set_cookie="sid=abc; Path=/"):
         data = body.encode()
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Set-Cookie", "sid=abc; Path=/")
+        if set_cookie:
+            self.send_header("Set-Cookie", set_cookie)
         for key, value in (headers or {}).items():
             self.send_header(key, value)
         self.end_headers()
@@ -39,8 +59,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         path = parts.path
         if path == "/":
             return self._send(BASE)
+        if path == "/login":
+            return self._send(
+                '<form method="post" action="/login">'
+                '<input type="hidden" name="csrf" value="tok123">'
+                '<input name="user"><input name="pass"></form>')
         if path == "/search":
-            return self._send(f"<html><body>results for {query.get('q', '')}</body></html>")
+            return self._send(
+                f"<html><body>results for {query.get('q', '')}</body></html>")
         if path == "/item":
             value = query.get("id", "")
             ok = value.isdigit() or "'1'='1" in value or "1=1" in value
@@ -51,6 +77,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if "etc/passwd" in query.get("file", ""):
                 return self._send("root:x:0:0:root:/root:/bin/bash\n")
             return self._send("readme")
+        if path == "/note":
+            sid = self._cookie("sid")
+            if sid == "alice":
+                return self._send("<html><body>alice private note</body></html>")
+            if sid == "bob":
+                return self._send("<html><body>bob private note</body></html>")
+            return self._send("login required", 401)
+        if path == "/secret":
+            if self._cookie("sid") == "alice":
+                return self._send("<html><body>alice secret</body></html>")
+            return self._send("forbidden", 403)
         if path == "/.env":
             return self._send("APP_KEY=base64:abc\nDB_PASSWORD=hunter2\n")
         if path == "/.git/config":
@@ -61,14 +98,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
-        self.rfile.read(length)
+        body = self.rfile.read(length).decode()
+        if self.path.startswith("/login"):
+            data = dict(urllib.parse.parse_qsl(body))
+            user = data.get("user", "")
+            if data.get("pass") == USERS.get(user):
+                return self._send("welcome", 200, set_cookie=f"sid={user}; Path=/")
+            return self._send("bad credentials", 200, set_cookie=None)
         return self._send("<html>saved</html>")
 
     def do_OPTIONS(self):
         self._send("", 200, {"Allow": "GET, POST, OPTIONS, PUT"})
 
 
-def start() -> tuple:
+def start():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
