@@ -23,6 +23,12 @@ def add_arguments(parser) -> None:
     group.add_argument("--poc-out", metavar="DIR", help="artifact folder")
     group.add_argument("--poc-json", metavar="FILE", help="write JSON results")
     group.add_argument("--poc-md", metavar="FILE", help="write Markdown results")
+    group.add_argument("--from-scan", metavar="FILE",
+                       help="map static findings from a JSON scan report to URLs")
+    group.add_argument("--map-root", metavar="DIR",
+                       help="source root for --from-scan if the report target is gone")
+    group.add_argument("--map-limit", type=int, default=200,
+                       help="maximum mapped URLs (default 200)")
     group.add_argument("--profile", choices=sorted(profiles.PROFILES),
                        default=profiles.DEFAULT_PROFILE,
                        help="pacing/reach preset (default: normal)")
@@ -102,6 +108,9 @@ def cmd_poc(args) -> int:
     options = PocOptions(
         url=args.poc,
         profile=args.profile,
+        from_scan=args.from_scan,
+        map_root=args.map_root,
+        map_limit=args.map_limit,
         scope=scope,
         state=state,
         force=args.force,
