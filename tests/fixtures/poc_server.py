@@ -56,7 +56,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         parts = urllib.parse.urlsplit(self.path)
         query = dict(urllib.parse.parse_qsl(parts.query))
-        path = parts.path
+        path = parts.path or "/"
         if path == "/":
             return self._send(BASE)
         if path == "/login":
@@ -103,7 +103,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             data = dict(urllib.parse.parse_qsl(body))
             user = data.get("user", "")
             if data.get("pass") == USERS.get(user):
-                return self._send("welcome", 200, set_cookie=f"sid={user}; Path=/")
+                return self._send("welcome", 200,
+                                  set_cookie=f"sid={user}; Path=/")
             return self._send("bad credentials", 200, set_cookie=None)
         return self._send("<html>saved</html>")
 
@@ -115,4 +116,4 @@ def start():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    return server, f"http://127.0.0.1:{server.server_address[1]}"
+    return server, f"http://127.0.0.1:{server.server_address[1]}/"
