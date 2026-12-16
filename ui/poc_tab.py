@@ -277,4 +277,121 @@ class PocTab(ttk.Frame):
             map_root=self.var_map_root.get().strip() or None,
             map_limit=map_limit or 200,
             rate=float(rate) if rate is not None else None,
-            max_requests=max_requests
+            max_requests=max_requests,
+            verify_tls=not self.var_insecure.get(),
+            allow_state_changing=True if self.var_state_changing.get() else None,
+            cookie=self.var_cookie.get(),
+            collab=self.var_collab.get(),
+            artifacts_dir=self.artifacts_dir,
+        )
+
+        self.engine = PocEngine(self.registry)
+        self.btn_run.config(state="disabled")
+        self.btn_stop.config(state="normal")
+        self.var_status.set("running")
+        threading.Thread(
+            target=self._work, args=(options,), daemon=True).start()
+
+    def _work(self, options):
+        try:
+            report = self.engine.run(
+                options,
+                on_log=lambda m: self.queue.put(("log", m)),
+                on_finding=lambda f: self.queue.put(("finding", f)))
+            self.queue.put(("done", report))
+        except Exception:
+            self.queue.put(("error", traceback.format_exc()))
+
+    def stop(self):
+        if self.engine:
+            self.engine.cancel()
+            self.var_status.set("stopping")
+
+    # ------------------------------------------------------------------ #
+    # queue pump
+    # ------------------------------------------------------------------ #
+    def _drain(self):
+        try:
+            while True:
+                kind, payload = self.queue.get_nowait()
+                if kind == "finding":
+                    self._add(payload)
+                elif kind == "log":
+                    self.var_status.set(payload[:120])
+                elif kind == "done":
+                    self._on_done(payload)
+                elif kind == "error":
+                    self.btn_run.config(state="normal")
+                    self.btn_stop.config(state="disabled")
+                    self.var_status.set("failed")
+                    self.detail.insert("end", payload)
+        except queue.Empty:
+            pass
+        self.after(80, self._drain)
+
+    def _on_done(self, report):
+        self.report = report
+        self.btn_run.config(state="normal")
+        self.btn_stop.config(state="disabled")
+        bits = [str(len(report.findings)) + " finding(s)"]
+        bits.append(str(report.requests) + " request(s)")
+        if report.mapped:
+            bits.append(str(report.mapped) + " mapped")
+        if report.cached:
+            bits.append(str(report.cached) + " cached")
+        if report.blocked:
+            bits.append(str(report.blocked) + " blocked")
+        if report.skipped:
+            bits.append(str(len(report.skipped)) + " skipped")
+        self.var_status.set(", ".join(bits))
+        if self.artifacts_dir:
+            try:
+                report_writer.write_markdown(
+                    report, self.artifacts_dir / "poc-report.md")
+            except OSError:
+                pass
+
+    # ------------------------------------------------------------------ #
+    # results
+    # ------------------------------------------------------------------ #
+    def _add(self, finding):
+        iid = self.tree.insert(
+            "", "end", tags=(finding.severity.value,),
+            values=(finding.status.value, finding.severity.value,
+                    finding.title, finding.location()))
+        self._items[iid] = finding
+
+    def _show_detail(self, _event=None):
+        selection = self.tree.selection()
+        if not selection:
+            return
+        finding = self._items.get(selection[0])
+        if not finding:
+            return
+        self.detail.delete("1.0", "end")
+        self.detail.insert(
+            "end", finding.title + "\n" + finding.location() + "\n\n")
+        pairs = (
+            ("Description", finding.description),
+            ("Impact", finding.impact),
+            ("Remediation", finding.remediation),
+            ("Evidence", finding.evidence),
+        )
+        for label, value in pairs:
+            if value:
+                self.detail.insert("end", label + "\n" + value + "\n\n")
+
+    def open_artifacts(self):
+        if self.artifacts_dir and self.artifacts_dir.exists():
+            webbrowser.open(self.artifacts_dir.resolve().as_uri())
+        else:
+            messagebox.showinfo("PoC", "No artifacts yet.")
+
+    def export_json(self):
+        if not self.report:
+            messagebox.showinfo("PoC", "Run a PoC first.")
+            return
+        path = filedialog.asksaveasfilename(
+            defaultextension=".json", filetypes=[("JSON", "*.json")])
+        if path:
+            report_writer.write_json(self.report, Path(path))
