@@ -91,11 +91,7 @@ class PocContext:
         self._on_log = on_log
         self._findings: List[PocFinding] = []
         self._artifacts: List[str] = []
-                     
-    def origin(self) -> str:
-        parts = urlsplit(self.target)
-        return f"{parts.scheme}://{parts.netloc}"
-        
+
     # -- logging ----------------------------------------------------------- #
     def log(self, msg: str) -> None:
         if self._on_log:
@@ -155,6 +151,10 @@ class PocContext:
     def url_with(self, url: str, param: str, value: str) -> str:
         from .poc_util import replace_param
         return replace_param(url, param, value)
+
+    def origin(self) -> str:
+        parts = urlsplit(self.target)
+        return f"{parts.scheme}://{parts.netloc}"
 
     # -- evidence ---------------------------------------------------------- #
     def evidence_block(self, req: HttpResult, res: Optional[HttpResult],
@@ -254,6 +254,8 @@ class PocReport:
     artifacts_dir: str = ""
     profile: str = ""
     scan_report: str = ""
+    login: str = ""
+    login_b: str = ""
     resumed: bool = False
     skipped: List[str] = dataclasses.field(default_factory=list)
     results: List[PocResult] = dataclasses.field(default_factory=list)
@@ -290,6 +292,8 @@ class PocReport:
             "target": self.target,
             "profile": self.profile,
             "scan_report": self.scan_report,
+            "login": self.login,
+            "login_b": self.login_b,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "requests": self.requests,
