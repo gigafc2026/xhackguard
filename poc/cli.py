@@ -142,6 +142,8 @@ def cmd_poc(args) -> int:
     counts = report.counts()
     print(f"\nProfile: {report.profile}  Requests: {report.requests}  "
           f"Endpoints: {report.endpoints}")
+    if report.mapped:
+        print(f"Mapped from static report: {report.mapped}")
     if report.cached:
         print(f"Cached responses reused: {report.cached}")
     if report.blocked:
