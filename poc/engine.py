@@ -1,15 +1,16 @@
-"""PoC run orchestration: scope, crawl, execute plugins, artifacts, resume.
+"""PoC run orchestration: scope, target map, execute plugins, artifacts, resume.
+
+Target map
+----------
+With ``from_scan`` the engine maps static findings to concrete URLs and skips
+the crawl entirely when the map is non-empty, so a run only touches endpoints
+that static analysis already flagged. An empty map falls back to the crawler.
 
 State discipline
 ----------------
-The HTTP client lives for exactly one run. It is created in :meth:`run`,
-assigned to ``self._client`` before any module starts, guarded in
-:meth:`_run_one` and released in ``finally`` - so a module can never observe a
-half-initialised engine.
-
-Artifact attachment does not depend on plugin author discipline either: if a
-module writes a file *after* it emitted its finding, the leftover artifact is
-attached to that last finding here instead of being silently dropped.
+The HTTP client lives for exactly one run, is assigned before any module
+starts, guarded in ``_run_one`` and released in ``finally``. Leftover artifacts
+are attached centrally so a module that writes after emitting does not lose it.
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ from core.poc_api import PocContext, PocFinding, PocPlugin, PocReport, PocResult
 from core.poc_util import Endpoint
 from core.scope import Scope
 
-from . import profiles, report as report_writer
+from . import profiles, report as report_writer, routes
 from .crawler import crawl
 from .registry import PocRegistry
 from .state import RunState, StateError
@@ -45,6 +46,9 @@ class PocOptions:
     state: Optional[RunState] = None
     force: bool = False
     cache_ttl: float = 300.0
+    from_scan: Optional[str] = None
+    map_root: Optional[str] = None
+    map_limit: int = 200
     timeout: Optional[float] = None
     rate: Optional[float] = None
     max_requests: Optional[int] = None
@@ -92,6 +96,43 @@ class PocEngine:
                     if p.id in wanted or p.id.split(".")[-1] in wanted]
         return pool
 
+    # -- target map -------------------------------------------------------- #
+    def _build_targets(self, options: PocOptions, scope: Scope,
+                       log: Callable[[str], None]) -> List[Endpoint]:
+        if options.from_scan:
+            try:
+                endpoints, stats = routes.map_report(
+                    options.from_scan, options.url,
+                    root_override=options.map_root, limit=options.map_limit)
+            except Exception as exc:
+                log(f"target map failed: {type(exc).__name__}: {exc}")
+                endpoints, stats = [], None
+            if stats is not None:
+                log(f"mapped {stats.mapped} of {stats.findings} finding(s) "
+                    f"(no route {stats.skipped_no_route}, "
+                    f"no param {stats.skipped_no_param}, "
+                    f"file unreadable {stats.outside_root})")
+            before = len(endpoints)
+            endpoints = [e for e in endpoints if scope.allows(e.url)]
+            if len(endpoints) < before:
+                log(f"{before - len(endpoints)} mapped URL(s) outside scope dropped")
+            if endpoints:
+                return endpoints
+            if options.crawl:
+                log("map is empty - falling back to the crawler")
+
+        if not options.crawl:
+            return [Endpoint(url=options.url)]
+
+        log("Crawling endpoints inside scope...")
+        endpoints = crawl(
+            self.client, options.url,
+            max_pages=int(options.max_pages or 40),
+            allow_external=options.allow_external,
+            scope=scope)
+        log(f"{len(endpoints)} endpoint(s) collected")
+        return endpoints
+
     # -- run --------------------------------------------------------------- #
     def run(self, options: PocOptions,
             on_log: Optional[Callable[[str], None]] = None,
@@ -102,6 +143,7 @@ class PocEngine:
         options = profiles.resolve_options(options)
         log = on_log or (lambda _m: None)
         report = PocReport(target=options.url)
+        report.profile = options.profile or ""
         parts = urlsplit(options.url)
 
         if parts.scheme not in ("http", "https") or not parts.netloc:
@@ -167,6 +209,9 @@ class PocEngine:
                 log("TLS verification disabled")
             if options.collab:
                 log(f"Collaborator: {options.collab}")
+            if options.from_scan:
+                log(f"Target map: {options.from_scan}")
+                report.scan_report = options.from_scan
 
             if state is not None:
                 restored = state.restore_findings()
@@ -181,18 +226,10 @@ class PocEngine:
                     report.skipped = done
                     log(f"skipping {len(done)} completed module(s)")
 
-            if options.crawl:
-                log("Crawling endpoints inside scope...")
-                endpoints: List[Endpoint] = crawl(
-                    http, options.url,
-                    max_pages=int(options.max_pages or 40),
-                    allow_external=options.allow_external,
-                    scope=scope)
-                config["_endpoints"] = endpoints
-                report.endpoints = len(endpoints)
-                log(f"{len(endpoints)} endpoint(s) collected")
-            else:
-                config["_endpoints"] = [Endpoint(url=options.url)]
+            endpoints = self._build_targets(options, scope, log)
+            config["_endpoints"] = endpoints
+            report.endpoints = len(endpoints)
+            report.mapped = sum(1 for e in endpoints if e.source_ref)
 
             plugins = self._selected(options)
             if state is not None:
@@ -295,12 +332,6 @@ class PocEngine:
 
     @staticmethod
     def _attach_leftover_artifacts(ctx: PocContext, findings: List[PocFinding]) -> None:
-        """Attach files written after the final emit() to that finding.
-
-        Plugins are supposed to build the artifact first and pass it to
-        ``emit(artifacts=[...])``. This keeps a module that gets the order
-        wrong from losing its PoC file.
-        """
         leftover = list(ctx._artifacts)
         if not leftover:
             return
