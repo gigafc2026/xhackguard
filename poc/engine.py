@@ -1,10 +1,10 @@
-"""PoC run orchestration: scope, target map, execute plugins, artifacts, resume.
+"""PoC run orchestration: scope, login, target map, modules, artifacts, resume.
 
-Target map
-----------
-With ``from_scan`` the engine maps static findings to concrete URLs and skips
-the crawl entirely when the map is non-empty, so a run only touches endpoints
-that static analysis already flagged. An empty map falls back to the crawler.
+Login
+-----
+With ``login_url`` the engine submits the form before anything else. A failed
+account A aborts the run unless ``require_login`` is off. Account B gets its own
+client, used only by modules that compare sessions.
 
 State discipline
 ----------------
@@ -29,7 +29,7 @@ from core.poc_api import PocContext, PocFinding, PocPlugin, PocReport, PocResult
 from core.poc_util import Endpoint
 from core.scope import Scope
 
-from . import profiles, report as report_writer, routes
+from . import auth, profiles, report as report_writer, routes
 from .crawler import crawl
 from .registry import PocRegistry
 from .state import RunState, StateError
@@ -63,8 +63,6 @@ class PocOptions:
     cookie: str = ""
     collab: str = ""
     jwt: str = ""
-    artifacts_dir: Optional[Path] = None
-    plugin_ids: Optional[Sequence[str]] = None
     login_url: Optional[str] = None
     login_fields: List[str] = field(default_factory=list)
     login_ok: str = ""
@@ -74,6 +72,8 @@ class PocOptions:
     account_b: str = ""
     require_login: bool = True
     idor_limit: int = 30
+    artifacts_dir: Optional[Path] = None
+    plugin_ids: Optional[Sequence[str]] = None
 
 
 class PocEngine:
@@ -142,6 +142,52 @@ class PocEngine:
         log(f"{len(endpoints)} endpoint(s) collected")
         return endpoints
 
+    # -- login ------------------------------------------------------------- #
+    def _login(self, options: PocOptions, http: HttpClient,
+               log: Callable[[str], None],
+               config: Dict[str, object]) -> Optional[HttpClient]:
+        """Authenticate account A on ``http`` and optionally B on a new client.
+
+        Returns the B client, or ``None``. Raises :class:`auth.AuthError` when A
+        fails and ``require_login`` is set.
+        """
+        if not options.login_url:
+            return None
+
+        spec = auth.LoginSpec(
+            url=options.login_url,
+            fields=list(options.login_fields),
+            json_body=options.login_json,
+            ok_marker=options.login_ok,
+            fail_marker=options.login_fail,
+        )
+
+        user_a, pass_a = auth.split_credentials(options.account_a)
+        result_a = auth.login(http, spec, user_a, pass_a)
+        log(f"login A: {'ok' if result_a.ok else result_a.reason}")
+        if not result_a.ok and options.require_login:
+            raise auth.AuthError("login failed for account A: " + result_a.reason)
+
+        if not options.account_b:
+            return None
+
+        user_b, pass_b = auth.split_credentials(options.account_b)
+        session_b = HttpClient(
+            timeout=options.timeout or 10.0,
+            verify_tls=options.verify_tls,
+            rate=options.rate or 0.0,
+            max_requests=min(120, (options.max_requests or 400) // 3),
+            headers=options.headers,
+            scope=options.scope,
+        )
+        result_b = auth.login(session_b, spec, user_b, pass_b)
+        log(f"login B: {'ok' if result_b.ok else result_b.reason}")
+        if result_b.ok:
+            config["_clients"] = {"a": http, "b": session_b}
+            return session_b
+        session_b.close()
+        return None
+
     # -- run --------------------------------------------------------------- #
     def run(self, options: PocOptions,
             on_log: Optional[Callable[[str], None]] = None,
@@ -207,46 +253,16 @@ class PocEngine:
             "jwt": options.jwt,
             "allow_state_changing": str(bool(options.allow_state_changing)),
             "max_params": int(options.max_params_per_module or 10),
+            "idor_limit": int(options.idor_limit or 30),
         }
-session_b: Optional[HttpClient] = None
-        config_login = {
-            "login": "", "login_b": "",
-        }
+
+        session_b: Optional[HttpClient] = None
 
         try:
             log(f"Target: {options.url}")
             log(f"Profile: {options.profile} "
                 f"(rate {http.rate}/s, budget {http.max_requests})")
             log(f"Scope: {scope.describe()}")
-            if options.login_url:
-                spec = auth.LoginSpec(
-                    url=options.login_url, fields=list(options.login_fields),
-                    json_body=options.login_json,
-                    ok_marker=options.login_ok, fail_marker=options.login_fail)
-                if options.account_a:
-                    user, password = auth.split_credentials(options.account_a)
-                    res_a = auth.login(http, spec, user, password)
-                    config_login["login"] = "ok" if res_a.ok else res_a.reason
-                    log(f"login A: {config_login['login']}")
-                    if not res_a.ok and options.require_login:
-                        report.results.append(PocResult(
-                            plugin_id="auth", plugin_name="auth", ok=False,
-                            error="login failed for account A: " + res_a.reason))
-                        return report
-                if options.account_b:
-                    user_b, pass_b = auth.split_credentials(options.account_b)
-                    session_b = HttpClient(
-                        timeout=options.timeout or 10.0,
-                        verify_tls=options.verify_tls,
-                        rate=options.rate or 0.0,
-                        max_requests=min(120, (options.max_requests or 400) // 3),
-                        headers=options.headers,
-                        scope=scope)
-                    res_b = auth.login(session_b, spec, user_b, pass_b)
-                    config_login["login_b"] = "ok" if res_b.ok else res_b.reason
-                    log(f"login B: {config_login['login_b']}")
-                    if res_b.ok:
-                        config["_clients"] = {"a": http, "b": session_b}
             if not options.verify_tls:
                 log("TLS verification disabled")
             if options.collab:
@@ -254,6 +270,12 @@ session_b: Optional[HttpClient] = None
             if options.from_scan:
                 log(f"Target map: {options.from_scan}")
                 report.scan_report = options.from_scan
+
+            if options.login_url:
+                session_b = self._login(options, http, log, config)
+                report.login = "ok" if http.export_cookies() else "attempted"
+                if session_b is not None:
+                    report.login_b = "ok"
 
             if state is not None:
                 restored = state.restore_findings()
@@ -297,6 +319,10 @@ session_b: Optional[HttpClient] = None
                 else:
                     first = (result.error or "unknown").splitlines()[0]
                     log(f"   error: {first}")
+        except auth.AuthError as exc:
+            log(f"login aborted: {exc}")
+            report.results.append(PocResult(
+                plugin_id="auth", plugin_name="auth", ok=False, error=str(exc)))
         finally:
             report.requests = http.count
             report.blocked = http.blocked
@@ -307,6 +333,11 @@ session_b: Optional[HttpClient] = None
                 http.close()
             finally:
                 self._client = None
+            if session_b is not None:
+                try:
+                    session_b.close()
+                except Exception:
+                    pass
 
         if artifacts and report.artifacts_dir:
             report_writer.write_index(report, Path(report.artifacts_dir))
