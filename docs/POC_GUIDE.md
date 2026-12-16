@@ -26,10 +26,7 @@ Default is `normal`. A flag you pass explicitly always wins, so
 ## Scope
 
 ```text
-`--scope scope.txt` blocks everything else and the file is authoritative: list
-the target host yourself. Blocked URLs cost no budget and are counted in the
-report. Without a scope file only the target host is reachable, even with
-`--allow-external`.
+# scope.txt
 staging.example.com
 *.example.com/api/*
 !example.com/logout
