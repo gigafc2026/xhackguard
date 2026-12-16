@@ -1,4 +1,4 @@
-"""PoC run orchestration: crawl, execute plugins, collect artifacts.
+"""PoC run orchestration: scope, crawl, execute plugins, artifacts, resume.
 
 State discipline
 ----------------
@@ -26,12 +26,13 @@ from urllib.parse import urlsplit
 from core.http_client import BudgetExceeded, HttpClient
 from core.poc_api import PocContext, PocFinding, PocPlugin, PocReport, PocResult
 from core.poc_util import Endpoint
+from core.scope import Scope
 
-from . import report as report_writer
+from . import profiles, report as report_writer
 from .crawler import crawl
 from .registry import PocRegistry
+from .state import RunState, StateError
 
-# How long one module may run, relative to the per-request timeout.
 MODULE_TIMEOUT_FACTOR = 6
 MODULE_TIMEOUT_FLOOR = 30.0
 
@@ -39,15 +40,21 @@ MODULE_TIMEOUT_FLOOR = 30.0
 @dataclass
 class PocOptions:
     url: str
-    timeout: float = 10.0
-    rate: float = 4.0
-    max_requests: int = 400
-    max_pages: int = 40
+    profile: Optional[str] = None
+    scope: Optional[Scope] = None
+    state: Optional[RunState] = None
+    force: bool = False
+    cache_ttl: float = 300.0
+    timeout: Optional[float] = None
+    rate: Optional[float] = None
+    max_requests: Optional[int] = None
+    max_pages: Optional[int] = None
+    max_params_per_module: Optional[int] = None
     verify_tls: bool = True
-    follow_redirects: bool = False
-    allow_state_changing: bool = False
+    follow_redirects: Optional[bool] = None
+    allow_state_changing: Optional[bool] = None
     allow_external: bool = False
-    crawl: bool = True
+    crawl: Optional[bool] = None
     headers: Dict[str, str] = field(default_factory=dict)
     cookie: str = ""
     collab: str = ""
@@ -92,6 +99,7 @@ class PocEngine:
         if self._running:
             raise RuntimeError("a PoC run is already in progress")
 
+        options = profiles.resolve_options(options)
         log = on_log or (lambda _m: None)
         report = PocReport(target=options.url)
         parts = urlsplit(options.url)
@@ -103,6 +111,22 @@ class PocEngine:
             report.finished_at = time.time()
             return report
 
+        scope = options.scope or Scope.for_target(options.url)
+        if not scope.allows(options.url):
+            report.results.append(PocResult(
+                plugin_id="engine", plugin_name="engine", ok=False,
+                error=f"target itself is out of scope ({scope.source})"))
+            report.finished_at = time.time()
+            return report
+
+        state = options.state
+        if state is not None and state.target and state.target != options.url \
+                and not options.force:
+            raise StateError(
+                f"state belongs to {state.target}, not {options.url} (use --force)")
+        if state is not None and not state.target:
+            state.target = options.url
+
         self._cancel.clear()
         self._running = True
 
@@ -112,13 +136,16 @@ class PocEngine:
             report.artifacts_dir = str(artifacts)
 
         http = HttpClient(
-            timeout=options.timeout,
+            timeout=options.timeout or 10.0,
             verify_tls=options.verify_tls,
-            follow_redirects=options.follow_redirects,
-            rate=options.rate,
-            max_requests=options.max_requests,
+            follow_redirects=bool(options.follow_redirects),
+            rate=options.rate or 0.0,
+            max_requests=options.max_requests or 400,
             headers=options.headers,
             cookie=options.cookie,
+            scope=scope,
+            state=state,
+            cache_ttl=options.cache_ttl,
         )
         self._client = http
 
@@ -127,31 +154,49 @@ class PocEngine:
             "base": options.url,
             "collab": options.collab,
             "jwt": options.jwt,
-            "allow_state_changing": str(options.allow_state_changing),
+            "allow_state_changing": str(bool(options.allow_state_changing)),
+            "max_params": int(options.max_params_per_module or 10),
         }
 
         try:
             log(f"Target: {options.url}")
+            log(f"Profile: {options.profile} "
+                f"(rate {http.rate}/s, budget {http.max_requests})")
+            log(f"Scope: {scope.describe()}")
+            if not options.verify_tls:
+                log("TLS verification disabled")
+            if options.collab:
+                log(f"Collaborator: {options.collab}")
+
+            if state is not None:
+                restored = state.restore_findings()
+                if restored:
+                    report.resumed = True
+                    report.results.append(PocResult(
+                        plugin_id="resume", plugin_name="resume",
+                        findings=restored))
+                    log(f"resumed {len(restored)} finding(s) from {state.path}")
+                done = sorted(state.completed)
+                if done:
+                    report.skipped = done
+                    log(f"skipping {len(done)} completed module(s)")
+
             if options.crawl:
-                log("Crawling same-origin endpoints...")
+                log("Crawling endpoints inside scope...")
                 endpoints: List[Endpoint] = crawl(
                     http, options.url,
-                    max_pages=options.max_pages,
-                    allow_external=options.allow_external)
+                    max_pages=int(options.max_pages or 40),
+                    allow_external=options.allow_external,
+                    scope=scope)
                 config["_endpoints"] = endpoints
                 report.endpoints = len(endpoints)
                 log(f"{len(endpoints)} endpoint(s) collected")
             else:
                 config["_endpoints"] = [Endpoint(url=options.url)]
 
-            if options.collab:
-                log(f"Collaborator: {options.collab}")
-            if not options.verify_tls:
-                log("TLS verification disabled")
-
             plugins = self._selected(options)
-            if not plugins:
-                log("No PoC module selected")
+            if state is not None:
+                plugins = [p for p in plugins if not state.is_done(p.id)]
             log(f"Running {len(plugins)} PoC module(s)")
 
             for plugin in plugins:
@@ -161,6 +206,12 @@ class PocEngine:
                 log(f"-> {plugin.name}")
                 result = self._run_one(plugin, options, config, log, on_finding)
                 report.results.append(result)
+                if state is not None and result.ok:
+                    state.mark_done(plugin.id, result.findings, result.requests)
+                    try:
+                        state.save()
+                    except Exception as exc:
+                        log(f"   state save failed: {exc}")
                 if result.ok:
                     log(f"   {len(result.findings)} finding(s), "
                         f"{result.requests} request(s)")
@@ -169,6 +220,8 @@ class PocEngine:
                     log(f"   error: {first}")
         finally:
             report.requests = http.count
+            report.blocked = http.blocked
+            report.cached = http.cached
             report.finished_at = time.time()
             self._running = False
             try:
@@ -184,7 +237,7 @@ class PocEngine:
     def _run_one(self, plugin: PocPlugin, options: PocOptions,
                  config: Dict[str, object], log: Callable[[str], None],
                  on_finding: Optional[Callable[[PocFinding], None]]) -> PocResult:
-        client = self.client  # raises if the engine was torn down
+        client = self.client
 
         result = PocResult(plugin_id=plugin.id, plugin_name=plugin.name)
         ctx = PocContext(
@@ -203,7 +256,6 @@ class PocEngine:
                 plugin.run(ctx)
                 box.put(("ok", time.perf_counter() - started, ""))
             except BudgetExceeded as exc:
-                # Not a failure: the run simply ran out of requests.
                 box.put(("ok", time.perf_counter() - started, f"budget: {exc}"))
             except Exception:
                 box.put(("error", time.perf_counter() - started,
@@ -216,7 +268,7 @@ class PocEngine:
 
         thread = threading.Thread(target=worker, name=f"poc-{plugin.id}", daemon=True)
         thread.start()
-        limit = options.timeout * MODULE_TIMEOUT_FACTOR + MODULE_TIMEOUT_FLOOR
+        limit = (options.timeout or 10.0) * MODULE_TIMEOUT_FACTOR + MODULE_TIMEOUT_FLOOR
         try:
             status, elapsed, note = box.get(timeout=limit)
         except queue.Empty:
