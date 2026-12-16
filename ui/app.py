@@ -10,18 +10,20 @@ Layout
 ┌──────────────────────────────────────────────────────────────────────┐
 │ header: name + version | Scan | Cancel | Export | Reload Plugins      │
 ├──────────────────────────────────────────────────────────────────────┤
-│ tabs: Scan (target) | Findings | Modules | Log | About               │
+│ tabs: Scan (target) | Findings | PoC | Modules | Log | About          │
 │                                                                      │
 │  Scan tab:  target path / picker, filters, plugin checklist,          │
 │             severity floor, run button, live progress bar             │
 │  Findings:  sortable tree, severity colouring, double-click detail    │
+│  PoC:       active verification against a running URL + artifacts     │
 │  Modules:   table of discovered plugins + versions + load errors      │
 │  Log:       raw engine log                                            │
 └──────────────────────────────────────────────────────────────────────┘
 
 Threading model: the engine runs in a worker thread; UI updates are marshalled
 through a queue that the Tk main loop drains every 80ms. Nothing touches Tk
-from the worker.
+from the worker. The PoC tab owns its own queue and thread and follows the same
+rule.
 """
 
 from __future__ import annotations
@@ -112,6 +114,7 @@ class XHackGuardApp:
 
         self.registry = PluginRegistry(self.base / "plugins")
         self.load_errors: List[str] = []
+        self.startup_errors: List[str] = []
         try:
             self.registry.discover()
         except Exception:
@@ -122,6 +125,8 @@ class XHackGuardApp:
         self.scan_thread: Optional[threading.Thread] = None
         self.filtered_findings: List[Finding] = []
         self._findings_by_iid: Dict[str, Finding] = {}
+
+        self.poc_tab = None
 
         self.var_target = StringVar()
         self.var_include = StringVar()
@@ -139,6 +144,8 @@ class XHackGuardApp:
         self._build_layout()
         self._populate_plugins()
         self._populate_modules()
+        for err in self.startup_errors:
+            self._log(err)
         self.root.after(80, self._drain_queue)
 
     # ------------------------------------------------------------------ #
@@ -243,6 +250,7 @@ class XHackGuardApp:
 
         self._build_scan_tab()
         self._build_findings_tab()
+        self._build_poc_tab()
         self._build_modules_tab()
         self._build_log_tab()
         self._build_about_tab()
@@ -250,6 +258,7 @@ class XHackGuardApp:
     # ------------------------------------------------------------------ #
     def _build_scan_tab(self):
         outer = ttk.Frame(self.nb)
+        self.scan_tab = outer
         self.nb.add(outer, text="  Scan  ")
 
         # --- target ---------------------------------------------------- #
@@ -313,6 +322,7 @@ class XHackGuardApp:
     # ------------------------------------------------------------------ #
     def _build_findings_tab(self):
         outer = ttk.Frame(self.nb)
+        self.findings_tab = outer
         self.nb.add(outer, text="  Findings  ")
 
         bar = ttk.Frame(outer)
@@ -359,8 +369,26 @@ class XHackGuardApp:
         self._sort_state = {}
 
     # ------------------------------------------------------------------ #
+    def _build_poc_tab(self):
+        """Host the active verification tab. Missing poc package is survivable."""
+        try:
+            from .poc_tab import PocTab
+        except Exception:
+            self.startup_errors.append(
+                "PoC tab unavailable:\n" + traceback.format_exc(limit=3))
+            frame = ttk.Frame(self.nb)
+            ttk.Label(frame, text="PoC modules are not installed - see the Log tab.",
+                      style="Dim.TLabel").pack(anchor="w", padx=16, pady=16)
+            self.nb.add(frame, text="  PoC  ")
+            self.poc_tab = None
+            return
+        self.poc_tab = PocTab(self.nb, app=self)
+        self.nb.add(self.poc_tab, text="  PoC  ")
+
+    # ------------------------------------------------------------------ #
     def _build_modules_tab(self):
         outer = ttk.Frame(self.nb)
+        self.modules_tab = outer
         self.nb.add(outer, text="  Modules  ")
 
         info = ttk.Label(
@@ -386,6 +414,7 @@ class XHackGuardApp:
     # ------------------------------------------------------------------ #
     def _build_log_tab(self):
         outer = ttk.Frame(self.nb)
+        self.log_tab = outer
         self.nb.add(outer, text="  Log  ")
 
         bar = ttk.Frame(outer)
@@ -406,13 +435,14 @@ class XHackGuardApp:
     # ------------------------------------------------------------------ #
     def _build_about_tab(self):
         outer = ttk.Frame(self.nb)
+        self.about_tab = outer
         self.nb.add(outer, text="  About  ")
 
         wrap = ttk.Frame(outer)
         wrap.pack(fill=BOTH, expand=True, padx=24, pady=20)
 
         ttk.Label(wrap, text=f"{APP_NAME} {APP_VERSION}", style="H1.TLabel").pack(anchor="w")
-        ttk.Label(wrap, text="Static security analyzer for applications and websites "
+        ttk.Label(wrap, text="Security analyzer for applications and websites "
                              "you own or are authorised to test.",
                   style="Dim.TLabel").pack(anchor="w", pady=(2, 16))
 
@@ -422,19 +452,28 @@ class XHackGuardApp:
             "  C#, .NET, config files, dependency manifests) and reports weaknesses:\n"
             "  injection, XSS, secrets, broken access control, unsafe configuration,\n"
             "  vulnerable dependencies and supply-chain risks.\n\n"
+            "PoC mode\n"
+            "  The PoC tab is opt-in and active: it sends rate-limited requests to a\n"
+            "  running instance you own, confirms a finding with a marker or a\n"
+            "  differential, and writes a reproducible artifact (curl, shell, HTML).\n"
+            "  Defaults are GET/HEAD/OPTIONS only, 4 requests per second, 400 request\n"
+            "  ceiling, same-origin crawl, redirects not followed. Supply a cookie or\n"
+            "  header for authenticated areas, and --state-changing for POST probes.\n"
+            "  The static tabs stay fully offline.\n\n"
             "How features are added later\n"
-            "  Every check is a plugin under plugins\\. Each plugin is one Python\n"
-            "  package exposing a Plugin subclass. Add a folder, press Reload\n"
-            "  Plugins, and the new check is available. See plugins\\example_plugin\\\n"
-            "  for a working template and docs\\PLUGIN_GUIDE.md for the full API.\n\n"
+            "  Every check is a plugin under plugins\\ (static) or poc\\plugins\\\n"
+            "  (active). Each plugin is one Python package exposing a subclass. Add a\n"
+            "  folder, press Reload Plugins, and the new check is available. See\n"
+            "  plugins\\example_plugin\\ and docs\\PLUGIN_GUIDE.md, or docs\\POC_GUIDE.md\n"
+            "  for the active API.\n\n"
             "What it is not\n"
-            "  Static analysis. It reads code, it does not attack a running server.\n"
             "  Findings are leads to verify, not proven exploits. Confirm each one\n"
             "  before you act on it, and fix in priority order: critical and high\n"
-            "  first.\n\n"
+            "  first. The PoC tab covers a slice of classes; blind SSRF, stored XSS,\n"
+            "  race conditions and business logic still need a human.\n\n"
             "Scope\n"
-            "  Only scan code you own or are authorised to assess. The tool makes\n"
-            "  no network requests and never modifies the target."
+            "  Only test what you own or are authorised to assess. Static scans never\n"
+            "  modify files; PoC runs only send requests and write into poc_out\\."
         )
         txt = tk.Text(wrap, bg=BG_PANEL, fg=FG, relief="flat", font=(MONO[0], 9),
                       wrap="word", padx=14, pady=12, height=22)
@@ -451,6 +490,9 @@ class XHackGuardApp:
         ttk.Button(btns, text="Open plugin guide",
                    command=lambda: open_path(str(self.base / "docs" / "PLUGIN_GUIDE.md"))
                    ).pack(side=LEFT)
+        ttk.Button(btns, text="Open PoC guide",
+                   command=lambda: open_path(str(self.base / "docs" / "POC_GUIDE.md"))
+                   ).pack(side=LEFT, padx=8)
 
     # ------------------------------------------------------------------ #
     # Plugin list
@@ -564,7 +606,7 @@ class XHackGuardApp:
         self.btn_cancel.state(["!disabled"])
         self._clear_log()
         self._log(f"=== {APP_NAME} {APP_VERSION} scan ===")
-        self.nb.select(3)  # log tab
+        self.nb.select(self.log_tab)
 
         def worker():
             try:
@@ -636,7 +678,7 @@ class XHackGuardApp:
             self._log(f"ERROR in {r.plugin_name}: {(r.error or '').splitlines()[0]}")
 
         self.refresh_findings()
-        self.nb.select(1)  # findings tab
+        self.nb.select(self.findings_tab)
 
         if self.var_open_report.get() and report.findings:
             self._export_and_open("html")
@@ -811,6 +853,14 @@ class XHackGuardApp:
             return
         self._populate_plugins()
         self._populate_modules()
+        if self.poc_tab is not None:
+            try:
+                self.poc_tab.plugins = self.poc_tab.registry.discover()
+                for err in self.poc_tab.registry.errors:
+                    self._log("poc module error: " + err.splitlines()[0])
+            except Exception:
+                self._log("poc module reload failed: "
+                          + traceback.format_exc(limit=2))
         n = len(self.registry.records)
         self.var_status.set(f"{n} module(s) loaded")
         self._log(f"plugins reloaded: {n} module(s)")
