@@ -69,11 +69,15 @@ class AuthTests(unittest.TestCase):
             account_a="alice:a", account_b="bob:b",
             plugin_ids=["poc.idor"]))
         titles = " ".join(f.title for f in report.findings)
-        self.assertIn("IDOR", titles)
+        detail = ("errors=" + repr([r.error for r in report.results if not r.ok])
+                  + " login=" + report.login
+                  + " login_b=" + report.login_b
+                  + " endpoints=" + str(report.endpoints))
+        self.assertIn("IDOR", titles, detail)
         self.assertTrue(any("/note" in f.url for f in report.findings))
         self.assertFalse(any("/secret" in f.url for f in report.findings))
-        self.assertEqual(report.login, "ok")
-        self.assertEqual(report.login_b, "ok")
+        self.assertEqual(report.login, "ok", detail)
+        self.assertEqual(report.login_b, "ok", detail)
 
     def test_login_failure_aborts_when_required(self):
         engine = PocEngine(self.registry)
