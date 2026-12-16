@@ -1,4 +1,4 @@
-"""One-level same-origin crawler: links, query params, forms."""
+"""One-level crawler constrained by scope: links, query params, forms."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from urllib.parse import urljoin, urlsplit, urlunsplit, parse_qsl
 
 from core.http_client import HttpClient
 from core.poc_util import Endpoint, same_origin
+from core.scope import Scope
 
 TOKEN_HINTS = ("csrf", "token", "nonce", "_wpnonce", "authenticity", "xsrf")
 SKIP_EXT = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".css", ".woff",
@@ -24,10 +25,10 @@ class _Parser(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
-        if tag in ("a", "link", "script", "iframe") and attrs.get("href") or tag in ("script", "iframe") and attrs.get("src"):
-            ref = attrs.get("href") or attrs.get("src")
-            if ref:
-                self.links.append(urljoin(self.base, ref))
+        if tag in ("a", "link") and attrs.get("href"):
+            self.links.append(urljoin(self.base, attrs["href"]))
+        if tag in ("script", "iframe") and attrs.get("src"):
+            self.links.append(urljoin(self.base, attrs["src"]))
         if tag == "form":
             self._form = {
                 "action": urljoin(self.base, attrs.get("action") or self.base),
@@ -40,7 +41,7 @@ class _Parser(HTMLParser):
             name = attrs.get("name")
             if name:
                 self._form["fields"].append(name)
-                if any(h in name.lower() for h in TOKEN_HINTS):
+                if any(hint in name.lower() for hint in TOKEN_HINTS):
                     self._form["has_token"] = True
             if (attrs.get("type") or "").lower() == "file":
                 self._form["enctype"] = "multipart/form-data"
@@ -57,20 +58,25 @@ def _clean(url: str) -> str:
 
 
 def crawl(client: HttpClient, base: str, max_pages: int = 40,
-          allow_external: bool = False) -> List[Endpoint]:
+          allow_external: bool = False,
+          scope: Optional[Scope] = None) -> List[Endpoint]:
     endpoints: List[Endpoint] = []
     seen = set()
 
+    def in_scope(url: str) -> bool:
+        if scope is not None:
+            return scope.allows(url)
+        return allow_external or same_origin(url, base)
+
     def add(url: str, **kw) -> None:
         url = _clean(url)
-        if url in seen:
-            return
-        if not allow_external and not same_origin(url, base):
+        if url in seen or not in_scope(url):
             return
         if urlsplit(url).path.lower().endswith(SKIP_EXT):
             return
         seen.add(url)
-        params = [name for name, _ in parse_qsl(urlsplit(url).query, keep_blank_values=True)]
+        params = [name for name, _ in
+                  parse_qsl(urlsplit(url).query, keep_blank_values=True)]
         endpoints.append(Endpoint(url=url, params=params, **kw))
 
     add(base)
@@ -78,7 +84,7 @@ def crawl(client: HttpClient, base: str, max_pages: int = 40,
     while queue and len(endpoints) < max_pages:
         page = queue.pop(0)
         res = client.get(page)
-        if res.error or "html" not in res.header("content-type"):
+        if res.error or res.blocked or "html" not in res.header("content-type"):
             continue
         parser = _Parser(page)
         try:
@@ -93,7 +99,7 @@ def crawl(client: HttpClient, base: str, max_pages: int = 40,
                 queue.append(_clean(link))
         for form in parser.forms:
             action = _clean(form["action"])
-            if not allow_external and not same_origin(action, base):
+            if not in_scope(action):
                 continue
             if form["method"] == "GET":
                 add(action, params=form["fields"])
