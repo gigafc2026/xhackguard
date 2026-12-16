@@ -25,7 +25,8 @@ def add_arguments(parser) -> None:
     group.add_argument("--rate", type=float, default=4.0, help="requests per second")
     group.add_argument("--max-requests", type=int, default=400)
     group.add_argument("--max-pages", type=int, default=40)
-    group.add_argument("--timeout", type=float, default=10.0)
+    group.add_argument("--http-timeout", type=float, default=10.0,
+                       help="per-request timeout in seconds")
     group.add_argument("--insecure", action="store_true", help="skip TLS verification")
     group.add_argument("--follow-redirects", action="store_true")
     group.add_argument("--state-changing", action="store_true",
@@ -68,7 +69,7 @@ def cmd_poc(args) -> int:
 
     options = PocOptions(
         url=args.poc,
-        timeout=args.timeout, rate=args.rate, max_requests=args.max_requests,
+        timeout=args.http_timeout, rate=args.rate, max_requests=args.max_requests,
         max_pages=args.max_pages, verify_tls=not args.insecure,
         follow_redirects=args.follow_redirects,
         allow_state_changing=args.state_changing,
