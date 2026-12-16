@@ -20,8 +20,8 @@ import hashlib
 import re
 from enum import Enum
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Optional, Sequence
-from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
+from typing import Callable, Dict, List, Optional, Sequence
+from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
 from .http_client import BudgetExceeded, HttpClient, HttpResult
 from .plugin_api import Severity
@@ -30,10 +30,10 @@ MAX_EVIDENCE = 4000
 
 
 class Status(str, Enum):
-    CONFIRMED = "confirmed"   # differential or marker proof, reproducible
-    LIKELY = "likely"         # strong signal, one manual step left
-    OBSERVED = "observed"     # condition seen, exploitation path unclear
-    INFO = "info"             # context / hardening note
+    CONFIRMED = "confirmed"
+    LIKELY = "likely"
+    OBSERVED = "observed"
+    INFO = "info"
 
     @property
     def rank(self) -> int:
@@ -79,7 +79,7 @@ class PocFinding:
 
 
 class PocContext:
-    def __init__(self, target: str, http: HttpClient, config: Dict[str, str],
+    def __init__(self, target: str, http: HttpClient, config: Dict[str, object],
                  *, artifacts_dir: Optional[Path] = None,
                  on_log: Optional[Callable[[str], None]] = None,
                  plugin_id: str = ""):
@@ -135,7 +135,7 @@ class PocContext:
             res = self.http.get(url, **kw)
         except BudgetExceeded:
             raise
-        if res.error:
+        if res.error and not res.blocked:
             self.log(f"request failed: {url} ({res.error})")
         return res
 
@@ -143,9 +143,10 @@ class PocContext:
     def endpoints(self) -> List:
         return self.config.get("_endpoints", [])  # type: ignore[return-value]
 
-    def pick(self, kind: str, limit: int = 10) -> List[tuple]:
+    def pick(self, kind: str, limit: int = 0) -> List[tuple]:
         from .poc_util import pick_params
-        return pick_params(self.endpoints(), self.target, kind, limit)
+        cap = limit or int(self.config.get("max_params", 10) or 10)
+        return pick_params(self.endpoints(), self.target, kind, cap)
 
     def url_with(self, url: str, param: str, value: str) -> str:
         from .poc_util import replace_param
@@ -166,7 +167,9 @@ class PocContext:
         if res is None:
             lines.append("(no response)")
         else:
-            lines.append(f"HTTP {res.status} {res.reason}  ({res.elapsed * 1000:.0f} ms)")
+            flags = " [cached]" if res.cached else (" [blocked]" if res.blocked else "")
+            lines.append(f"HTTP {res.status} {res.reason}  "
+                         f"({res.elapsed * 1000:.0f} ms){flags}")
             for key, value in list(redact_headers(res.headers).items())[:20]:
                 lines.append(f"{key}: {value}")
             lines.append("")
@@ -192,7 +195,7 @@ class PocPlugin(abc.ABC):
     author: str = "XHackGuard"
     order: int = 100
     enabled_by_default: bool = True
-    needs: Sequence[str] = ()          # "params", "forms", "auth", "collab"
+    needs: Sequence[str] = ()
     references: Sequence[str] = ()
 
     def available(self) -> tuple:
@@ -240,8 +243,13 @@ class PocReport:
     started_at: float = dataclasses.field(default_factory=__import__("time").time)
     finished_at: float = 0.0
     requests: int = 0
+    blocked: int = 0
+    cached: int = 0
     endpoints: int = 0
     artifacts_dir: str = ""
+    profile: str = ""
+    resumed: bool = False
+    skipped: List[str] = dataclasses.field(default_factory=list)
     results: List[PocResult] = dataclasses.field(default_factory=list)
     app_version: str = "1.1.0"
 
@@ -274,11 +282,16 @@ class PocReport:
             "mode": "poc",
             "app_version": self.app_version,
             "target": self.target,
+            "profile": self.profile,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "requests": self.requests,
+            "blocked": self.blocked,
+            "cached": self.cached,
             "endpoints": self.endpoints,
             "artifacts_dir": self.artifacts_dir,
+            "resumed": self.resumed,
+            "skipped": self.skipped,
             "counts": self.counts(),
             "status_counts": self.status_counts(),
             "results": [r.to_dict() for r in self.results],
