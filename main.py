@@ -6,6 +6,7 @@ Usage
     python main.py                     # launch the GUI
     python main.py --scan PATH         # headless scan, print summary
     python main.py --scan PATH --html out.html
+    python main.py --poc URL           # active PoC verification
     python main.py --list-plugins      # show discovered modules
     python main.py --self-test         # verify the install works
 """
@@ -162,13 +163,18 @@ def main(argv=None) -> int:
     parser.add_argument("--list-plugins", action="store_true", help="list modules and exit")
     parser.add_argument("--self-test", action="store_true",
                         help="scan the bundled vulnerable fixture and verify detection")
-    from poc.cli import add_arguments, cmd_poc
-    add_arguments(parser)
+
+    cmd_poc = None
+    poc_error = ""
+    try:
+        from poc.cli import add_arguments, cmd_poc as _cmd_poc
+        add_arguments(parser)
+        cmd_poc = _cmd_poc
+    except Exception as exc:
+        poc_error = f"{type(exc).__name__}: {exc}"
+
     args = parser.parse_args(argv)
-if args.list_poc:
-        return cmd_poc(args)
-    if args.poc:
-        return cmd_poc(args)
+
     try:
         reg = build_registry()
     except Exception:
@@ -177,6 +183,14 @@ if args.list_poc:
 
     if args.list_plugins:
         return cmd_list(reg)
+
+    if getattr(args, "list_poc", False) or getattr(args, "poc", None):
+        if cmd_poc is None:
+            print("PoC mode is unavailable: " + (poc_error or "poc package missing"),
+                  file=sys.stderr)
+            return 2
+        return cmd_poc(args)
+
     if args.self_test:
         return cmd_self_test(reg)
     if args.scan:
