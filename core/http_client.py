@@ -247,6 +247,12 @@ class HttpClient:
 
     def post(self, url: str, **kw) -> HttpResult:
         return self.request("POST", url, **kw)
+def export_cookies(self) -> Dict[str, str]:
+        return {cookie.name: cookie.value for cookie in self._jar}
 
+    def import_cookies(self, mapping: Dict[str, str]) -> None:
+        if mapping:
+            self.cookie = "; ".join(f"{k}={v}" for k, v in mapping.items())
+            
     def close(self) -> None:
         self._openers.clear()
