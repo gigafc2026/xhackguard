@@ -13,7 +13,6 @@ Nothing here is destructive on its own - the caller decides the method.
 from __future__ import annotations
 
 import gzip
-import hashlib
 import http.cookiejar
 import socket
 import ssl
@@ -218,6 +217,11 @@ class HttpClient:
                 result.body = self._read(exc)
             except Exception:
                 result.body = b""
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
         except (urllib.error.URLError, socket.timeout, ssl.SSLError,
                 ConnectionError, TimeoutError) as exc:
             result.error = f"{type(exc).__name__}: {exc}"
