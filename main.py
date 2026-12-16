@@ -162,8 +162,14 @@ def main(argv=None) -> int:
     parser.add_argument("--list-plugins", action="store_true", help="list modules and exit")
     parser.add_argument("--self-test", action="store_true",
                         help="scan the bundled vulnerable fixture and verify detection")
+    ```python
+    from poc.cli import add_arguments, cmd_poc
+    add_arguments(parser)
     args = parser.parse_args(argv)
-
+if args.list_poc:
+        return cmd_poc(args)
+    if args.poc:
+        return cmd_poc(args)
     try:
         reg = build_registry()
     except Exception:
