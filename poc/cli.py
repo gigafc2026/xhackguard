@@ -23,12 +23,6 @@ def add_arguments(parser) -> None:
     group.add_argument("--poc-out", metavar="DIR", help="artifact folder")
     group.add_argument("--poc-json", metavar="FILE", help="write JSON results")
     group.add_argument("--poc-md", metavar="FILE", help="write Markdown results")
-    group.add_argument("--from-scan", metavar="FILE",
-                       help="map static findings from a JSON scan report to URLs")
-    group.add_argument("--map-root", metavar="DIR",
-                       help="source root for --from-scan if the report target is gone")
-    group.add_argument("--map-limit", type=int, default=200,
-                       help="maximum mapped URLs (default 200)")
     group.add_argument("--profile", choices=sorted(profiles.PROFILES),
                        default=profiles.DEFAULT_PROFILE,
                        help="pacing/reach preset (default: normal)")
@@ -42,6 +36,12 @@ def add_arguments(parser) -> None:
                        help="cache lifetime in seconds (default 300)")
     group.add_argument("--force", action="store_true",
                        help="reuse a state file recorded for another target")
+    group.add_argument("--from-scan", metavar="FILE",
+                       help="map static findings from a JSON scan report to URLs")
+    group.add_argument("--map-root", metavar="DIR",
+                       help="source root for --from-scan if the report target is gone")
+    group.add_argument("--map-limit", type=int, default=200,
+                       help="maximum mapped URLs (default 200)")
     group.add_argument("--rate", type=float, default=None, help="requests per second")
     group.add_argument("--max-requests", type=int, default=None)
     group.add_argument("--max-pages", type=int, default=None)
@@ -59,6 +59,19 @@ def add_arguments(parser) -> None:
     group.add_argument("--cookie", default="", help="raw Cookie header")
     group.add_argument("--collab", default="", help="collaborator base URL for SSRF")
     group.add_argument("--jwt", default="", help="JWT to replay with alg:none")
+    group.add_argument("--login-url", metavar="URL", help="login form to submit first")
+    group.add_argument("--login-field", action="append", default=[],
+                       metavar="NAME=VALUE",
+                       help="form field, {user}/{pass} placeholders (repeatable)")
+    group.add_argument("--login-ok", default="", help="text proving a successful login")
+    group.add_argument("--login-fail", default="", help="text proving a failed login")
+    group.add_argument("--login-json", action="store_true", help="send the login as JSON")
+    group.add_argument("--as-a", metavar="USER:PASS", help="account A")
+    group.add_argument("--as-b", metavar="USER:PASS", help="second account for IDOR")
+    group.add_argument("--no-require-login", action="store_true",
+                       help="continue even if account A cannot log in")
+    group.add_argument("--idor-limit", type=int, default=30,
+                       help="maximum resources compared for IDOR (default 30)")
     group.add_argument("--list-poc", action="store_true")
 
 
@@ -69,6 +82,22 @@ def _headers(values) -> dict:
             key, value = raw.split(":", 1)
             out[key.strip()] = value.strip()
     return out
+
+
+def _validate_login(args) -> str:
+    if args.login_field and not args.login_url:
+        return "--login-field needs --login-url"
+    if (args.as_a or args.as_b) and not args.login_url:
+        return "--as-a/--as-b need --login-url"
+    if args.as_b and not args.as_a:
+        return "--as-b needs --as-a"
+    for raw in (args.as_a, args.as_b):
+        if raw and ":" not in raw:
+            return f"'{raw}' must be user:password"
+    for raw in args.login_field:
+        if "=" not in raw:
+            return f"login field without '=': {raw}"
+    return ""
 
 
 def cmd_poc(args) -> int:
@@ -82,6 +111,11 @@ def cmd_poc(args) -> int:
         return 0
     if not plugins:
         print("no PoC modules loaded", file=sys.stderr)
+        return 2
+
+    problem = _validate_login(args)
+    if problem:
+        print(f"login error: {problem}", file=sys.stderr)
         return 2
 
     try:
@@ -108,13 +142,13 @@ def cmd_poc(args) -> int:
     options = PocOptions(
         url=args.poc,
         profile=args.profile,
-        from_scan=args.from_scan,
-        map_root=args.map_root,
-        map_limit=args.map_limit,
         scope=scope,
         state=state,
         force=args.force,
         cache_ttl=args.cache_ttl,
+        from_scan=args.from_scan,
+        map_root=args.map_root,
+        map_limit=args.map_limit,
         timeout=args.http_timeout,
         rate=args.rate,
         max_requests=args.max_requests,
@@ -128,6 +162,15 @@ def cmd_poc(args) -> int:
         cookie=args.cookie,
         collab=args.collab,
         jwt=args.jwt,
+        login_url=args.login_url,
+        login_fields=args.login_field,
+        login_ok=args.login_ok,
+        login_fail=args.login_fail,
+        login_json=args.login_json,
+        account_a=args.as_a or "",
+        account_b=args.as_b or "",
+        require_login=not args.no_require_login,
+        idor_limit=args.idor_limit,
         artifacts_dir=folder,
         plugin_ids=args.poc_only.split(",") if args.poc_only else None,
     )
@@ -148,6 +191,10 @@ def cmd_poc(args) -> int:
         print(f"Cached responses reused: {report.cached}")
     if report.blocked:
         print(f"Blocked by scope: {report.blocked}")
+    if report.login:
+        print(f"Login A: {report.login}")
+    if report.login_b:
+        print(f"Login B: {report.login_b}")
     if report.skipped:
         print(f"Skipped (already done): {', '.join(report.skipped)}")
     print("Severity: " + "  ".join(f"{k}={v}" for k, v in counts.items() if v))
