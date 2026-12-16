@@ -91,7 +91,11 @@ class PocContext:
         self._on_log = on_log
         self._findings: List[PocFinding] = []
         self._artifacts: List[str] = []
-
+                     
+    def origin(self) -> str:
+        parts = urlsplit(self.target)
+        return f"{parts.scheme}://{parts.netloc}"
+        
     # -- logging ----------------------------------------------------------- #
     def log(self, msg: str) -> None:
         if self._on_log:
