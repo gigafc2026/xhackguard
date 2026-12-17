@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import http.server
 import threading
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -59,6 +60,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _fetch(self, target):
+        if not target.startswith("http"):
+            target = self._base() + "/" + target.lstrip("/")
+        try:
+            with urllib.request.urlopen(target, timeout=4) as resp:
+                return resp.read(2000).decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            try:
+                return "http " + str(exc.code)
+            finally:
+                exc.close()
+        except Exception as exc:
+            return "error " + type(exc).__name__
+
     def do_GET(self):
         parts = urllib.parse.urlsplit(self.path)
         query = dict(urllib.parse.parse_qsl(parts.query))
@@ -87,14 +102,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             target = query.get("url", "")
             if not target:
                 return self._send("<html><body>no url</body></html>")
-            if not target.startswith("http"):
-                target = self._base() + "/" + target.lstrip("/")
-            try:
-                with urllib.request.urlopen(target, timeout=4) as resp:
-                    body = resp.read(2000).decode("utf-8", "replace")
-            except Exception as exc:
-                body = f"error {type(exc).__name__}"
-            return self._send("<html><body>" + body + "</body></html>")
+            return self._send("<html><body>" + self._fetch(target)
+                              + "</body></html>")
         if path == "/note":
             sid = self._cookie("sid")
             if sid == "alice":
