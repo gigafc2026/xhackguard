@@ -1,16 +1,15 @@
-"""PoC run orchestration: scope, login, target map, modules, artifacts, resume.
+"""PoC run orchestration: scope, login, OOB, target map, modules, artifacts.
 
-Login
------
-With ``login_url`` the engine submits the form before anything else.
-``_login`` never raises: it returns ``(ok, b_client, reason)`` and the caller
-decides whether a failed account A is fatal.
+Login and OOB
+-------------
+_login never raises; it returns (ok, b_client, reason). The out-of-band listener
+is started once, shared through config["_oob"] and stopped in finally. Both are
+optional: without flags nothing changes.
 
 State discipline
 ----------------
 The HTTP client lives for exactly one run, is assigned before any module
-starts, guarded in ``_run_one`` and released in ``finally``. Leftover artifacts
-are attached centrally so a module that writes after emitting does not lose it.
+starts, guarded in _run_one and released in finally.
 """
 
 from __future__ import annotations
@@ -31,6 +30,7 @@ from core.scope import Scope
 
 from . import auth, profiles, report as report_writer, routes
 from .crawler import crawl
+from .oob import make_oob
 from .registry import PocRegistry
 from .state import RunState, StateError
 
@@ -63,6 +63,12 @@ class PocOptions:
     cookie: str = ""
     collab: str = ""
     jwt: str = ""
+    oob_enabled: bool = False
+    oob_host: str = ""
+    oob_port: int = 0
+    oob_advertise: str = ""
+    oob_timeout: float = 15.0
+    oob_poll: str = ""
     login_url: Optional[str] = None
     login_fields: List[str] = field(default_factory=list)
     login_ok: str = ""
@@ -83,7 +89,6 @@ class PocEngine:
         self._running = False
         self._client: Optional[HttpClient] = None
 
-    # -- state ------------------------------------------------------------- #
     @property
     def running(self) -> bool:
         return self._running
@@ -105,7 +110,6 @@ class PocEngine:
                     if p.id in wanted or p.id.split(".")[-1] in wanted]
         return pool
 
-    # -- target map -------------------------------------------------------- #
     def _build_targets(self, options: PocOptions, scope: Scope,
                        log: Callable[[str], None]) -> List[Endpoint]:
         if options.from_scan:
@@ -134,22 +138,15 @@ class PocEngine:
             return [Endpoint(url=options.url)]
 
         log("Crawling endpoints inside scope...")
-        endpoints = crawl(
-            self.client, options.url,
-            max_pages=int(options.max_pages or 40),
-            allow_external=options.allow_external,
-            scope=scope)
+        endpoints = crawl(self.client, options.url,
+                          max_pages=int(options.max_pages or 40),
+                          allow_external=options.allow_external, scope=scope)
         log(f"{len(endpoints)} endpoint(s) collected")
         return endpoints
 
-    # -- login ------------------------------------------------------------- #
     def _login(self, options: PocOptions, http: HttpClient, scope: Scope,
                log: Callable[[str], None],
                config: Dict[str, object]) -> Tuple[bool, Optional[HttpClient], str]:
-        """Authenticate A on ``http`` and, if configured, B on a fresh client.
-
-        Returns ``(a_ok, b_client, reason)`` and never raises.
-        """
         if not options.login_url:
             return True, None, ""
 
@@ -187,7 +184,6 @@ class PocEngine:
         config["_clients"] = {"a": http, "b": session_b}
         return True, session_b, ""
 
-    # -- run --------------------------------------------------------------- #
     def run(self, options: PocOptions,
             on_log: Optional[Callable[[str], None]] = None,
             on_finding: Optional[Callable[[PocFinding], None]] = None) -> PocReport:
@@ -253,9 +249,11 @@ class PocEngine:
             "allow_state_changing": str(bool(options.allow_state_changing)),
             "max_params": int(options.max_params_per_module or 10),
             "idor_limit": int(options.idor_limit or 30),
+            "oob_timeout": float(options.oob_timeout or 15),
         }
 
         session_b: Optional[HttpClient] = None
+        oob = None
 
         try:
             log(f"Target: {options.url}")
@@ -264,11 +262,24 @@ class PocEngine:
             log(f"Scope: {scope.describe()}")
             if not options.verify_tls:
                 log("TLS verification disabled")
-            if options.collab:
-                log(f"Collaborator: {options.collab}")
             if options.from_scan:
                 log(f"Target map: {options.from_scan}")
                 report.scan_report = options.from_scan
+
+            if options.oob_enabled or options.oob_poll:
+                try:
+                    oob = make_oob(options.oob_poll, options.oob_host or "0.0.0.0",
+                                   options.oob_port or 0,
+                                   options.oob_advertise or "",
+                                   options.oob_timeout)
+                    base = oob.start()
+                    config["_oob"] = oob
+                    log(f"OOB listener: {base} ({oob.name})")
+                    if oob.name == "local" and base.startswith("http://127."):
+                        log("OOB is loopback - use --oob-host for a remote target")
+                except Exception as exc:
+                    log(f"OOB failed: {type(exc).__name__}: {exc}")
+                    oob = None
 
             if options.login_url:
                 ok_a, session_b, reason = self._login(
@@ -341,24 +352,25 @@ class PocEngine:
                     session_b.close()
                 except Exception:
                     pass
+            if oob is not None:
+                try:
+                    oob.stop()
+                except Exception:
+                    pass
 
         if artifacts and report.artifacts_dir:
             report_writer.write_index(report, Path(report.artifacts_dir))
         return report
 
-    # -- one module -------------------------------------------------------- #
     def _run_one(self, plugin: PocPlugin, options: PocOptions,
                  config: Dict[str, object], log: Callable[[str], None],
                  on_finding: Optional[Callable[[PocFinding], None]]) -> PocResult:
         client = self.client
 
         result = PocResult(plugin_id=plugin.id, plugin_name=plugin.name)
-        ctx = PocContext(
-            options.url, client, config,
-            artifacts_dir=options.artifacts_dir,
-            on_log=log,
-            plugin_id=plugin.id,
-        )
+        ctx = PocContext(options.url, client, config,
+                         artifacts_dir=options.artifacts_dir,
+                         on_log=log, plugin_id=plugin.id)
         before = client.count
         box: "queue.Queue[tuple]" = queue.Queue()
 
