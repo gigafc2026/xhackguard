@@ -1,4 +1,9 @@
-"""CLI surface for PoC mode (wired from main.py)."""
+"""CLI surface for PoC mode (wired from main.py).
+
+Only ``profiles`` is imported at module level, because argument registration
+needs the profile names. Everything heavier is imported inside ``cmd_poc`` so a
+broken engine can never stop ``--poc`` from being recognised.
+"""
 
 from __future__ import annotations
 
@@ -7,13 +12,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from core.scope import Scope, ScopeError
-
 from . import profiles
-from .engine import PocEngine, PocOptions
-from .registry import PocRegistry
-from .state import RunState, StateError
-from . import report as report_writer
 
 
 def add_arguments(parser) -> None:
@@ -23,6 +22,11 @@ def add_arguments(parser) -> None:
     group.add_argument("--poc-out", metavar="DIR", help="artifact folder")
     group.add_argument("--poc-json", metavar="FILE", help="write JSON results")
     group.add_argument("--poc-md", metavar="FILE", help="write Markdown results")
+    group.add_argument("--poc-html", metavar="FILE", help="write an HTML PoC report")
+    group.add_argument("--poc-sarif", metavar="FILE", help="write a SARIF 2.1.0 PoC report")
+    group.add_argument("--fail-on", choices=["none", "medium", "high", "critical"],
+                       default="none",
+                       help="exit 3 when a confirmed finding reaches this severity")
     group.add_argument("--profile", choices=sorted(profiles.PROFILES),
                        default=profiles.DEFAULT_PROFILE,
                        help="pacing/reach preset (default: normal)")
@@ -101,6 +105,16 @@ def _validate_login(args) -> str:
 
 
 def cmd_poc(args) -> int:
+    try:
+        from core.scope import Scope, ScopeError
+        from . import exporters, report as report_writer
+        from .engine import PocEngine, PocOptions
+        from .registry import PocRegistry
+        from .state import RunState, StateError
+    except Exception as exc:
+        print(f"poc import failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+
     registry = PocRegistry()
     plugins = registry.discover()
     for error in registry.errors:
@@ -212,6 +226,13 @@ def cmd_poc(args) -> int:
     report_writer.write_markdown(report, folder / "poc-report.md")
     if args.poc_json:
         report_writer.write_json(report, Path(args.poc_json))
+        print(f"JSON      -> {args.poc_json}")
+    if args.poc_html:
+        exporters.export_poc_html(report, args.poc_html)
+        print(f"HTML      -> {args.poc_html}")
+    if args.poc_sarif:
+        exporters.export_poc_sarif(report, args.poc_sarif)
+        print(f"SARIF     -> {args.poc_sarif}")
     print(f"\nArtifacts -> {folder}")
     if args.resume:
         print(f"State     -> {args.resume}")
@@ -220,4 +241,12 @@ def cmd_poc(args) -> int:
     for result in errors:
         first = (result.error or "?").splitlines()[0]
         print(f"module error {result.plugin_id}: {first}")
+
+    gating = exporters.gating_findings(report, args.fail_on)
+    if gating:
+        print(f"\nGate tripped: {len(gating)} confirmed finding(s) at or above "
+              f"{args.fail_on}")
+        for finding in gating:
+            print(f"  [{finding.severity.value}] {finding.title} - {finding.location()}")
+        return 3
     return 0 if not errors else 1
