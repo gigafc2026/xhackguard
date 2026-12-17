@@ -1,14 +1,15 @@
 """A deliberately well-behaved HTTP server.
 
 Every module should stay quiet against it: headers complete, cookie flags set,
-output escaped, redirects restricted to relative paths, no exposure files, no
-banner version, CSRF token present. Any `confirmed` or `high` finding here is a
-false positive worth fixing.
+output escaped, redirects restricted to single-slash paths, no exposure files,
+no banner version, CSRF token present. Any `confirmed` or `high` finding here is
+a false positive worth fixing.
 """
 
 from __future__ import annotations
 
 import http.server
+import re
 import threading
 import urllib.parse
 
@@ -35,6 +36,10 @@ SECURITY_HEADERS = {
 
 ALLOWED_FILES = {"readme.txt": "readme", "guide.txt": "guide"}
 COOKIE = "sid=fixed; Path=/; HttpOnly; Secure; SameSite=Lax"
+
+# one leading slash, then anything that is not another slash or a backslash:
+# "/home" passes, "//host" and "/\\host" do not
+LOCAL_PATH = re.compile(r"^/[^/\\]")
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -82,7 +87,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                               "</body></html>")
         if path == "/redirect":
             target = query.get("next", "/home")
-            if not target.startswith("/"):
+            if not LOCAL_PATH.match(target):
                 target = "/"
             return self._send("", 302, {"Location": target})
         if path == "/download":
