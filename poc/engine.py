@@ -1,15 +1,15 @@
 """PoC run orchestration: scope, login, OOB, target map, modules, artifacts.
 
-Login and OOB
--------------
-_login never raises; it returns (ok, b_client, reason). The out-of-band listener
-is started once, shared through config["_oob"] and stopped in finally. Both are
-optional: without flags nothing changes.
+Callbacks
+---------
+on_log reports progress, on_finding a new finding, and on_exchange every
+finished request/response pair so a UI can show the raw traffic. All three are
+optional and never raise into the engine.
 
 State discipline
 ----------------
-The HTTP client lives for exactly one run, is assigned before any module
-starts, guarded in _run_one and released in finally.
+The HTTP client lives for exactly one run, is assigned before any module starts,
+guarded in _run_one and released in finally.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
-from core.http_client import BudgetExceeded, HttpClient
+from core.http_client import BudgetExceeded, HttpClient, HttpResult
 from core.poc_api import PocContext, PocFinding, PocPlugin, PocReport, PocResult
 from core.poc_util import Endpoint
 from core.scope import Scope
@@ -186,7 +186,8 @@ class PocEngine:
 
     def run(self, options: PocOptions,
             on_log: Optional[Callable[[str], None]] = None,
-            on_finding: Optional[Callable[[PocFinding], None]] = None) -> PocReport:
+            on_finding: Optional[Callable[[PocFinding], None]] = None,
+            on_exchange: Optional[Callable[[HttpResult], None]] = None) -> PocReport:
         if self._running:
             raise RuntimeError("a PoC run is already in progress")
 
@@ -319,7 +320,8 @@ class PocEngine:
                     log("cancelled")
                     break
                 log(f"-> {plugin.name}")
-                result = self._run_one(plugin, options, config, log, on_finding)
+                result = self._run_one(plugin, options, config, log,
+                                       on_finding, on_exchange)
                 report.results.append(result)
                 if state is not None and result.ok:
                     state.mark_done(plugin.id, result.findings, result.requests)
@@ -364,7 +366,8 @@ class PocEngine:
 
     def _run_one(self, plugin: PocPlugin, options: PocOptions,
                  config: Dict[str, object], log: Callable[[str], None],
-                 on_finding: Optional[Callable[[PocFinding], None]]) -> PocResult:
+                 on_finding: Optional[Callable[[PocFinding], None]],
+                 on_exchange: Optional[Callable[[HttpResult], None]]) -> PocResult:
         client = self.client
 
         result = PocResult(plugin_id=plugin.id, plugin_name=plugin.name)
@@ -372,6 +375,7 @@ class PocEngine:
                          artifacts_dir=options.artifacts_dir,
                          on_log=log, plugin_id=plugin.id)
         before = client.count
+        start_index = len(client.records)
         box: "queue.Queue[tuple]" = queue.Queue()
 
         def worker() -> None:
@@ -414,6 +418,12 @@ class PocEngine:
             for finding in findings:
                 try:
                     on_finding(finding)
+                except Exception:
+                    pass
+        if on_exchange:
+            for exchange in client.records[start_index:]:
+                try:
+                    on_exchange(exchange)
                 except Exception:
                     pass
         return result
