@@ -3,6 +3,9 @@
 Two result panes: findings and raw exchanges. Selecting a finding shows its
 write-up; selecting an exchange shows the request and response. Replay refetches
 the selected finding's URL so a payload can be tuned without rerunning a module.
+
+The action row is packed from the bottom first, so it stays visible when the
+window is short and the trees shrink instead.
 """
 
 from __future__ import annotations
@@ -101,12 +104,12 @@ class PocTab(ttk.Frame):
 
         self.var_cookie = tk.StringVar()
         ttk.Label(opts, text="Cookie").pack(side="left")
-        ttk.Entry(opts, textvariable=self.var_cookie, width=20).pack(
+        ttk.Entry(opts, textvariable=self.var_cookie, width=18).pack(
             side="left", padx=(2, 10))
 
         self.var_collab = tk.StringVar()
         ttk.Label(opts, text="Collab").pack(side="left")
-        ttk.Entry(opts, textvariable=self.var_collab, width=20).pack(
+        ttk.Entry(opts, textvariable=self.var_collab, width=18).pack(
             side="left", padx=(2, 10))
 
         self.var_oob = tk.BooleanVar(value=False)
@@ -114,31 +117,31 @@ class PocTab(ttk.Frame):
             side="left", padx=(0, 8))
         self.var_oob_host = tk.StringVar(value="127.0.0.1")
         ttk.Label(opts, text="OOB host").pack(side="left")
-        ttk.Entry(opts, textvariable=self.var_oob_host, width=16).pack(
+        ttk.Entry(opts, textvariable=self.var_oob_host, width=14).pack(
             side="left", padx=(2, 0))
 
         authrow = self._row(self)
         ttk.Label(authrow, text="Login URL").pack(side="left")
         self.var_login = tk.StringVar()
-        ttk.Entry(authrow, textvariable=self.var_login, width=32).pack(
+        ttk.Entry(authrow, textvariable=self.var_login, width=30).pack(
             side="left", padx=(2, 8))
         ttk.Label(authrow, text="Fields").pack(side="left")
         self.var_fields = tk.StringVar()
-        ttk.Entry(authrow, textvariable=self.var_fields, width=24).pack(
+        ttk.Entry(authrow, textvariable=self.var_fields, width=22).pack(
             side="left", padx=(2, 8))
         ttk.Label(authrow, text="A user:pass").pack(side="left")
         self.var_as_a = tk.StringVar()
-        ttk.Entry(authrow, textvariable=self.var_as_a, width=16).pack(
+        ttk.Entry(authrow, textvariable=self.var_as_a, width=15).pack(
             side="left", padx=(2, 8))
         ttk.Label(authrow, text="B user:pass").pack(side="left")
         self.var_as_b = tk.StringVar()
-        ttk.Entry(authrow, textvariable=self.var_as_b, width=16).pack(
+        ttk.Entry(authrow, textvariable=self.var_as_b, width=15).pack(
             side="left", padx=(2, 0))
 
         mapped = self._row(self)
         ttk.Label(mapped, text="From scan").pack(side="left")
         self.var_scan = tk.StringVar()
-        ttk.Entry(mapped, textvariable=self.var_scan, width=28).pack(
+        ttk.Entry(mapped, textvariable=self.var_scan, width=26).pack(
             side="left", padx=(2, 4))
         self._browse(mapped, self.pick_scan, (0, 8))
 
@@ -149,20 +152,20 @@ class PocTab(ttk.Frame):
 
         ttk.Label(mapped, text="Map root").pack(side="left")
         self.var_map_root = tk.StringVar()
-        ttk.Entry(mapped, textvariable=self.var_map_root, width=22).pack(
+        ttk.Entry(mapped, textvariable=self.var_map_root, width=20).pack(
             side="left", padx=(2, 4))
         self._browse(mapped, self.pick_map_root, (0, 0))
 
         guard = self._row(self, (0, 6))
         ttk.Label(guard, text="Scope file").pack(side="left")
         self.var_scope = tk.StringVar()
-        ttk.Entry(guard, textvariable=self.var_scope, width=26).pack(
+        ttk.Entry(guard, textvariable=self.var_scope, width=24).pack(
             side="left", padx=(2, 4))
         self._browse(guard, self.pick_scope, (0, 10))
 
         ttk.Label(guard, text="Resume state").pack(side="left")
         self.var_state = tk.StringVar()
-        ttk.Entry(guard, textvariable=self.var_state, width=26).pack(
+        ttk.Entry(guard, textvariable=self.var_state, width=24).pack(
             side="left", padx=(2, 4))
         self._browse(guard, self.pick_state, (0, 6))
 
@@ -178,6 +181,21 @@ class PocTab(ttk.Frame):
         ttk.Checkbutton(guard, text="No TLS verify",
                         variable=self.var_insecure).pack(side="left")
 
+        bottom = ttk.Frame(self)
+        bottom.pack(side="bottom", fill="x", pady=(4, 0))
+        ttk.Button(bottom, text="Replay", command=self.replay).pack(side="left")
+        ttk.Button(bottom, text="Open artifacts",
+                   command=self.open_artifacts).pack(side="left", padx=6)
+        ttk.Button(bottom, text="Export JSON",
+                   command=self.export_json).pack(side="left")
+        self.var_status = tk.StringVar(value="idle")
+        ttk.Label(bottom, textvariable=self.var_status, foreground=FG_DIM).pack(
+            side="left", padx=10)
+
+        self.detail = tk.Text(self, height=8, bg=BG, fg=FG, insertbackground=FG,
+                              wrap="word", font=("Consolas", 9))
+        self.detail.pack(side="bottom", fill="x", pady=(4, 0))
+
         panes = ttk.Notebook(self)
         panes.pack(fill="both", expand=True, pady=6)
         self.panes = panes
@@ -185,7 +203,7 @@ class PocTab(ttk.Frame):
         findings = ttk.Frame(panes)
         panes.add(findings, text="Findings")
         cols = ("status", "severity", "title", "location")
-        self.tree = ttk.Treeview(findings, columns=cols, show="headings", height=9)
+        self.tree = ttk.Treeview(findings, columns=cols, show="headings", height=6)
         widths = {"status": 90, "severity": 80, "title": 340, "location": 300}
         for col in cols:
             self.tree.heading(col, text=col.title())
@@ -198,7 +216,7 @@ class PocTab(ttk.Frame):
         requests = ttk.Frame(panes)
         panes.add(requests, text="Requests")
         rcols = ("status", "method", "url", "size", "ms")
-        self.req_tree = ttk.Treeview(requests, columns=rcols, show="headings", height=9)
+        self.req_tree = ttk.Treeview(requests, columns=rcols, show="headings", height=6)
         rwidths = {"status": 70, "method": 70, "url": 470, "size": 70, "ms": 60}
         for col in rcols:
             self.req_tree.heading(col, text=col.title())
@@ -207,20 +225,6 @@ class PocTab(ttk.Frame):
         self.req_tree.tag_configure("blocked", foreground=SEV_COLOR["info"])
         self.req_tree.pack(fill="both", expand=True)
         self.req_tree.bind("<<TreeviewSelect>>", self._show_exchange)
-
-        self.detail = tk.Text(self, height=11, bg=BG, fg=FG, insertbackground=FG,
-                              wrap="word", font=("Consolas", 9))
-        self.detail.pack(fill="both", expand=False)
-
-        bottom = self._row(self, (4, 0))
-        ttk.Button(bottom, text="Replay", command=self.replay).pack(side="left")
-        ttk.Button(bottom, text="Open artifacts",
-                   command=self.open_artifacts).pack(side="left", padx=6)
-        ttk.Button(bottom, text="Export JSON",
-                   command=self.export_json).pack(side="left")
-        self.var_status = tk.StringVar(value="idle")
-        ttk.Label(bottom, textvariable=self.var_status, foreground=FG_DIM).pack(
-            side="left", padx=10)
 
     def pick_scan(self):
         path = filedialog.askopenfilename(
