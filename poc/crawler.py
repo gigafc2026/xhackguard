@@ -60,8 +60,15 @@ def _clean(url: str) -> str:
 def crawl(client: HttpClient, base: str, max_pages: int = 40,
           allow_external: bool = False,
           scope: Optional[Scope] = None) -> List[Endpoint]:
+    """Collect endpoints one level deep.
+
+    The queue is deduped separately from the endpoint list: a page that echoes
+    another page (a proxy, a fetch endpoint) would otherwise enqueue the same
+    URLs forever while the endpoint count never grows.
+    """
     endpoints: List[Endpoint] = []
     seen = set()
+    queued = set()
 
     def in_scope(url: str) -> bool:
         if scope is not None:
@@ -79,8 +86,18 @@ def crawl(client: HttpClient, base: str, max_pages: int = 40,
                   parse_qsl(urlsplit(url).query, keep_blank_values=True)]
         endpoints.append(Endpoint(url=url, params=params, **kw))
 
+    queue: List[str] = []
+
+    def enqueue(url: str) -> None:
+        url = _clean(url)
+        if url in queued or len(queue) >= max_pages:
+            return
+        queued.add(url)
+        queue.append(url)
+
     add(base)
-    queue = [base]
+    enqueue(base)
+
     while queue and len(endpoints) < max_pages:
         page = queue.pop(0)
         res = client.get(page)
@@ -95,8 +112,8 @@ def crawl(client: HttpClient, base: str, max_pages: int = 40,
             if len(endpoints) >= max_pages:
                 break
             add(link)
-            if "?" in link and len(queue) < max_pages:
-                queue.append(_clean(link))
+            if "?" in link:
+                enqueue(link)
         for form in parser.forms:
             action = _clean(form["action"])
             if not in_scope(action):
