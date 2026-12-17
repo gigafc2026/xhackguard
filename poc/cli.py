@@ -1,8 +1,8 @@
 """CLI surface for PoC mode (wired from main.py).
 
-Only ``profiles`` is imported at module level, because argument registration
-needs the profile names. Everything heavier is imported inside ``cmd_poc`` so a
-broken engine can never stop ``--poc`` from being recognised.
+Only profiles is imported at module level, because argument registration needs
+the profile names. Everything heavier is imported inside cmd_poc so a broken
+engine can never stop --poc from being recognised.
 """
 
 from __future__ import annotations
@@ -61,8 +61,19 @@ def add_arguments(parser) -> None:
     group.add_argument("--header", action="append", default=[],
                        metavar="K: V", help="extra header (repeatable)")
     group.add_argument("--cookie", default="", help="raw Cookie header")
-    group.add_argument("--collab", default="", help="collaborator base URL for SSRF")
+    group.add_argument("--collab", default="",
+                       help="external collector base URL (also enables OOB)")
     group.add_argument("--jwt", default="", help="JWT to replay with alg:none")
+    group.add_argument("--oob", action="store_true",
+                       help="start a local out-of-band listener")
+    group.add_argument("--oob-host", default="0.0.0.0",
+                       help="bind address for the listener (default 0.0.0.0)")
+    group.add_argument("--oob-port", type=int, default=0,
+                       help="fixed listener port (default: random)")
+    group.add_argument("--oob-advertise", default="",
+                       help="address the target should use to reach the listener")
+    group.add_argument("--oob-timeout", type=float, default=15.0,
+                       help="seconds to wait for a callback (default 15)")
     group.add_argument("--login-url", metavar="URL", help="login form to submit first")
     group.add_argument("--login-field", action="append", default=[],
                        metavar="NAME=VALUE",
@@ -176,6 +187,12 @@ def cmd_poc(args) -> int:
         cookie=args.cookie,
         collab=args.collab,
         jwt=args.jwt,
+        oob_enabled=args.oob,
+        oob_host=args.oob_host,
+        oob_port=args.oob_port,
+        oob_advertise=args.oob_advertise,
+        oob_timeout=args.oob_timeout,
+        oob_poll=args.collab,
         login_url=args.login_url,
         login_fields=args.login_field,
         login_ok=args.login_ok,
