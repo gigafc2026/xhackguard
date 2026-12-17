@@ -1,7 +1,8 @@
 """Deliberately weak HTTP server used by the PoC tests.
 
-Endpoints cover reflection, boolean SQLi, traversal, redirect, exposure, a
-login form with a CSRF token, a per-account note and an owner-only secret.
+Endpoints cover reflection, boolean SQLi, traversal, redirect, exposure, a login
+form with a CSRF token, a per-account note, an owner-only secret and a fetcher
+that calls a URL server-side (for out-of-band SSRF).
 
 Only the successful login sets a cookie; every other response leaves the jar
 alone so a session survives the crawl.
@@ -12,6 +13,7 @@ from __future__ import annotations
 import http.server
 import threading
 import urllib.parse
+import urllib.request
 
 ITEM_OK = "<html><body><h1>Item</h1><p>price 100</p></body></html>"
 ITEM_EMPTY = "<html><body><h1>No item</h1></body></html>"
@@ -21,6 +23,7 @@ BASE = """<html><body>
 <a href="/item?id=1">item</a>
 <a href="/redirect?next=/home">redirect</a>
 <a href="/download?file=readme.txt">download</a>
+<a href="/fetch?url=/">fetch</a>
 <a href="/note?id=1">note</a>
 <a href="/secret?id=1">secret</a>
 <form method="post" action="/profile"><input name="email"></form>
@@ -80,6 +83,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if "etc/passwd" in query.get("file", ""):
                 return self._send("root:x:0:0:root:/root:/bin/bash\n")
             return self._send("readme")
+        if path == "/fetch":
+            target = query.get("url", "")
+            if not target:
+                return self._send("<html><body>no url</body></html>")
+            if not target.startswith("http"):
+                target = self._base() + "/" + target.lstrip("/")
+            try:
+                with urllib.request.urlopen(target, timeout=4) as resp:
+                    body = resp.read(2000).decode("utf-8", "replace")
+            except Exception as exc:
+                body = f"error {type(exc).__name__}"
+            return self._send("<html><body>" + body + "</body></html>")
         if path == "/note":
             sid = self._cookie("sid")
             if sid == "alice":
@@ -98,6 +113,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/phpinfo.php":
             return self._send("<html>phpinfo() PHP Version 8.1</html>")
         return self._send("<html>not found</html>", 404)
+
+    def _base(self):
+        return f"http://127.0.0.1:{self.server.server_address[1]}"
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
