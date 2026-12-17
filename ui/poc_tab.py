@@ -1,5 +1,9 @@
-# ui/poc_tab.py
-# PoC tab: target, target map, login, profile, scope, resume, results, artifacts.
+"""PoC tab: target, target map, login, profile, scope, resume, results.
+
+Two result panes: findings and raw exchanges. Selecting a finding shows its
+write-up; selecting an exchange shows the request and response. Replay refetches
+the selected finding's URL so a payload can be tuned without rerunning a module.
+"""
 
 from __future__ import annotations
 
@@ -12,6 +16,7 @@ from tkinter import filedialog, messagebox, ttk
 
 import tkinter as tk
 
+from core.http_client import HttpClient
 from core.scope import Scope, ScopeError
 from poc import profiles
 from poc.engine import PocEngine, PocOptions
@@ -43,10 +48,10 @@ class PocTab(ttk.Frame):
         self.report = None
         self.artifacts_dir = None
         self._items = {}
+        self._exchanges = {}
         self._build()
         self.after(80, self._drain)
 
-    # -- layout helpers ---------------------------------------------- #
     @staticmethod
     def _row(parent, pady=(0, 2)):
         frame = ttk.Frame(parent)
@@ -59,7 +64,6 @@ class PocTab(ttk.Frame):
         button.pack(side="left", padx=pad)
         return button
 
-    # -- layout ------------------------------------------------------ #
     def _build(self):
         row = self._row(self, (0, 0))
         ttk.Label(row, text="Target URL").pack(side="left")
@@ -105,6 +109,14 @@ class PocTab(ttk.Frame):
         ttk.Entry(opts, textvariable=self.var_collab, width=20).pack(
             side="left", padx=(2, 10))
 
+        self.var_oob = tk.BooleanVar(value=False)
+        ttk.Checkbutton(opts, text="OOB listener", variable=self.var_oob).pack(
+            side="left", padx=(0, 8))
+        self.var_oob_host = tk.StringVar(value="127.0.0.1")
+        ttk.Label(opts, text="OOB host").pack(side="left")
+        ttk.Entry(opts, textvariable=self.var_oob_host, width=16).pack(
+            side="left", padx=(2, 0))
+
         authrow = self._row(self)
         ttk.Label(authrow, text="Login URL").pack(side="left")
         self.var_login = tk.StringVar()
@@ -112,7 +124,7 @@ class PocTab(ttk.Frame):
             side="left", padx=(2, 8))
         ttk.Label(authrow, text="Fields").pack(side="left")
         self.var_fields = tk.StringVar()
-        ttk.Entry(authrow, textvariable=self.var_fields, width=26).pack(
+        ttk.Entry(authrow, textvariable=self.var_fields, width=24).pack(
             side="left", padx=(2, 8))
         ttk.Label(authrow, text="A user:pass").pack(side="left")
         self.var_as_a = tk.StringVar()
@@ -155,69 +167,64 @@ class PocTab(ttk.Frame):
         self._browse(guard, self.pick_state, (0, 6))
 
         self.var_state_on = tk.BooleanVar(value=False)
-        ttk.Checkbutton(
-            guard,
-            text="Resume",
-            variable=self.var_state_on,
-        ).pack(side="left", padx=(0, 8))
+        ttk.Checkbutton(guard, text="Resume", variable=self.var_state_on).pack(
+            side="left", padx=(0, 8))
 
         self.var_state_changing = tk.BooleanVar(value=False)
-        ttk.Checkbutton(
-            guard,
-            text="State-changing",
-            variable=self.var_state_changing,
-        ).pack(side="left", padx=(0, 8))
+        ttk.Checkbutton(guard, text="State-changing",
+                        variable=self.var_state_changing).pack(side="left", padx=(0, 8))
 
         self.var_insecure = tk.BooleanVar(value=False)
-        ttk.Checkbutton(
-            guard,
-            text="No TLS verify",
-            variable=self.var_insecure,
-        ).pack(side="left")
+        ttk.Checkbutton(guard, text="No TLS verify",
+                        variable=self.var_insecure).pack(side="left")
 
+        panes = ttk.Notebook(self)
+        panes.pack(fill="both", expand=True, pady=6)
+        self.panes = panes
+
+        findings = ttk.Frame(panes)
+        panes.add(findings, text="Findings")
         cols = ("status", "severity", "title", "location")
-        self.tree = ttk.Treeview(
-            self, columns=cols, show="headings", height=11)
-        widths = {"status": 90, "severity": 80, "title": 360, "location": 320}
+        self.tree = ttk.Treeview(findings, columns=cols, show="headings", height=9)
+        widths = {"status": 90, "severity": 80, "title": 340, "location": 300}
         for col in cols:
             self.tree.heading(col, text=col.title())
             self.tree.column(col, width=widths[col], anchor="w")
         for sev, color in SEV_COLOR.items():
             self.tree.tag_configure(sev, foreground=color)
-        self.tree.pack(fill="both", expand=True, pady=6)
-        self.tree.bind("<<TreeviewSelect>>", self._show_detail)
+        self.tree.pack(fill="both", expand=True)
+        self.tree.bind("<<TreeviewSelect>>", self._show_finding)
 
-        self.detail = tk.Text(
-            self,
-            height=10,
-            bg=BG,
-            fg=FG,
-            insertbackground=FG,
-            wrap="word",
-            font=("Consolas", 9),
-        )
+        requests = ttk.Frame(panes)
+        panes.add(requests, text="Requests")
+        rcols = ("status", "method", "url", "size", "ms")
+        self.req_tree = ttk.Treeview(requests, columns=rcols, show="headings", height=9)
+        rwidths = {"status": 70, "method": 70, "url": 470, "size": 70, "ms": 60}
+        for col in rcols:
+            self.req_tree.heading(col, text=col.title())
+            self.req_tree.column(col, width=rwidths[col], anchor="w")
+        self.req_tree.tag_configure("bad", foreground=SEV_COLOR["critical"])
+        self.req_tree.tag_configure("blocked", foreground=SEV_COLOR["info"])
+        self.req_tree.pack(fill="both", expand=True)
+        self.req_tree.bind("<<TreeviewSelect>>", self._show_exchange)
+
+        self.detail = tk.Text(self, height=11, bg=BG, fg=FG, insertbackground=FG,
+                              wrap="word", font=("Consolas", 9))
         self.detail.pack(fill="both", expand=False)
 
         bottom = self._row(self, (4, 0))
-        ttk.Button(bottom, text="Open artifacts").pack(side="left")
-        ttk.Button(bottom, text="Export JSON").pack(side="left", padx=6)
+        ttk.Button(bottom, text="Replay", command=self.replay).pack(side="left")
+        ttk.Button(bottom, text="Open artifacts",
+                   command=self.open_artifacts).pack(side="left", padx=6)
+        ttk.Button(bottom, text="Export JSON",
+                   command=self.export_json).pack(side="left")
         self.var_status = tk.StringVar(value="idle")
         ttk.Label(bottom, textvariable=self.var_status, foreground=FG_DIM).pack(
             side="left", padx=10)
 
-        for child in bottom.winfo_children():
-            text = child.cget("text")
-            if text == "Open artifacts":
-                child.config(command=self.open_artifacts)
-            elif text == "Export JSON":
-                child.config(command=self.export_json)
-
-    # -- pickers ----------------------------------------------------- #
     def pick_scan(self):
         path = filedialog.askopenfilename(
-            title="Scan report JSON",
-            filetypes=[("JSON", "*.json")],
-        )
+            title="Scan report JSON", filetypes=[("JSON", "*.json")])
         if path:
             self.var_scan.set(path)
 
@@ -228,28 +235,22 @@ class PocTab(ttk.Frame):
 
     def pick_scope(self):
         path = filedialog.askopenfilename(
-            title="Scope file",
-            filetypes=[("Scope", "*.txt"), ("All", "*.*")],
-        )
+            title="Scope file", filetypes=[("Scope", "*.txt"), ("All", "*.*")])
         if path:
             self.var_scope.set(path)
 
     def pick_state(self):
         path = filedialog.asksaveasfilename(
-            title="State file",
-            defaultextension=".json",
-            filetypes=[("JSON", "*.json")],
-        )
+            title="State file", defaultextension=".json",
+            filetypes=[("JSON", "*.json")])
         if path:
             self.var_state.set(path)
             self.var_state_on.set(True)
 
-    # -- module reload ----------------------------------------------- #
     def reload_modules(self):
         self.plugins = self.registry.discover()
         return self.registry.errors
 
-    # -- run --------------------------------------------------------- #
     def _int_or_none(self, raw):
         text = raw.strip()
         if not text:
@@ -312,7 +313,9 @@ class PocTab(ttk.Frame):
             return
 
         self.tree.delete(*self.tree.get_children())
+        self.req_tree.delete(*self.req_tree.get_children())
         self._items.clear()
+        self._exchanges.clear()
         self.detail.delete("1.0", "end")
 
         host = url.split("//")[-1].split("/")[0].replace(":", "_")
@@ -333,6 +336,9 @@ class PocTab(ttk.Frame):
             allow_state_changing=True if self.var_state_changing.get() else None,
             cookie=self.var_cookie.get(),
             collab=self.var_collab.get(),
+            oob_enabled=self.var_oob.get(),
+            oob_host=self.var_oob_host.get().strip() or "127.0.0.1",
+            oob_advertise=self.var_oob_host.get().strip(),
             login_url=login_url or None,
             login_fields=fields,
             account_a=as_a,
@@ -353,6 +359,7 @@ class PocTab(ttk.Frame):
                 options,
                 on_log=lambda m: self.queue.put(("log", m)),
                 on_finding=lambda f: self.queue.put(("finding", f)),
+                on_exchange=lambda r: self.queue.put(("exchange", r)),
             )
             self.queue.put(("done", report))
         except Exception:
@@ -363,13 +370,14 @@ class PocTab(ttk.Frame):
             self.engine.cancel()
             self.var_status.set("stopping")
 
-    # -- queue pump -------------------------------------------------- #
     def _drain(self):
         try:
             while True:
                 kind, payload = self.queue.get_nowait()
                 if kind == "finding":
-                    self._add(payload)
+                    self._add_finding(payload)
+                elif kind == "exchange":
+                    self._add_exchange(payload)
                 elif kind == "log":
                     self.var_status.set(payload[:120])
                 elif kind == "done":
@@ -389,18 +397,12 @@ class PocTab(ttk.Frame):
         self.btn_stop.config(state="disabled")
         bits = [str(len(report.findings)) + " finding(s)"]
         bits.append(str(report.requests) + " request(s)")
-        if report.mapped:
-            bits.append(str(report.mapped) + " mapped")
-        if report.cached:
-            bits.append(str(report.cached) + " cached")
         if report.blocked:
             bits.append(str(report.blocked) + " blocked")
-        if report.skipped:
-            bits.append(str(len(report.skipped)) + " skipped")
+        if report.cached:
+            bits.append(str(report.cached) + " cached")
         if report.login:
             bits.append("login A: " + report.login)
-        if report.login_b:
-            bits.append("login B: " + report.login_b)
         self.var_status.set(", ".join(bits))
         if self.artifacts_dir:
             try:
@@ -409,22 +411,14 @@ class PocTab(ttk.Frame):
             except OSError:
                 pass
 
-    # -- results ----------------------------------------------------- #
-    def _add(self, finding):
+    def _add_finding(self, finding):
         iid = self.tree.insert(
-            "",
-            "end",
-            tags=(finding.severity.value,),
-            values=(
-                finding.status.value,
-                finding.severity.value,
-                finding.title,
-                finding.location(),
-            ),
-        )
+            "", "end", tags=(finding.severity.value,),
+            values=(finding.status.value, finding.severity.value,
+                    finding.title, finding.location()))
         self._items[iid] = finding
 
-    def _show_detail(self, _event=None):
+    def _show_finding(self, _event=None):
         selection = self.tree.selection()
         if not selection:
             return
@@ -444,6 +438,67 @@ class PocTab(ttk.Frame):
             if value:
                 self.detail.insert("end", label + "\n" + value + "\n\n")
 
+    def _add_exchange(self, result):
+        tag = ""
+        if result.blocked:
+            tag = "blocked"
+        elif result.error or result.status >= 400:
+            tag = "bad"
+        label = "blocked" if result.blocked else (
+            str(result.status) if result.status else (result.error[:24] or "-"))
+        iid = self.req_tree.insert(
+            "", "end", tags=(tag,) if tag else (),
+            values=(label, result.method, result.url,
+                    str(len(result.body)), f"{result.elapsed * 1000:.0f}"))
+        self._exchanges[iid] = result
+        self.req_tree.see(iid)
+
+    def _show_exchange(self, _event=None):
+        selection = self.req_tree.selection()
+        if not selection:
+            return
+        result = self._exchanges.get(selection[0])
+        if not result:
+            return
+        self.detail.delete("1.0", "end")
+        self.detail.insert("end", f"{result.method} {result.url}\n")
+        self.detail.insert("end", f"HTTP {result.status} {result.reason}\n")
+        if result.error:
+            self.detail.insert("end", "error: " + result.error + "\n")
+        for key, value in list(result.headers.items())[:20]:
+            self.detail.insert("end", f"{key}: {value}\n")
+        self.detail.insert("end", "\n")
+        self.detail.insert("end", " ".join(result.text.split())[:3000])
+
+    def replay(self):
+        selection = self.tree.selection()
+        finding = self._items.get(selection[0]) if selection else None
+        if not finding:
+            selection = self.req_tree.selection()
+            if selection:
+                result = self._exchanges.get(selection[0])
+                if result:
+                    self._replay_url(result.method, result.url)
+                    return
+            messagebox.showinfo("PoC", "Select a finding or a request first.")
+            return
+        self._replay_url(finding.method or "GET", finding.url)
+
+    def _replay_url(self, method, url):
+        client = HttpClient(
+            timeout=10.0, verify_tls=not self.var_insecure.get(), rate=0.0,
+            max_requests=1, cookie=self.var_cookie.get())
+        self.var_status.set("replaying " + url[:80])
+        try:
+            result = client.request(method, url)
+        finally:
+            client.close()
+        self._add_exchange(result)
+        self.panes.select(1)
+        last = self.req_tree.get_children()[-1]
+        self.req_tree.selection_set(last)
+        self._show_exchange()
+
     def open_artifacts(self):
         if self.artifacts_dir and self.artifacts_dir.exists():
             webbrowser.open(self.artifacts_dir.resolve().as_uri())
@@ -455,8 +510,6 @@ class PocTab(ttk.Frame):
             messagebox.showinfo("PoC", "Run a PoC first.")
             return
         path = filedialog.asksaveasfilename(
-            defaultextension=".json",
-            filetypes=[("JSON", "*.json")],
-        )
+            defaultextension=".json", filetypes=[("JSON", "*.json")])
         if path:
             report_writer.write_json(self.report, Path(path))
