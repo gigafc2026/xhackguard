@@ -6,12 +6,12 @@ this? This module answers it once, so sql i, lfi, redirect and their relatives
 do not each reinvent a threshold.
 
 The verdict is deliberately blunt. ``different`` and ``structural`` are the
-only interesting outcomes, and ``soft`` beats both: a probe that lands on the
-missing-page template proves nothing, however different it looks.
+only interesting outcomes. ``soft`` beats both: a probe that lands on the
+missing-page template proves nothing, however different it looks. ``failed``
+covers a blocked or errored probe, which says nothing about the target either.
 
-Tokens are collected for everything except ``identical`` and ``same``, because
-an error signature usually arrives as a small edit inside an otherwise
-unchanged page.
+A changed status is checked before an identical body, so a 500 that repeats the
+page verbatim still counts as structural.
 """
 
 from __future__ import annotations
@@ -47,8 +47,6 @@ class Diff:
     @property
     def interesting(self) -> bool:
         """True when the change is worth a finding."""
-        if self.soft:
-            return False
         return self.verdict in ("different", "structural")
 
     def describe(self) -> str:
@@ -85,7 +83,7 @@ def compare(baseline, probe, soft=None,
     diff.length_delta = len(probe_text) - len(base_text)
 
     if getattr(probe, "blocked", False) or getattr(probe, "error", ""):
-        diff.verdict = "different"
+        diff.verdict = "failed"
         return diff
 
     diff.soft = response_sig.is_soft(soft, probe, soft_threshold)
@@ -94,10 +92,10 @@ def compare(baseline, probe, soft=None,
         return diff
 
     diff.similarity = response_sig.similarity(base_text, probe_text)
-    if diff.similarity >= IDENTICAL:
-        diff.verdict = "identical"
-    elif diff.status_changed:
+    if diff.status_changed:
         diff.verdict = "structural"
+    elif diff.similarity >= IDENTICAL:
+        diff.verdict = "identical"
     elif abs(diff.length_delta) > max(32, len(base_text) * LENGTH_JUMP):
         diff.verdict = "structural"
     elif diff.similarity >= SAME:
