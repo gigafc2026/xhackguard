@@ -1,4 +1,4 @@
-"""PoC tab: target, target map, login, profile, scope, resume, results.
+"""PoC tab: target, target sources, login, profile, scope, resume, results.
 
 Two result panes: findings and raw exchanges. Selecting a finding shows its
 write-up; selecting an exchange shows the request and response. Replay refetches
@@ -6,6 +6,9 @@ the selected finding's URL so a payload can be tuned without rerunning a module.
 
 The action row is packed from the bottom first, so it stays visible when the
 window is short and the trees shrink instead.
+
+Routes can come from an OpenAPI/Swagger document or from a static scan report;
+a spec wins when both are given, and the scope still filters both.
 
 Stored exchanges are trimmed to 8 KB of body and the request list keeps only
 the newest 1500 rows, so a long crawl cannot grow the tab without bound. The
@@ -145,6 +148,18 @@ class PocTab(ttk.Frame):
         ttk.Entry(authrow, textvariable=self.var_as_b, width=15).pack(
             side="left", padx=(2, 0))
 
+        specrow = self._row(self)
+        ttk.Label(specrow, text="From spec").pack(side="left")
+        self.var_spec = tk.StringVar()
+        ttk.Entry(specrow, textvariable=self.var_spec, width=26).pack(
+            side="left", padx=(2, 4))
+        self._browse(specrow, self.pick_spec, (0, 8))
+
+        ttk.Label(specrow, text="Spec limit").pack(side="left")
+        self.var_spec_limit = tk.StringVar()
+        ttk.Entry(specrow, textvariable=self.var_spec_limit, width=6).pack(
+            side="left", padx=(2, 0))
+
         mapped = self._row(self)
         ttk.Label(mapped, text="From scan").pack(side="left")
         self.var_scan = tk.StringVar()
@@ -233,6 +248,12 @@ class PocTab(ttk.Frame):
         self.req_tree.pack(fill="both", expand=True)
         self.req_tree.bind("<<TreeviewSelect>>", self._show_exchange)
 
+    def pick_spec(self):
+        path = filedialog.askopenfilename(
+            title="OpenAPI/Swagger JSON", filetypes=[("JSON", "*.json")])
+        if path:
+            self.var_spec.set(path)
+
     def pick_scan(self):
         path = filedialog.askopenfilename(
             title="Scan report JSON", filetypes=[("JSON", "*.json")])
@@ -295,6 +316,11 @@ class PocTab(ttk.Frame):
                 messagebox.showerror("PoC", str(exc))
                 return
 
+        spec = self.var_spec.get().strip()
+        if spec and not Path(spec).is_file():
+            messagebox.showerror("PoC", "Spec not found: " + spec)
+            return
+
         scan = self.var_scan.get().strip()
         if scan and not Path(scan).is_file():
             messagebox.showerror("PoC", "Scan report not found: " + scan)
@@ -319,6 +345,7 @@ class PocTab(ttk.Frame):
             rate = self._int_or_none(self.var_rate.get())
             max_requests = self._int_or_none(self.var_max.get())
             map_limit = self._int_or_none(self.var_map_limit.get())
+            spec_limit = self._int_or_none(self.var_spec_limit.get())
         except ValueError as exc:
             messagebox.showerror("PoC", str(exc))
             return
@@ -338,6 +365,8 @@ class PocTab(ttk.Frame):
             scope=scope,
             state=state,
             cache_ttl=300.0,
+            from_spec=spec or None,
+            spec_limit=spec_limit or 200,
             from_scan=scan or None,
             map_root=self.var_map_root.get().strip() or None,
             map_limit=map_limit or 200,
