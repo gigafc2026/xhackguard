@@ -13,9 +13,9 @@ guarded in _run_one and released in finally.
 
 Target sources
 --------------
-Routes come from a spec, a static scan report, or the crawler - in that order of
-preference. Every mapped URL is filtered by the scope before it is used, and an
-empty map falls back to the crawler when crawling is allowed.
+Routes come from a spec, a HAR capture, a static scan report, or the crawler -
+in that order of preference. Every mapped URL is filtered by the scope before it
+is used, and an empty map falls back to the crawler when crawling is allowed.
 
 Isolation
 ---------
@@ -47,7 +47,7 @@ from core.poc_api import PocContext, PocFinding, PocPlugin, PocReport, PocResult
 from core.poc_util import Endpoint
 from core.scope import Scope
 
-from . import auth, profiles, report as report_writer, routes
+from . import auth, har as har_reader, profiles, report as report_writer, routes
 from . import spec as spec_reader
 from .crawler import crawl
 from .oob import make_oob
@@ -69,6 +69,9 @@ class PocOptions:
     cache_ttl: float = 300.0
     from_scan: Optional[str] = None
     from_spec: Optional[str] = None
+    from_har: Optional[str] = None
+    har_limit: int = 200
+    har_out: Optional[str] = None
     spec_limit: int = 200
     map_root: Optional[str] = None
     map_limit: int = 200
@@ -162,6 +165,22 @@ class PocEngine:
                 return endpoints
             if options.crawl:
                 log("spec map is empty - falling back to the crawler")
+
+        if options.from_har:
+            try:
+                endpoints, stats = har_reader.load_urls(
+                    options.from_har, limit=options.har_limit)
+            except Exception as exc:
+                log(f"capture map failed: {type(exc).__name__}: {exc}")
+                endpoints, stats = [], None
+            if stats is not None:
+                log(f"mapped {stats.usable} of {stats.entries} captured "
+                    f"request(s) (duplicates {stats.duplicated})")
+            endpoints = self._in_scope(endpoints, scope, "captured", log)
+            if endpoints:
+                return endpoints
+            if options.crawl:
+                log("capture map is empty - falling back to the crawler")
 
         if options.from_scan:
             try:
@@ -340,6 +359,9 @@ class PocEngine:
             if options.from_spec:
                 log(f"Spec map: {options.from_spec}")
                 report.scan_report = options.from_spec
+            if options.from_har:
+                log(f"Capture map: {options.from_har}")
+                report.scan_report = options.from_har
             if options.from_scan:
                 log(f"Target map: {options.from_scan}")
                 report.scan_report = options.from_scan
@@ -426,6 +448,12 @@ class PocEngine:
             report.retried = http.retried
             report.finished_at = time.time()
             self._running = False
+            if options.har_out:
+                try:
+                    har_reader.write(options.har_out, http.records, options.url)
+                    log(f"HAR written: {options.har_out}")
+                except OSError as exc:
+                    log(f"HAR write failed: {exc}")
             try:
                 http.close()
             finally:
