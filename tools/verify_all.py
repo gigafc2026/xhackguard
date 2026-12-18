@@ -19,6 +19,9 @@ COMPILE_TARGETS = [
     os.path.join(ROOT, "core", "poc_api.py"),
     os.path.join(ROOT, "core", "poc_util.py"),
     os.path.join(ROOT, "core", "display_trim.py"),
+    os.path.join(ROOT, "core", "baseline.py"),
+    os.path.join(ROOT, "core", "response_sig.py"),
+    os.path.join(ROOT, "core", "response_diff.py"),
     os.path.join(ROOT, "poc", "engine.py"),
     os.path.join(ROOT, "poc", "crawler.py"),
     os.path.join(ROOT, "poc", "auth.py"),
@@ -28,6 +31,7 @@ COMPILE_TARGETS = [
     os.path.join(ROOT, "ui", "poc_tab.py"),
     os.path.join(ROOT, "tests", "fixtures", "poc_server.py"),
     os.path.join(ROOT, "tests", "fixtures", "safe_server.py"),
+    os.path.join(ROOT, "tests", "fixtures", "soft_server.py"),
 ]
 
 TAIL = 25
