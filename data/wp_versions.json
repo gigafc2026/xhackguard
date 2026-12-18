@@ -1,0 +1,30 @@
+{
+  "updated": "2026-12-18",
+  "source": "hand-maintained sample, not exhaustive - verify against the vendor advisory before filing",
+  "entries": [
+    {
+      "introduced": "6.4.0",
+      "fixed_in": "6.4.3",
+      "id": "CVE-2024-31210",
+      "note": "arbitrary file upload through the plugin installer by an administrator"
+    },
+    {
+      "introduced": "5.0.0",
+      "fixed_in": "6.4.3",
+      "id": "CVE-2024-31211",
+      "note": "deserialisation of untrusted input"
+    },
+    {
+      "introduced": "6.5.0",
+      "fixed_in": "6.5.3",
+      "id": "CVE-2024-4439",
+      "note": "stored cross-site scripting through the HTML API"
+    },
+    {
+      "introduced": "6.2.0",
+      "fixed_in": "6.2.3",
+      "id": "CVE-2023-2745",
+      "note": "directory traversal in the language pack upgrader"
+    }
+  ]
+}
