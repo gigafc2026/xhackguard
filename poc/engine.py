@@ -17,6 +17,16 @@ Routes come from a spec, a HAR capture, a static scan report, or the crawler -
 in that order of preference. Every mapped URL is filtered by the scope before it
 is used, and an empty map falls back to the crawler when crawling is allowed.
 
+Login discovery
+---------------
+With ``auto_login`` the engine looks for a login form itself: the target page
+first, then at most ``login_form.MAX_PAGES`` login-ish links. The heuristics
+stay narrow (one named password field, in-origin action, a user field that can
+be derived from the markup) and a form carrying a captcha is reported as manual
+instead of pretending the submit will succeed. An explicit ``login_url`` always
+wins over discovery, and the source that was used lands in
+``report.login_source`` so a reader can tell a proven session from a guessed one.
+
 Isolation
 ---------
 Each module runs inside a narrowed request budget, so a greedy module cannot
@@ -48,7 +58,7 @@ from core.poc_api import PocContext, PocFinding, PocPlugin, PocReport, PocResult
 from core.poc_util import Endpoint
 from core.scope import Scope
 
-from . import auth, har as har_reader, profiles, report as report_writer, routes
+from . import auth, har as har_reader, login_form, profiles, report as report_writer, routes
 from . import spec as spec_reader
 from .crawler import crawl
 from .oob import make_oob
@@ -105,6 +115,7 @@ class PocOptions:
     login_ok: str = ""
     login_fail: str = ""
     login_json: bool = False
+    auto_login: bool = False
     account_a: str = ""
     account_b: str = ""
     require_login: bool = True
@@ -236,20 +247,92 @@ class PocEngine:
         config["_soft404"] = soft
         log(f"soft-404 reference: {soft.describe()}")
 
-    def _login(self, options: PocOptions, http: HttpClient, scope: Scope,
-               log: Callable[[str], None],
-               config: Dict[str, object]) -> Tuple[bool, Optional[HttpClient], str]:
-        if not options.login_url:
-            return True, None, ""
+    # -- login ------------------------------------------------------------ #
 
-        spec = auth.LoginSpec(
-            url=options.login_url,
-            fields=list(options.login_fields),
-            json_body=options.login_json,
+    def _discover_login(self, options: PocOptions, http: HttpClient,
+                        scope: Scope,
+                        log: Callable[[str], None]) -> Optional[login_form.LoginForm]:
+        """Look for a login form on the target, bounded by MAX_PAGES."""
+        def fetch(url: str) -> str:
+            if not scope.allows(url):
+                raise RuntimeError(f"out of scope: {url}")
+            result = http.get(url)
+            if result.blocked or result.error:
+                raise RuntimeError(result.error or "blocked")
+            return result.text
+
+        try:
+            form = login_form.discover(fetch, options.url)
+        except BudgetExceeded:
+            log("login discovery stopped: budget exhausted")
+            return None
+        except Exception as exc:
+            log(f"login discovery failed: {type(exc).__name__}: {exc}")
+            return None
+
+        if form is None:
+            log(f"no login form found within {login_form.MAX_PAGES} page(s)")
+            return None
+
+        log(f"login form: {form.describe()}")
+        if form.source_url and form.source_url != options.url:
+            log(f"login form found on {form.source_url}")
+        if form.needs_manual:
+            log("form needs manual input - a session from it stays unproven")
+        return form
+
+    @staticmethod
+    def _spec_from_form(form: login_form.LoginForm,
+                        options: PocOptions) -> auth.LoginSpec:
+        """Turn a discovered form into a submittable spec."""
+        fields = [
+            f"{name}={value}"
+            for name, value in form.pairs("{user}", "{pass}")
+        ]
+        return auth.LoginSpec(
+            url=form.action,
+            fields=fields,
+            method=form.method.upper(),
+            json_body=False,
             ok_marker=options.login_ok,
             fail_marker=options.login_fail,
         )
 
+    def _resolve_login(self, options: PocOptions, http: HttpClient,
+                       scope: Scope, log: Callable[[str], None],
+                       report: PocReport) -> Optional[auth.LoginSpec]:
+        """Manual --login-url first, discovery second."""
+        if options.login_url:
+            report.login_source = "manual"
+            log(f"Login URL (manual): {options.login_url}")
+            return auth.LoginSpec(
+                url=options.login_url,
+                fields=list(options.login_fields),
+                json_body=options.login_json,
+                ok_marker=options.login_ok,
+                fail_marker=options.login_fail,
+            )
+
+        if not options.auto_login:
+            return None
+
+        if not options.account_a:
+            log("auto-login without --as-a: the form is found but not submitted")
+            form = self._discover_login(options, http, scope, log)
+            if form is not None:
+                report.login_source = "discovered"
+            return None
+
+        log("Looking for a login form...")
+        form = self._discover_login(options, http, scope, log)
+        if form is None:
+            return None
+        report.login_source = "discovered"
+        return self._spec_from_form(form, options)
+
+    def _login(self, spec: auth.LoginSpec, options: PocOptions, http: HttpClient,
+               scope: Scope, log: Callable[[str], None],
+               config: Dict[str, object]) -> Tuple[bool, Optional[HttpClient], str]:
         user_a, pass_a = auth.split_credentials(options.account_a)
         result_a = auth.login(http, spec, user_a, pass_a)
         log(f"login A: {'ok' if result_a.ok else result_a.reason}")
@@ -288,6 +371,7 @@ class PocEngine:
         log = on_log or (lambda _m: None)
         report = PocReport(target=options.url)
         report.profile = options.profile or ""
+        report.login_source = ""
         parts = urlsplit(options.url)
 
         if parts.scheme not in ("http", "https") or not parts.netloc:
@@ -385,15 +469,19 @@ class PocEngine:
                     log(f"OOB failed: {type(exc).__name__}: {exc}")
                     oob = None
 
-            if options.login_url:
-                ok_a, session_b, reason = self._login(
-                    options, http, scope, log, config)
-                report.login = "ok" if ok_a else "failed"
-                if session_b is not None:
-                    report.login_b = "ok"
-                if not ok_a and options.require_login:
-                    raise auth.AuthError(
-                        "login failed for account A: " + (reason or "unknown"))
+            if options.login_url or options.auto_login:
+                spec = self._resolve_login(options, http, scope, log, report)
+                if spec is not None:
+                    ok_a, session_b, reason = self._login(
+                        spec, options, http, scope, log, config)
+                    report.login = "ok" if ok_a else "failed"
+                    if session_b is not None:
+                        report.login_b = "ok"
+                    if not ok_a and options.require_login:
+                        raise auth.AuthError(
+                            "login failed for account A: " + (reason or "unknown"))
+                elif options.login_url:
+                    raise auth.AuthError("login URL was set but no session was made")
 
             if state is not None:
                 restored = state.restore_findings()
