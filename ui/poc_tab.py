@@ -10,6 +10,10 @@ window is short and the trees shrink instead.
 Routes can come from an OpenAPI/Swagger document or from a static scan report;
 a spec wins when both are given, and the scope still filters both.
 
+Login can be pointed at a URL or discovered by the engine. The Auto checkbox
+drops the URL requirement, but never the account: a discovered form is useless
+without something to submit into it.
+
 Stored exchanges are trimmed to 8 KB of body and the request list keeps only
 the newest 1500 rows, so a long crawl cannot grow the tab without bound. The
 size column still reports the real body length.
@@ -131,21 +135,24 @@ class PocTab(ttk.Frame):
             side="left", padx=(2, 0))
 
         authrow = self._row(self)
+        self.var_auto = tk.BooleanVar(value=False)
+        ttk.Checkbutton(authrow, text="Auto",
+                        variable=self.var_auto).pack(side="left", padx=(0, 8))
         ttk.Label(authrow, text="Login URL").pack(side="left")
         self.var_login = tk.StringVar()
-        ttk.Entry(authrow, textvariable=self.var_login, width=30).pack(
+        ttk.Entry(authrow, textvariable=self.var_login, width=28).pack(
             side="left", padx=(2, 8))
         ttk.Label(authrow, text="Fields").pack(side="left")
         self.var_fields = tk.StringVar()
-        ttk.Entry(authrow, textvariable=self.var_fields, width=22).pack(
+        ttk.Entry(authrow, textvariable=self.var_fields, width=20).pack(
             side="left", padx=(2, 8))
         ttk.Label(authrow, text="A user:pass").pack(side="left")
         self.var_as_a = tk.StringVar()
-        ttk.Entry(authrow, textvariable=self.var_as_a, width=15).pack(
+        ttk.Entry(authrow, textvariable=self.var_as_a, width=14).pack(
             side="left", padx=(2, 8))
         ttk.Label(authrow, text="B user:pass").pack(side="left")
         self.var_as_b = tk.StringVar()
-        ttk.Entry(authrow, textvariable=self.var_as_b, width=15).pack(
+        ttk.Entry(authrow, textvariable=self.var_as_b, width=14).pack(
             side="left", padx=(2, 0))
 
         specrow = self._row(self)
@@ -233,7 +240,7 @@ class PocTab(ttk.Frame):
         for sev, color in SEV_COLOR.items():
             self.tree.tag_configure(sev, foreground=color)
         self.tree.pack(fill="both", expand=True)
-        self.tree.bind("<<TreeviewSelect>>", self._show_finding)
+        self.tree.bind("<>", self._show_finding)
 
         requests = ttk.Frame(panes)
         panes.add(requests, text="Requests")
@@ -246,7 +253,7 @@ class PocTab(ttk.Frame):
         self.req_tree.tag_configure("bad", foreground=SEV_COLOR["critical"])
         self.req_tree.tag_configure("blocked", foreground=SEV_COLOR["info"])
         self.req_tree.pack(fill="both", expand=True)
-        self.req_tree.bind("<<TreeviewSelect>>", self._show_exchange)
+        self.req_tree.bind("<>", self._show_exchange)
 
     def pick_spec(self):
         path = filedialog.askopenfilename(
@@ -327,14 +334,18 @@ class PocTab(ttk.Frame):
             return
 
         login_url = self.var_login.get().strip()
+        auto = self.var_auto.get()
         fields = [p.strip() for p in self.var_fields.get().split(",") if p.strip()]
-        if fields and not login_url:
-            messagebox.showerror("PoC", "Login fields need a login URL.")
+        if fields and not (login_url or auto):
+            messagebox.showerror("PoC", "Login fields need a login URL or auto-login.")
             return
         as_a = self.var_as_a.get().strip()
         as_b = self.var_as_b.get().strip()
-        if (as_a or as_b) and not login_url:
-            messagebox.showerror("PoC", "Accounts need a login URL.")
+        if (as_a or as_b) and not (login_url or auto):
+            messagebox.showerror("PoC", "Accounts need a login URL or auto-login.")
+            return
+        if auto and not as_a:
+            messagebox.showerror("PoC", "Auto-login needs account A.")
             return
         for raw in (as_a, as_b):
             if raw and ":" not in raw:
@@ -381,6 +392,7 @@ class PocTab(ttk.Frame):
             oob_advertise=self.var_oob_host.get().strip(),
             login_url=login_url or None,
             login_fields=fields,
+            auto_login=auto,
             account_a=as_a,
             account_b=as_b,
             artifacts_dir=self.artifacts_dir,
@@ -441,6 +453,8 @@ class PocTab(ttk.Frame):
             bits.append(str(report.blocked) + " blocked")
         if report.cached:
             bits.append(str(report.cached) + " cached")
+        if report.login_source:
+            bits.append("login via " + report.login_source)
         if report.login:
             bits.append("login A: " + report.login)
         self.var_status.set(", ".join(bits))
