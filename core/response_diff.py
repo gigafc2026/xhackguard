@@ -8,6 +8,10 @@ do not each reinvent a threshold.
 The verdict is deliberately blunt. ``different`` and ``structural`` are the
 only interesting outcomes, and ``soft`` beats both: a probe that lands on the
 missing-page template proves nothing, however different it looks.
+
+Tokens are collected for everything except ``identical`` and ``same``, because
+an error signature usually arrives as a small edit inside an otherwise
+unchanged page.
 """
 
 from __future__ import annotations
@@ -103,7 +107,7 @@ def compare(baseline, probe, soft=None,
     else:
         diff.verdict = "different"
 
-    if diff.verdict in ("different", "structural"):
+    if diff.verdict not in ("identical", "same"):
         base_tokens = _tokens(base_text)
         probe_tokens = _tokens(probe_text)
         diff.new_tokens = sorted(probe_tokens - base_tokens)[:MAX_TOKENS]
