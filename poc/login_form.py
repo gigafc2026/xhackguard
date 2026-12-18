@@ -5,6 +5,11 @@ in-origin action, and a user field that can be derived from the markup
 right before the password box. Anything fuzzier is rejected so the caller
 can fall back to a manual --login-url.
 
+Reachability runs in three steps, each with its own ceiling: the target page,
+then a couple of links whose href or text look like a way in, then a short list
+of conventional paths. The guess step exists because plenty of sites keep the
+login form on a path nothing links to, which used to end the search.
+
 Two verification quirks are handled without any JavaScript:
 
 * a CSRF token published as a meta tag is lifted into a hidden form field
@@ -20,9 +25,11 @@ from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from urllib.parse import urldefrag, urljoin, urlsplit
 
-__all__ = ["LoginForm", "discover", "login_links", "parse", "MAX_PAGES"]
+__all__ = ["LoginForm", "discover", "login_links", "parse", "MAX_PAGES",
+           "MAX_GUESSES"]
 
 MAX_PAGES = 3
+MAX_GUESSES = 3
 USER_WINDOW = 4
 
 LINK_HINTS = (
@@ -46,6 +53,15 @@ LINK_SKIP = (
     "lupa",
     "reset",
     "password",
+)
+
+GUESS_PATHS = (
+    "login",
+    "signin",
+    "sign-in",
+    "masuk",
+    "admin",
+    "wp-login.php",
 )
 
 USER_HINTS = ("user", "uname", "login", "email", "account", "member", "nama")
@@ -346,11 +362,19 @@ def _fetch_text(fetch: Callable[[str], str], url: str) -> str | None:
         return None
 
 
-def discover(fetch: Callable[[str], str], base_url: str) -> LoginForm | None:
-    """Look for a login form on the page, then on a few login-ish links.
+def _guess_urls(base_url: str) -> list[str]:
+    """Conventional login paths on the origin, in the order worth trying."""
+    parts = urlsplit(base_url)
+    origin = f"{parts.scheme}://{parts.netloc}"
+    return [f"{origin}/{path}" for path in GUESS_PATHS]
 
-    At most MAX_PAGES pages are fetched in total, so a hostile or huge site
-    cannot drag the scan on.
+
+def discover(fetch: Callable[[str], str], base_url: str) -> LoginForm | None:
+    """Look for a login form on the page, on a few links, then on a few paths.
+
+    At most MAX_PAGES pages are fetched for the page and the links, and at most
+    MAX_GUESSES for the guessed paths, so a hostile or huge site cannot drag the
+    scan on.
     """
     html = _fetch_text(fetch, base_url)
     if html is None:
@@ -360,8 +384,31 @@ def discover(fetch: Callable[[str], str], base_url: str) -> LoginForm | None:
     if found:
         return found[0]
 
-    queue = [url for url in login_links(html, base_url) if url != base_url]
-    for url in queue[: MAX_PAGES - 1]:
+    tried = {base_url}
+    pages = 1
+
+    for url in login_links(html, base_url):
+        if pages >= MAX_PAGES:
+            break
+        if url in tried:
+            continue
+        tried.add(url)
+        pages += 1
+        page = _fetch_text(fetch, url)
+        if page is None:
+            continue
+        found = parse(page, url)
+        if found:
+            return found[0]
+
+    guesses = 0
+    for url in _guess_urls(base_url):
+        if guesses >= MAX_GUESSES:
+            break
+        if url in tried:
+            continue
+        tried.add(url)
+        guesses += 1
         page = _fetch_text(fetch, url)
         if page is None:
             continue
