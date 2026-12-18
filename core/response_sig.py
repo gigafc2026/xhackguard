@@ -5,8 +5,9 @@ exist. A module that only checks "did it return 200" then reports the whole
 internet. This module reduces a response to a signature with the volatile parts
 removed, so a probe can be compared against a known-missing path.
 
-Nothing here sends a request; the engine probes once per run and hands the
-result around.
+Short pages need a second rule: a similarity ratio collapses when the text is
+only a sentence or two, so a short reference also matches by containment.
+Nothing here sends a request; the engine probes once per run.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from typing import Tuple
 
 MAX_TEXT = 20000
 MATCH_THRESHOLD = 0.92
+CONTAIN_LIMIT = 400
 
 _WS = re.compile(r"\s+")
 _TAG = re.compile(r"<[^>]*>")
@@ -89,9 +91,16 @@ class Soft404:
             return False
         if (getattr(result, "status", 0) or 0) != self.status:
             return False
-        if not self.text:
-            return not (getattr(result, "text", "") or "").strip()
-        return similarity(self.text, getattr(result, "text", "") or "") >= threshold
+
+        base = normalize(self.text)
+        probe = normalize(getattr(result, "text", "") or "")
+        if not base:
+            return not probe
+        if base == probe:
+            return True
+        if len(base) < CONTAIN_LIMIT and base in probe:
+            return True
+        return similarity(base, probe) >= threshold
 
     def describe(self) -> str:
         return (f"{self.status} on {self.url or 'probe path'} "
