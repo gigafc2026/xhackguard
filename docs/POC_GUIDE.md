@@ -87,6 +87,7 @@ Only `confirmed` and `likely` are worth reporting. `observed` is a lead.
 | `poc.wp_exposure` | are backups, logs or listings served? | confirmed |
 | `poc.wp_register` | is self sign-up open? | likely |
 | `poc.wp_xmlrpc` | does xmlrpc.php answer? | observed |
+| `poc.wp_cve` | is the banner version inside a known range? | likely |
 | `poc.exposure` | are `.git`, `.env`, dumps or backups served? | confirmed |
 | `poc.headers` | are security headers and banner hygiene missing? | confirmed |
 | `poc.cors` | is a foreign origin reflected with credentials? | confirmed |
@@ -128,15 +129,11 @@ exposed, and the paths worth trying in `_cms` and `_cms_paths` for later modules
 to read, then emits one `info` / `observed` finding so the report shows what the
 rest of the run was aimed at.
 
-The version is a hint, not a patch level: security plugins mask it, distros
-backport without changing it, and readme files go stale. Matching versions to
-CVEs is a later step, and such a table would have to print the date it was last
-updated.
-
 ## WordPress modules
 
-Four modules read `_cms` and stay silent unless the fingerprint said WordPress
-with a score of at least two. They add at most seven requests between them.
+Five modules read `_cms` and stay silent unless the fingerprint said WordPress
+with a score of at least two. Four of them add at most seven requests between
+them; the fifth makes none.
 
 | Module | Request | Claim |
 |---|---|---|
@@ -144,11 +141,28 @@ with a score of at least two. They add at most seven requests between them.
 | `poc.wp_exposure` | four fixed paths | backup, log, listing, readme |
 | `poc.wp_register` | `GET /wp-login.php?action=register` | self sign-up, `likely` |
 | `poc.wp_xmlrpc` | `GET /xmlrpc.php` | endpoint live, `observed` |
+| `poc.wp_cve` | none | banner version in a table range, `likely` |
 
 Registration is judged on the form action, not the word "register", because
 closed sites still say the word in their footer. XML-RPC is judged on the fixed
 banner and stays `observed`: reachability does not prove which methods are
 allowed, and no POST is sent.
+
+### The version table
+
+`data/wp_versions.json` ships with the repo, so no network call is made. Each
+entry carries `introduced`, `fixed_in`, a CVE id and a note; a version matches
+when it sits at or above `introduced` and below `fixed_in`.
+
+Two things keep the module honest:
+
+- the claim never exceeds `likely`, because a banner is not a patch level;
+- the table's `updated` date is printed in the description and the evidence, so
+  staleness is visible instead of implied.
+
+The table is a sample, not an advisory feed. When it goes stale, add entries and
+bump `updated`; the tests check the date format and that every range is
+well-formed.
 
 ## Exit codes
 
