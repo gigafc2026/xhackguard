@@ -14,6 +14,10 @@ Four output formats, each for a different consumer:
 
 Every exporter takes a :class:`core.plugin_api.ScanReport` and returns a string
 (or writes it, if a path is given).
+
+Attack method and patch text live in ``finding.extra`` under ``attack`` and
+``patch``; the engine fills them. Every format that renders a finding body
+shows both next to the evidence.
 """
 
 from __future__ import annotations
@@ -41,6 +45,16 @@ SEVERITY_EMOJI = {
     Severity.LOW: "🔵",
     Severity.INFO: "⚪",
 }
+
+MAX_BLOCK = 4000
+
+
+def _extra(f: Finding, key: str) -> str:
+    """Attack/patch text for a finding, or an empty string."""
+    extra = getattr(f, "extra", None)
+    if not isinstance(extra, dict):
+        return ""
+    return str(extra.get(key) or "").strip()
 
 
 # --------------------------------------------------------------------------- #
@@ -129,7 +143,23 @@ def export_markdown(report: ScanReport, path: Optional[str] = None,
                 lines.append("**Evidence**")
                 lines.append("")
                 lines.append("```")
-                lines.append(f.evidence.strip()[:4000])
+                lines.append(f.evidence.strip()[:MAX_BLOCK])
+                lines.append("```")
+                lines.append("")
+            attack = _extra(f, "attack")
+            if attack:
+                lines.append("**Attack method**")
+                lines.append("")
+                lines.append("```")
+                lines.append(attack[:MAX_BLOCK])
+                lines.append("```")
+                lines.append("")
+            patch = _extra(f, "patch")
+            if patch:
+                lines.append("**Patch**")
+                lines.append("")
+                lines.append("```")
+                lines.append(patch[:MAX_BLOCK])
                 lines.append("```")
                 lines.append("")
             if f.remediation:
@@ -192,7 +222,17 @@ def export_html(report: ScanReport, path: Optional[str] = None) -> str:
         for f in group:
             evidence = ""
             if f.evidence:
-                evidence = f'<pre class="evidence">{e(f.evidence.strip()[:4000])}</pre>'
+                evidence = f'<pre class="evidence">{e(f.evidence.strip()[:MAX_BLOCK])}</pre>'
+            attack = _extra(f, "attack")
+            attack_html = ""
+            if attack:
+                attack_html = (f'<h4>Attack method</h4>'
+                               f'<pre class="evidence attack">{e(attack[:MAX_BLOCK])}</pre>')
+            patch = _extra(f, "patch")
+            patch_html = ""
+            if patch:
+                patch_html = (f'<h4>Patch</h4>'
+                              f'<pre class="evidence patch">{e(patch[:MAX_BLOCK])}</pre>')
             refs = ""
             if f.references:
                 refs = "<ul>" + "".join(
@@ -217,6 +257,8 @@ def export_html(report: ScanReport, path: Optional[str] = None) -> str:
     <h4>Description</h4><p>{e(f.description)}</p>
     <h4>Impact</h4><p>{e(f.impact)}</p>
     {('' if not evidence else '<h4>Evidence</h4>' + evidence)}
+    {attack_html}
+    {patch_html}
     <h4>Remediation</h4><p>{e(f.remediation)}</p>
     {('' if not refs else '<h4>References</h4>' + refs)}
   </div>
@@ -278,6 +320,8 @@ def export_html(report: ScanReport, path: Optional[str] = None) -> str:
   pre.evidence {{ background: #1e2530; color: #d7e0ea; padding: 12px 14px; border-radius: 6px;
                   overflow-x: auto; font-size: 12.5px; line-height: 1.45;
                   font-family: "Cascadia Mono", Consolas, "SF Mono", monospace; }}
+  pre.attack {{ background: #14202b; border-left: 3px solid #1f6feb; }}
+  pre.patch {{ background: #14231a; border-left: 3px solid #2f855a; }}
   code {{ font-family: "Cascadia Mono", Consolas, monospace; font-size: 12.5px; }}
   table.plugins {{ border-collapse: collapse; width: 100%; background: #fff;
                    border: 1px solid #e2e6ea; border-radius: 6px; font-size: 13px; }}
@@ -302,9 +346,9 @@ def export_html(report: ScanReport, path: Optional[str] = None) -> str:
 <div class="head">
   <h1>XHackGuard Security Report</h1>
   <div class="sub">
-    Target <code>{e(report.target)}</code> &middot;
-    {report.files_scanned} files &middot;
-    {report.duration:.1f}s &middot;
+    Target <code>{e(report.target)}</code> ·
+    {report.files_scanned} files ·
+    {report.duration:.1f}s ·
     generated {generated}
   </div>
   <div class="cards">{''.join(cards)}</div>
@@ -346,6 +390,13 @@ def export_sarif(report: ScanReport, path: Optional[str] = None) -> str:
 
     for f in report.sorted_findings():
         rule_id = f"{f.plugin_id}:{f.category}"
+        attack = _extra(f, "attack")
+        patch = _extra(f, "patch")
+        help_text = f.remediation or "Review the finding."
+        if attack:
+            help_text = f"{help_text}\n\nHow to verify:\n{attack}"
+        if patch:
+            help_text = f"{help_text}\n\nPatch:\n{patch}"
         if rule_id not in rules:
             rules[rule_id] = {
                 "id": rule_id,
@@ -354,8 +405,8 @@ def export_sarif(report: ScanReport, path: Optional[str] = None) -> str:
                 "fullDescription": {"text": (f.description or f.title)[:1000]},
                 "defaultConfiguration": {"level": _SARIF_LEVEL[f.severity]},
                 "help": {
-                    "text": f.remediation or "Review the finding.",
-                    "markdown": f.remediation or "Review the finding.",
+                    "text": help_text[:MAX_BLOCK],
+                    "markdown": help_text[:MAX_BLOCK],
                 },
                 "properties": {
                     "tags": [f.category, f.cwe] + list(f.tags or []),
@@ -384,6 +435,8 @@ def export_sarif(report: ScanReport, path: Optional[str] = None) -> str:
                 "confidence": f.confidence,
                 "cwe": f.cwe,
                 "owasp": f.owasp,
+                "attack": attack[:MAX_BLOCK],
+                "patch": patch[:MAX_BLOCK],
             },
         })
 
