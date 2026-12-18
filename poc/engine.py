@@ -20,9 +20,10 @@ is used, and an empty map falls back to the crawler when crawling is allowed.
 Login discovery
 ---------------
 With ``auto_login`` the engine looks for a login form itself: the target page
-first, then at most ``login_form.MAX_PAGES`` login-ish links. The heuristics
-stay narrow (one named password field, in-origin action, a user field that can
-be derived from the markup) and a form carrying a captcha is reported as manual
+first, then at most ``login_form.MAX_PAGES`` pages behind login-ish links, then
+at most ``login_form.MAX_GUESSES`` conventional paths. The heuristics stay
+narrow (one named password field, in-origin action, a user field that can be
+derived from the markup) and a form carrying a captcha is reported as manual
 instead of pretending the submit will succeed. An explicit ``login_url`` always
 wins over discovery, and the source that was used lands in
 ``report.login_source`` so a reader can tell a proven session from a guessed one.
@@ -252,7 +253,7 @@ class PocEngine:
     def _discover_login(self, options: PocOptions, http: HttpClient,
                         scope: Scope,
                         log: Callable[[str], None]) -> Optional[login_form.LoginForm]:
-        """Look for a login form on the target, bounded by MAX_PAGES."""
+        """Look for a login form, bounded by the module's own ceilings."""
         def fetch(url: str) -> str:
             if not scope.allows(url):
                 raise RuntimeError(f"out of scope: {url}")
@@ -271,7 +272,8 @@ class PocEngine:
             return None
 
         if form is None:
-            log(f"no login form found within {login_form.MAX_PAGES} page(s)")
+            budget = login_form.MAX_PAGES + login_form.MAX_GUESSES
+            log(f"no login form found within {budget} fetch(es)")
             return None
 
         log(f"login form: {form.describe()}")
