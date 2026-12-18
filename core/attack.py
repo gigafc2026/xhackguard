@@ -150,16 +150,28 @@ def _param_of(text: str) -> str:
     return ""
 
 
-def _is_quoted(text: str, needle: str) -> Tuple[bool, bool]:
-    """(single, double) - does the value sit inside that literal?"""
-    pos = text.find(needle) if needle else -1
-    if pos <= 0:
-        return False, False
-    before = text[pos - 1]
-    if before == "'":
+def _is_quoted(text: str, param: str) -> Tuple[bool, bool]:
+    """(single, double) - is the value used inside that kind of literal?
+
+    Detection follows the PHP variable form (``$name``) because that is the
+    token that actually lands in the SQL. The array key in ``$_GET['name']`` is
+    always quoted and says nothing about the query, so it is never used. When
+    the variable is not on the line, a quoted interpolation such as ``'$x'``
+    or ``"$x"`` is taken as the signal instead.
+    """
+    if param:
+        for match in re.finditer(re.escape("$" + param), text):
+            pos = match.start()
+            if pos == 0:
+                continue
+            before = text[pos - 1]
+            if before == "'":
+                return True, False
+            if before == '"':
+                return False, True
+            return False, False
+    if re.search(r"""['"]\s*\$[A-Za-z_]""", text) or re.search(r"""['"]\s*\{""", text):
         return True, False
-    if before == '"':
-        return False, True
     return False, False
 
 
@@ -173,13 +185,9 @@ def _variant(kind: str, single: bool, double: bool, payloads: dict) -> str:
     return "generic"
 
 
-def _url(finding, payload: str, kind: str) -> str:
+def _target_url(finding) -> str:
     path = str(getattr(finding, "file", "") or "").replace("\\", "/").lstrip("./")
-    line = int(getattr(finding, "line", 0) or 0)
-    target = f"https://TARGET/{path}" if path else "https://TARGET/"
-    if line:
-        target += f"  (baris {line})"
-    return target
+    return f"https://TARGET/{path}" if path else "https://TARGET/"
 
 
 def _attack_text(cls: str, data: dict, variant: str, param: str,
@@ -189,6 +197,7 @@ def _attack_text(cls: str, data: dict, variant: str, param: str,
     if not chosen:
         return ""
     name = param or "PARAM"
+    url = _target_url(finding)
 
     out = []
     method = (data.get("method") or "").strip()
@@ -206,13 +215,12 @@ def _attack_text(cls: str, data: dict, variant: str, param: str,
     out.append("Contoh (ganti TARGET dan nama parameter):")
     for raw in chosen[:4]:
         payload = raw.replace("{param}", name)
-        url = _url(finding, payload, kind)
         if kind in ("GET", "REQUEST", "SELF", "SERVER"):
-            out.append(f"  curl -s '{url.split('  (')[0]}?{payload}'")
+            out.append(f"  curl -s '{url}?{payload}'")
         elif kind in ("POST", "FILES"):
-            out.append(f"  curl -s '{url.split('  (')[0]}' -d '{payload}'")
+            out.append(f"  curl -s '{url}' -d '{payload}'")
         elif kind == "COOKIE":
-            out.append(f"  curl -s '{url.split('  (')[0]}' -b '{payload}'")
+            out.append(f"  curl -s '{url}' -b '{payload}'")
         else:
             out.append(f"  {payload}")
     if kind in ("GET", "POST", "COOKIE", "REQUEST"):
@@ -270,9 +278,7 @@ def describe(finding) -> Tuple[str, str]:
     sink = _sink_of(finding)
     kind = _source_of(sink)
     param = _param_of(sink)
-    single, double = _is_quoted(sink, f"$_{kind}" if kind else "")
-    if param:
-        single, double = _is_quoted(sink, param)
+    single, double = _is_quoted(sink, param)
     variant = _variant(kind, single, double, data.get("payloads") or {})
 
     lang = LANG_BY_EXT.get(Path(str(getattr(finding, "file", ""))).suffix.lower(), "generic")
