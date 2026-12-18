@@ -133,7 +133,13 @@ as JSON instead of urlencoded. `--login-ok` and `--login-fail` are texts that
 prove success or failure; without them the module decides from the cookie jar
 and the final URL.
 
-A failed login aborts the run with code 2 unless `--no-require-login` is set.
+A failed account A login stops the run before any module executes. The failure
+is recorded as an `auth` module error, so the process exits `1` and the reason
+appears under `module error auth`. `--no-require-login` continues anyway, with
+`Login A: failed` in the summary.
+
+A failed account B login is never fatal. IDOR is skipped and the rest of the
+run proceeds normally.
 
 ## Two accounts and IDOR
 
