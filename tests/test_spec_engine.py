@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from urllib.parse import urlsplit
 
 BASE = Path(__file__).resolve().parents[1]
 if str(BASE) not in sys.path:
@@ -30,6 +31,7 @@ class SpecEngineTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.server, cls.url = poc_server.start()
+        cls.netloc = urlsplit(cls.url).netloc
         cls.registry = PocRegistry()
         cls.registry.discover()
 
@@ -52,17 +54,25 @@ class SpecEngineTests(unittest.TestCase):
         engine = PocEngine(self.registry)
         return engine.run(PocOptions(url=self.url, **kw))
 
+    def _scope(self, lines):
+        path = Path(self.tmp.name) / "scope.txt"
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return Scope.from_file(str(path), self.url)
+
     def test_spec_routes_are_used_without_crawling(self):
         report = self._run(plugin_ids=["lfi"])
         self.assertEqual(report.endpoints, 2)
         self.assertEqual(report.mapped, 2)
 
     def test_scope_drops_a_denied_spec_route(self):
-        scope_file = Path(self.tmp.name) / "scope.txt"
-        scope_file.write_text("127.0.0.1\n!/download\n", encoding="utf-8")
-        scope = Scope.from_file(str(scope_file), self.url)
+        scope = self._scope([self.netloc, "!" + self.netloc + "/download"])
         report = self._run(plugin_ids=["lfi"], scope=scope)
         self.assertEqual(report.endpoints, 1)
+
+    def test_scope_can_drop_every_spec_route(self):
+        scope = self._scope(["other.invalid"])
+        report = self._run(plugin_ids=["lfi"], scope=scope)
+        self.assertEqual(report.endpoints, 0)
 
     def test_modules_probe_the_spec_url(self):
         report = self._run(plugin_ids=["sqli"])
