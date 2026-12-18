@@ -21,7 +21,8 @@ Isolation
 ---------
 Each module runs inside a narrowed request budget, so a greedy module cannot
 spend the run. A module that exceeds its cap ends with a budget note and the
-remaining modules still run.
+remaining modules still run. With ``workers`` above one the cap moves to the
+thread instead of a shared stack, and module results are appended under a lock.
 
 Soft-404 reference
 ------------------
@@ -81,6 +82,7 @@ class PocOptions:
     max_pages: Optional[int] = None
     max_params_per_module: Optional[int] = None
     module_budget: Optional[int] = None
+    workers: int = 1
     retries: int = 2
     soft404: bool = True
     verify_tls: bool = True
@@ -417,26 +419,33 @@ class PocEngine:
             log(f"Running {len(plugins)} PoC module(s)")
 
             per_module = self._module_budget(options, http, len(plugins))
-            for plugin in plugins:
-                if self._cancel.is_set():
-                    log("cancelled")
-                    break
-                log(f"-> {plugin.name}")
-                result = self._run_one(plugin, options, config, log,
-                                       on_finding, on_exchange, per_module)
-                report.results.append(result)
-                if state is not None and result.ok:
-                    state.mark_done(plugin.id, result.findings, result.requests)
-                    try:
-                        state.save()
-                    except Exception as exc:
-                        log(f"   state save failed: {exc}")
-                if result.ok:
-                    log(f"   {len(result.findings)} finding(s), "
-                        f"{result.requests} request(s)")
-                else:
-                    first = (result.error or "unknown").splitlines()[0]
-                    log(f"   error: {first}")
+            workers = max(1, min(int(options.workers or 1), len(plugins) or 1))
+            if workers > 1:
+                log(f"Workers: {workers}")
+                self._run_parallel(plugins, options, config, log, on_finding,
+                                   on_exchange, per_module, workers, report, state)
+            else:
+                for plugin in plugins:
+                    if self._cancel.is_set():
+                        log("cancelled")
+                        break
+                    log(f"-> {plugin.name}")
+                    with http.budget_scope(per_module):
+                        result = self._run_one(plugin, options, config, log,
+                                               on_finding, on_exchange)
+                    report.results.append(result)
+                    if state is not None and result.ok:
+                        state.mark_done(plugin.id, result.findings, result.requests)
+                        try:
+                            state.save()
+                        except Exception as exc:
+                            log(f"   state save failed: {exc}")
+                    if result.ok:
+                        log(f"   {len(result.findings)} finding(s), "
+                            f"{result.requests} request(s)")
+                    else:
+                        first = (result.error or "unknown").splitlines()[0]
+                        log(f"   error: {first}")
         except auth.AuthError as exc:
             log(f"login aborted: {exc}")
             report.results.append(PocResult(
@@ -473,6 +482,48 @@ class PocEngine:
             report_writer.write_index(report, Path(report.artifacts_dir))
         return report
 
+    def _run_parallel(self, plugins: List[PocPlugin], options: PocOptions,
+                      config: Dict[str, object], log: Callable[[str], None],
+                      on_finding, on_exchange, budget: int, workers: int,
+                      report: PocReport, state: Optional[RunState]) -> None:
+        lock = threading.Lock()
+        batches = [plugins[index::workers] for index in range(workers)]
+
+        def work(batch: List[PocPlugin]) -> None:
+            client = self.client
+            for plugin in batch:
+                if self._cancel.is_set():
+                    return
+                log(f"-> {plugin.name}")
+                client.set_thread_cap(budget)
+                try:
+                    result = self._run_one(plugin, options, config, log,
+                                           on_finding, on_exchange)
+                finally:
+                    client.clear_thread_cap()
+                with lock:
+                    report.results.append(result)
+                    if state is not None and result.ok:
+                        state.mark_done(plugin.id, result.findings, result.requests)
+                        try:
+                            state.save()
+                        except Exception as exc:
+                            log(f"   state save failed: {exc}")
+                if result.ok:
+                    log(f"   {len(result.findings)} finding(s), "
+                        f"{result.requests} request(s)")
+                else:
+                    first = (result.error or "unknown").splitlines()[0]
+                    log(f"   error: {first}")
+
+        threads = [threading.Thread(target=work, args=(batch,),
+                                    name=f"poc-worker-{index}", daemon=True)
+                   for index, batch in enumerate(batches)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
     @staticmethod
     def _module_budget(options: PocOptions, http: HttpClient,
                        module_count: int) -> int:
@@ -484,8 +535,7 @@ class PocEngine:
     def _run_one(self, plugin: PocPlugin, options: PocOptions,
                  config: Dict[str, object], log: Callable[[str], None],
                  on_finding: Optional[Callable[[PocFinding], None]],
-                 on_exchange: Optional[Callable[[HttpResult], None]],
-                 budget: int) -> PocResult:
+                 on_exchange: Optional[Callable[[HttpResult], None]]) -> PocResult:
         client = self.client
 
         result = PocResult(plugin_id=plugin.id, plugin_name=plugin.name)
@@ -515,12 +565,11 @@ class PocEngine:
 
         thread = threading.Thread(target=worker, name=f"poc-{plugin.id}", daemon=True)
         limit = (options.timeout or 10.0) * MODULE_TIMEOUT_FACTOR + MODULE_TIMEOUT_FLOOR
-        with client.budget_scope(budget):
-            thread.start()
-            try:
-                status, elapsed, note = box.get(timeout=limit)
-            except queue.Empty:
-                status, elapsed, note = "error", 0.0, f"module exceeded {limit:.0f}s"
+        thread.start()
+        try:
+            status, elapsed, note = box.get(timeout=limit)
+        except queue.Empty:
+            status, elapsed, note = "error", 0.0, f"module exceeded {limit:.0f}s"
 
         findings = ctx.findings()
         self._attach_leftover_artifacts(ctx, findings)
