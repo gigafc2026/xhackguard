@@ -47,7 +47,7 @@ class UploadBypass(PocPlugin):
     id = "poc.upload"
     name = "Upload filter bypass"
     description = "Sends extension and content-type tricks to upload forms."
-    version = "1.0.0"
+    version = "1.1.0"
     order = 89
     needs = ()
 
@@ -65,6 +65,17 @@ class UploadBypass(PocPlugin):
             if self._probe(ctx, url):
                 return
 
+    @staticmethod
+    def _named(res, filename: str) -> bool:
+        """The response refers to the file we sent, or points at it."""
+        stem = filename.split(".")[0].lower()
+        body = (getattr(res, "text", "") or "").lower()
+        if stem and stem in body:
+            return True
+        if filename.lower() in body:
+            return True
+        return bool(res.header("location"))
+
     def _probe(self, ctx, url) -> bool:
         base_body, base_type = _multipart("xhg.txt", TXT, "text/plain")
         baseline = ctx.http.request("POST", url, data=base_body,
@@ -81,19 +92,20 @@ class UploadBypass(PocPlugin):
             diff = response_diff.compare(baseline, res, ctx.soft())
             if not diff.interesting:
                 continue
-            echoed = filename.split(".")[0] in res.text or filename in res.text
+            named = self._named(res, filename)
+            strong = named or res.status != baseline.status
             ctx.emit(
                 title=f"Upload accepted: {note} ({filename})",
                 severity=Severity.MEDIUM,
-                status=Status.LIKELY if echoed else Status.OBSERVED,
-                confidence="medium" if echoed else "low",
+                status=Status.LIKELY if strong else Status.OBSERVED,
+                confidence="medium" if strong else "low",
                 category="poc.upload", url=url, param="file", method="POST",
                 evidence=ctx.evidence_block(res, res),
                 description=f"{filename} as {content_type} changed the response "
                             f"compared with a plain text upload ({diff.describe()})."
-                            + (" The response names the file."
-                               if echoed else
-                               " The response does not name the file, so the "
+                            + (" The response refers to the stored file."
+                               if strong else
+                               " The response does not refer to the file, so the "
                                "store location is unconfirmed."),
                 impact="An accepted PHP file under the document root executes as "
                        "code; a double extension bypasses filters that only look "
