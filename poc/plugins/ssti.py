@@ -3,6 +3,9 @@
 The marker is a number the page cannot contain by accident: 7*7 rendered by the
 engine. Five syntaxes cover the common engines; the first one that evaluates
 wins, because the template language is identified by which payload worked.
+
+Parameters are taken from whatever the crawl found, not from a name allowlist,
+so a page using ``q`` or ``name`` is still tested.
 """
 
 from __future__ import annotations
@@ -27,12 +30,17 @@ class Ssti(PocPlugin):
     id = "poc.ssti"
     name = "Template injection"
     description = "Sends arithmetic payloads and looks for the evaluated result."
-    version = "1.0.0"
+    version = "1.1.0"
     order = 87
     needs = ("params",)
 
     def run(self, ctx: PocContext) -> None:
-        for url, param in ctx.pick("sqli", limit=MAX_TARGETS):
+        for endpoint in ctx.endpoints()[:MAX_TARGETS]:
+            if not endpoint.params:
+                continue
+            url = endpoint.url
+            param = endpoint.params[0]
+
             baseline = ctx.get(ctx.url_with(url, param, "1"))
             if baseline is None or baseline.blocked or baseline.status >= 400:
                 continue
