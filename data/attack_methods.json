@@ -1,0 +1,169 @@
+{
+  "updated": "2026-12-18",
+  "note": "Attack method and patch text keyed by vulnerability class. Placeholders: {param} is the request parameter, {sink} is the offending line, {path} is the file. Payloads are examples to adapt, not proof.",
+  "classes": {
+    "sqli": {
+      "method": "Nilai request ditempelkan ke teks query, jadi kutip penutup literal bisa dipakai untuk mengubah gramatika SQL. Tiga tingkat: error-based, boolean, lalu UNION.",
+      "steps": [
+        "Kirim satu kutip tunggal dan cari pesan sintaks MySQL atau halaman kosong.",
+        "Pastikan kendali dengan boolean: nilai benar menampilkan data, AND 1=2 mengosongkannya.",
+        "Hitung kolom SELECT dengan UNION SELECT 1,2,3 sampai jumlahnya cocok.",
+        "Ganti kolom dengan data yang dituju, misalnya user dan password dari tabel pengguna."
+      ],
+      "payloads": {
+        "quoted": ["{param}=x' AND 1=2-- -", "{param}=x' AND SLEEP(3)-- -", "{param}=x' UNION SELECT 1,2,3-- -"],
+        "bare": ["{param}=1 AND 1=2", "{param}=1 AND SLEEP(3)", "{param}=1 UNION SELECT 1,2,3"],
+        "cookie": ["{param}=x' AND SLEEP(3)-- -", "{param}=x' OR 1=1-- -"],
+        "generic": ["{param}=x'", "{param}=x' AND 1=2-- -"]
+      },
+      "verify": "Bandingkan tiga respons: nilai asli, nilai dengan kutip, lalu boolean salah. Kalau halaman hanya kosong pada boolean salah, parameter terbukti masuk ke SQL.",
+      "false_positive": "Query yang memakai placeholder (?) atau :nama biasanya lolos dari deteksi. Nilai yang sudah di-cast (int) aman walau dikutip.",
+      "patch": {
+        "php": {
+          "before": "{sink}",
+          "after": "$stmt = $db->prepare('SELECT kolom FROM tabel WHERE id = ?');\n$stmt->bind_param('s', $id);\n$stmt->execute();\n$row = $stmt->get_result()->fetch_assoc();",
+          "also": "Nama kolom dan tabel tidak bisa di-bind: batasi dengan allow-list. Nominal uang jangan di-cast int kalau berkoma."
+        },
+        "python": {
+          "before": "{sink}",
+          "after": "cur.execute('SELECT kolom FROM tabel WHERE id = %s', (id,))",
+          "also": "Jangan pakai f-string atau .format() untuk SQL. Untuk identifier, allow-list."
+        },
+        "generic": {
+          "before": "{sink}",
+          "after": "Query dengan placeholder (? atau $1) dan kirim nilai di luar teks SQL.",
+          "also": "Cast nilai numerik dan allow-list nama kolom."
+        }
+      }
+    },
+    "cmdi": {
+      "method": "Nilai request masuk ke fungsi yang menjalankan shell, dan metakarakter shell (; | && $() backtick) dieksekusi sebelum perintahnya jalan.",
+      "steps": [
+        "Kirim pemisah perintah dengan perintah yang keluarannya terlihat.",
+        "Kalau keluaran tidak tampil, pakai perintah berwaktu dan ukur durasi respons.",
+        "Coba juga substitusi $(id) untuk memastikan bukan escaping sebagian."
+      ],
+      "payloads": {
+        "quoted": ["{param}=127.0.0.1; id", "{param}=127.0.0.1 && id", "{param}=$(id)", "{param}=127.0.0.1 | whoami"],
+        "bare": ["{param}=;id", "{param}=&&id", "{param}=|whoami"],
+        "generic": ["{param}=; id", "{param}=$(id)"]
+      },
+      "verify": "Keluaran perintah muncul di respons, atau durasi bertambah nyata pada payload tidur.",
+      "false_positive": "escapeshellarg() pada setiap argumen menutup sebagian besar kasus. Periksa dulu apakah fungsi itu dipakai.",
+      "patch": {
+        "php": {
+          "before": "{sink}",
+          "after": "$out = shell_exec('ping -c 1 ' . escapeshellarg($host));",
+          "also": "Kalau tidak butuh shell, pakai API native (mail, GD, ZipArchive)."
+        },
+        "python": {
+          "before": "{sink}",
+          "after": "subprocess.run(['ping', '-c', '1', host], shell=False, capture_output=True)",
+          "also": "List argumen plus shell=False; validasi argumen dengan allow-list."
+        },
+        "generic": {
+          "before": "{sink}",
+          "after": "Pisahkan perintah dan argumen, jalankan tanpa shell, escape tiap argumen.",
+          "also": "Allow-list perintah yang boleh dijalankan."
+        }
+      }
+    },
+    "ssti": {
+      "method": "Teks dari request dikompilasi sebagai template, jadi ekspresi di dalam kurung ganda dievaluasi oleh mesin template.",
+      "steps": [
+        "Kirim ekspresi aritmetika dan lihat apakah hasilnya dihitung.",
+        "Naikkan ke objek internal (config, self, kelas) untuk mencapai eksekusi kode."
+      ],
+      "payloads": {
+        "generic": ["{param}={{7*7}}", "{param}={{config}}", "{param}=${7*7}"]
+      },
+      "verify": "Angka 49 muncul di respons, bukan teks {{7*7}}.",
+      "false_positive": "Template yang dibaca dari berkas dan hanya menerima variabel tidak terkena.",
+      "patch": {
+        "php": {"before": "{sink}", "after": "render dari berkas template, kirim data sebagai variabel", "also": "Hindari eval pada teks request."},
+        "python": {"before": "{sink}", "after": "render_template('x.html', nilai=nilai)", "also": "Pakai SandboxedEnvironment bila pengguna boleh menulis template."},
+        "generic": {"before": "{sink}", "after": "Template dari disk, data sebagai variabel.", "also": "Sandbox bila perlu."}
+      }
+    },
+    "eval": {
+      "method": "String dikompilasi jadi kode saat runtime, sehingga isi string apa pun ikut dieksekusi.",
+      "steps": ["Kirim ekspresi yang punya efek samping terlihat.", "Coba akses objek global untuk membaca berkas atau menjalankan perintah."],
+      "payloads": {"generic": ["{param}=1;id", "{param}=process.version", "{param}=1+1"]},
+      "verify": "Efek samping muncul, bukan sekadar nilai dikembalikan.",
+      "false_positive": "eval pada konstanta yang ditulis sendiri aman.",
+      "patch": {
+        "php": {"before": "{sink}", "after": "ganti eval dengan pemanggilan fungsi eksplisit", "also": "Kalau tetap perlu, batasi panjang dan karakter."},
+        "generic": {"before": "{sink}", "after": "Ganti dengan parser ekspresi atau struktur data.", "also": "Jangan kirim request ke eval."}
+      }
+    },
+    "deser": {
+      "method": "Data terserialisasi direkonstruksi jadi objek, dan kelas dengan __wakeup/__destruct berguna menjadi gadget untuk menulis berkas atau menjalankan kode.",
+      "steps": ["Kirim string serialisasi rusak dan cari pesan error yang menyebut kelas.", "Susun objek dengan kelas yang ada di aplikasi."],
+      "payloads": {"generic": ["{param}=a:1:{s:1:\"x\";s:1:\"y\";}", "{param}=O:8:\"stdClass\":0:{}", "{param}=gASV... (pickle base64)"]},
+      "verify": "Error menyebut unserialize atau kelas tertentu, bukan sekadar data tidak valid.",
+      "false_positive": "json_decode aman; unserialize dengan allowed_classes=false jauh lebih sempit.",
+      "patch": {
+        "php": {"before": "{sink}", "after": "unserialize($data, ['allowed_classes' => false])", "also": "Untuk pertukaran data pakai json_decode."},
+        "python": {"before": "{sink}", "after": "json.loads(data) atau pickle dengan HMAC", "also": "Jangan unpickle data tak terpercaya."},
+        "generic": {"before": "{sink}", "after": "Pindah ke JSON atau format berskema.", "also": "Batasi kelas yang boleh dibuat."}
+      }
+    },
+    "pathtraversal": {
+      "method": "Nilai request dipakai menyusun path berkas tanpa pemeriksaan containment, jadi urutan ../ keluar dari direktori yang dituju.",
+      "steps": ["Naikkan kedalaman ../ bertahap.", "Coba varian ter-encode dan pembatas ganda untuk melewati filter naif."],
+      "payloads": {"generic": ["{param}=../../../../etc/passwd", "{param}=..%2f..%2f..%2fetc%2fpasswd", "{param}=....//....//etc/passwd", "{param}=..\\..\\..\\windows\\win.ini"]},
+      "verify": "Isi berkas di luar direktori aplikasi ikut tampil atau terkirim.",
+      "false_positive": "basename() saja tidak cukup bila subdirektori diizinkan; cek apakah realpath dibandingkan.",
+      "patch": {
+        "php": {"before": "{sink}", "after": "$base = realpath($dir);\n$full = realpath($base . '/' . $name);\nif (strpos($full, $base) !== 0) { exit('ditolak'); }", "also": "Lebih baik lagi: petakan ID opak ke nama berkas di server."},
+        "python": {"before": "{sink}", "after": "full = (base / name).resolve()\nfull.relative_to(base)", "also": "Tolak bila relative_to melempar."},
+        "generic": {"before": "{sink}", "after": "Resolve path lalu bandingkan dengan direktori dasar.", "also": "Batasi ekstensi yang boleh dibaca."}
+      }
+    },
+    "ssrf": {
+      "method": "URL dari request diambil oleh server, sehingga server menjadi proksi ke jaringan internal dan endpoint metadata cloud.",
+      "steps": ["Arahkan ke loopback dan port internal.", "Coba endpoint metadata 169.254.169.254.", "Uji redirect ke alamat internal untuk melewati allow-list."],
+      "payloads": {"generic": ["{param}=http://127.0.0.1:80/", "{param}=http://127.0.0.1:6379/", "{param}=http://169.254.169.254/latest/meta-data/", "{param}=http://[::1]:8080/"]},
+      "verify": "Isi dari host internal atau metadata muncul di respons.",
+      "false_positive": "Allow-list host yang ketat dan pemeriksaan setelah resolusi DNS menutup sebagian besar kasus.",
+      "patch": {
+        "php": {"before": "{sink}", "after": "validasi skema, resolve host, tolak 127.0.0.0/8, 10/8, 172.16/12, 192.168/16, 169.254/16", "also": "Periksa ulang setiap redirect."},
+        "python": {"before": "{sink}", "after": "ipaddress.ip_address(host) lalu cek is_private/is_loopback/is_link_local", "also": "allow_redirects dengan validasi per hop."},
+        "generic": {"before": "{sink}", "after": "Allow-list host dan tolak rentang privat setelah resolusi.", "also": "Blokir 169.254.169.254 eksplisit."}
+      }
+    },
+    "open-redirect": {
+      "method": "Tujuan redirect diambil dari request, jadi domain tepercaya dipakai sebagai landasan phishing dan pencurian token OAuth.",
+      "steps": ["Kirim URL eksternal penuh.", "Coba bentuk protokol-relatif //host yang sering lolos dari filter awalan /."],
+      "payloads": {"generic": ["{param}=https://example.com", "{param}=//example.com", "{param}=/\\example.com", "{param}=https:example.com"]},
+      "verify": "Browser benar-benar mendarat di domain lain setelah redirect.",
+      "false_positive": "Redirect ke path relatif dengan awalan / yang divalidasi ketat aman.",
+      "patch": {
+        "php": {"before": "{sink}", "after": "if (strpos($next, '/') !== 0 || strpos($next, '//') === 0) { $next = '/'; }", "also": "Untuk tujuan eksternal, petakan lewat kunci."},
+        "generic": {"before": "{sink}", "after": "Hanya izinkan path relatif, atau allow-list host.", "also": "Tolak //host."}
+      }
+    },
+    "upload": {
+      "method": "Berkas unggahan disimpan ke direktori yang dilayani web tanpa validasi ekstensi dan tipe, sehingga berkas .php yang diunggah ikut dieksekusi.",
+      "steps": ["Unggah berkas berisi kode dengan ekstensi yang dieksekusi server.", "Coba varian ekstensi ganda dan MIME palsu.", "Akses berkasnya lewat URL."],
+      "payloads": {"generic": ["{param}=shell.php berisi <?php echo 7*7; ?>", "{param}=shell.phtml", "{param}=gambar.jpg yang isinya PHP"]},
+      "verify": "Hasil aritmetika tercetak saat berkas diakses lewat URL.",
+      "false_positive": "Validasi ekstensi plus pemeriksaan MIME nyata dan nama berkas yang dibuat server menutup ini.",
+      "patch": {
+        "php": {"before": "{sink}", "after": "$ext = strtolower(pathinfo($_FILES['f']['name'], PATHINFO_EXTENSION));\nif (!in_array($ext, ['jpg','png','pdf'], true)) { exit('ditolak'); }\n$name = bin2hex(random_bytes(8)) . '.' . $ext;", "also": "Simpan di luar webroot, layani lewat handler."},
+        "generic": {"before": "{sink}", "after": "Allow-list ekstensi, cek magic bytes, nama berkas dari server.", "also": "Simpan di luar direktori publik."}
+      }
+    },
+    "xss": {
+      "method": "Nilai request dicetak ke HTML tanpa encoding, sehingga markup yang dikirim ikut dirender browser.",
+      "steps": ["Kirim penanda tak berbahaya lebih dulu.", "Naikkan ke pemanggilan skrip.", "Uji konteks atribut dan JavaScript, bukan hanya body."],
+      "payloads": {"generic": ["{param}=<b>uji</b>", "{param}=<script>alert(1)</script>", "{param}=\"><img src=x onerror=alert(1)>", "{param}=';alert(1)//"]},
+      "verify": "Markup dirender, bukan tampil sebagai teks.",
+      "false_positive": "htmlspecialchars dengan ENT_QUOTES menutup konteks body dan atribut. Periksa apakah dipakai.",
+      "patch": {
+        "php": {"before": "{sink}", "after": "echo htmlspecialchars($nilai, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');", "also": "Untuk konteks JavaScript, json_encode."},
+        "generic": {"before": "{sink}", "after": "Encode sesuai konteks keluaran.", "also": "Jangan pakai blacklist tag."}
+      }
+    }
+  }
+}
