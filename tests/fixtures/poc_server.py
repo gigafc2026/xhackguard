@@ -4,6 +4,11 @@ Endpoints cover reflection, boolean SQLi, traversal, redirect, exposure, a login
 form with a CSRF token, a per-account note, an owner-only secret and a fetcher
 that calls a URL server-side (for out-of-band SSRF).
 
+Login discovery needs more than one shape, so three extra pages exist: ``/signin``
+is a plain form with a password box and a hidden token, ``/searchonly`` holds
+nothing but a search input, ``/external`` posts to another origin and
+``/captcha`` carries a code field and a captcha image.
+
 Only the successful login sets a cookie; every other response leaves the jar
 alone so a session survives the crawl.
 """
@@ -27,9 +32,32 @@ BASE = """<html><body>
 <a href="/fetch?url=/">fetch</a>
 <a href="/note?id=1">note</a>
 <a href="/secret?id=1">secret</a>
+<a href="/signin">sign in</a>
 <form method="post" action="/profile"><input name="email"></form>
 <form method="post" action="/upload" enctype="multipart/form-data">
 <input type="file" name="file"></form>
+</body></html>"""
+
+SIGNIN = """<html><body><h1>Sign in</h1>
+<form method="post" action="/signin">
+<input type="hidden" name="_token" value="tok999">
+<input name="email" placeholder="email">
+<input type="password" name="password">
+<button type="submit">sign in</button></form></body></html>"""
+
+SEARCH_ONLY = """<html><body>
+<form action="/search"><input name="q" placeholder="search"></form>
+</body></html>"""
+
+EXTERNAL = """<html><body>
+<form method="post" action="https://example.org/login">
+<input name="email"><input type="password" name="password"></form>
+</body></html>"""
+
+CAPTCHA = """<html><body>
+<form method="post" action="/captcha">
+<input name="user"><input type="password" name="password">
+<input name="kode_captcha"><img src="/captcha.png" alt="code"></form>
 </body></html>"""
 
 USERS = {"alice": "a", "bob": "b"}
@@ -85,6 +113,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 '<form method="post" action="/login">'
                 '<input type="hidden" name="csrf" value="tok123">'
                 '<input name="user"><input name="pass"></form>')
+        if path == "/signin":
+            return self._send(SIGNIN)
+        if path == "/searchonly":
+            return self._send(SEARCH_ONLY)
+        if path == "/external":
+            return self._send(EXTERNAL)
+        if path == "/captcha":
+            return self._send(CAPTCHA)
         if path == "/search":
             return self._send(
                 f"<html><body>results for {query.get('q', '')}</body></html>")
@@ -129,10 +165,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length).decode()
-        if self.path.startswith("/login"):
+        if self.path.startswith("/login") or self.path.startswith("/signin"):
             data = dict(urllib.parse.parse_qsl(body))
-            user = data.get("user", "")
-            if data.get("pass") == USERS.get(user):
+            user = data.get("user") or data.get("email") or ""
+            password = data["pass"] if "pass" in data else data.get("password", "")
+            if password == USERS.get(user):
                 return self._send("welcome", 200,
                                   set_cookie=f"sid={user}; Path=/")
             return self._send("bad credentials", 200)
