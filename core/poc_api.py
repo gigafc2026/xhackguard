@@ -10,6 +10,13 @@ target.
 A PoC never needs to be destructive. The default contract is: GET/HEAD/OPTIONS
 only, bounded request count, evidence recorded, and every claim labelled with a
 status so the report never pretends a lead is a proof.
+
+Soft-404 reference
+------------------
+The engine probes one missing path per run and stores its signature in the
+config. ``ctx.is_soft(response)`` tells a module whether a response is
+indistinguishable from "this path does not exist", which is the difference
+between a real finding and a 200-for-everything server.
 """
 
 from __future__ import annotations
@@ -139,6 +146,16 @@ class PocContext:
             self.log(f"request failed: {url} ({res.error})")
         return res
 
+    # -- soft 404 ---------------------------------------------------------- #
+    def soft(self):
+        """Signature of a known-missing path, or None when not probed."""
+        return self.config.get("_soft404")
+
+    def is_soft(self, result, threshold: float = 0.92) -> bool:
+        """True when the response looks like the missing-path reference."""
+        from .response_sig import is_soft
+        return is_soft(self.soft(), result, threshold)
+
     # -- endpoint helpers -------------------------------------------------- #
     def endpoints(self) -> List:
         return self.config.get("_endpoints", [])  # type: ignore[return-value]
@@ -249,6 +266,7 @@ class PocReport:
     requests: int = 0
     blocked: int = 0
     cached: int = 0
+    retried: int = 0
     endpoints: int = 0
     mapped: int = 0
     artifacts_dir: str = ""
@@ -299,6 +317,7 @@ class PocReport:
             "requests": self.requests,
             "blocked": self.blocked,
             "cached": self.cached,
+            "retried": self.retried,
             "endpoints": self.endpoints,
             "mapped": self.mapped,
             "artifacts_dir": self.artifacts_dir,
