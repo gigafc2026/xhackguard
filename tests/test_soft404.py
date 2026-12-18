@@ -21,12 +21,23 @@ PAGE_B = "<html><body><h1>Portal</h1><p>Nomor 99</p><p>Diminta: /b</p></body></h
 
 
 class SignatureTests(unittest.TestCase):
-    def test_normalize_drops_numbers_and_markup(self):
+    def test_normalize_drops_numbers(self):
+        self.assertNotIn("12", response_sig.normalize(PAGE_A))
+
+    def test_normalize_drops_markup(self):
         left = response_sig.normalize(PAGE_A)
-        right = response_sig.normalize(PAGE_B)
-        self.assertNotIn("12", left)
-        self.assertNotIn("<h1>", left)
+        self.assertNotIn("<", left)
+        self.assertNotIn("h1", left)
+
+    def test_normalize_keeps_the_echoed_path(self):
+        # The path is real content, so it survives; only the volatile parts go.
+        left = response_sig.normalize(PAGE_A).replace("/a", "/x")
+        right = response_sig.normalize(PAGE_B).replace("/b", "/x")
         self.assertEqual(left, right)
+
+    def test_digest_differs_when_the_path_differs(self):
+        self.assertNotEqual(response_sig.digest(PAGE_A),
+                            response_sig.digest(PAGE_B))
 
     def test_similarity_is_high_for_look_alike_pages(self):
         self.assertGreater(response_sig.similarity(PAGE_A, PAGE_B), 0.9)
