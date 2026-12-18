@@ -1,7 +1,9 @@
 """WordPress behavioural module tests.
 
 Each module must fire on a WordPress-shaped server, stay silent when the
-fingerprint is missing or only a hint, and stay silent on another platform.
+fingerprint is missing and nothing was selected, stay silent on a hint-only
+fingerprint, and stay silent on another platform. Selecting a module by name is
+the one case where a missing fingerprint does not silence it.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ IDS = ["poc.wp_users", "poc.wp_exposure", "poc.wp_register", "poc.wp_xmlrpc"]
 WORDPRESS = {"_cms": {"name": "wordpress", "version": "6.4.2", "score": 5}}
 HINT_ONLY = {"_cms": {"name": "wordpress", "version": "", "score": 1}}
 JOOMLA = {"_cms": {"name": "joomla", "version": "4.4", "score": 4}}
+EXPLICIT = {"explicit_plugins": True}
 
 
 class _Base(unittest.TestCase):
@@ -87,6 +90,22 @@ class DiscoveredTests(_Base):
         ctx = self._run("poc.wp_xmlrpc", WORDPRESS)
         self.assertEqual(len(ctx.findings()), 1)
         self.assertEqual(ctx.findings()[0].status.value, "observed")
+
+
+class ExplicitSelectionTests(_Base):
+    def test_selected_modules_run_without_a_fingerprint(self):
+        for plugin_id in IDS:
+            with self.subTest(plugin=plugin_id):
+                ctx = self._run(plugin_id, EXPLICIT)
+                self.assertTrue(ctx.findings(), plugin_id)
+                self.assertGreater(ctx.http.count, 0)
+
+    def test_explicit_flag_does_not_override_another_platform(self):
+        config = dict(EXPLICIT)
+        config.update(JOOMLA)
+        for plugin_id in IDS:
+            with self.subTest(plugin=plugin_id):
+                self.assertEqual(self._run(plugin_id, config).findings(), [])
 
 
 class GuardTests(_Base):
