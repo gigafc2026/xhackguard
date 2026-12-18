@@ -14,6 +14,11 @@ TIMEOUT = 300
 
 COMPILE_TARGETS = [
     os.path.join(ROOT, "main.py"),
+    os.path.join(ROOT, "core", "plugin_api.py"),
+    os.path.join(ROOT, "core", "engine.py"),
+    os.path.join(ROOT, "core", "registry.py"),
+    os.path.join(ROOT, "core", "attack.py"),
+    os.path.join(ROOT, "reports", "exporters.py"),
     os.path.join(ROOT, "core", "http_client.py"),
     os.path.join(ROOT, "core", "scope.py"),
     os.path.join(ROOT, "core", "poc_api.py"),
