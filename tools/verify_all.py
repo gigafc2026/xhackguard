@@ -37,6 +37,7 @@ COMPILE_TARGETS = [
     os.path.join(ROOT, "tests", "fixtures", "poc_server.py"),
     os.path.join(ROOT, "tests", "fixtures", "safe_server.py"),
     os.path.join(ROOT, "tests", "fixtures", "soft_server.py"),
+    os.path.join(ROOT, "tests", "fixtures", "cms_server.py"),
 ]
 
 TAIL = 25
