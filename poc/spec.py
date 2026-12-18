@@ -17,12 +17,11 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import List, Tuple
 from urllib.parse import quote, urlsplit
 
 from core.poc_util import Endpoint
 
-SPEC_VERSION = 1
 MAX_PARAMS = 12
 
 METHODS = ("get", "post", "put", "patch", "delete", "head", "options")
@@ -70,8 +69,8 @@ def _prefix(spec: dict) -> str:
         path = parts.path if parts.netloc else raw
     else:
         path = spec.get("basePath") or ""
-    path = "/" + str(path).strip("/") if str(path).strip("/") else ""
-    return path
+    trimmed = str(path).strip("/")
+    return "/" + trimmed if trimmed else ""
 
 
 def _resolve(node: dict, spec: dict) -> dict:
@@ -112,11 +111,13 @@ def _params(operation: dict, path_item: dict, spec: dict,
 
 def _concretise(path: str) -> str:
     def replace(match: re.Match) -> str:
-        name = SAFE_NAME.sub("_", match.group(1)).strip("_") or "id"
-        return "1" if name else "1"
+        return "1"
 
     out = TEMPLATE.sub(replace, path)
-    return out if out.startswith("/") else "/" + out
+    if not out.startswith("/"):
+        out = "/" + out
+    out = out.rstrip("/")
+    return out or "/"
 
 
 def map_spec(path: str | Path, base_url: str, *,
