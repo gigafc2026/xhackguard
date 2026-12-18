@@ -65,12 +65,14 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(diff.verdict, "soft")
         self.assertFalse(diff.interesting)
 
-    def test_blocked_probe_is_not_interesting(self):
+    def test_blocked_probe_is_failed(self):
         diff = response_diff.compare(Fake(200, PAGE), Fake(0, "", blocked=True))
+        self.assertEqual(diff.verdict, "failed")
         self.assertFalse(diff.interesting)
 
-    def test_error_probe_is_not_interesting(self):
+    def test_error_probe_is_failed(self):
         diff = response_diff.compare(Fake(200, PAGE), Fake(0, "", error="boom"))
+        self.assertEqual(diff.verdict, "failed")
         self.assertFalse(diff.interesting)
 
     def test_missing_side_is_different(self):
@@ -92,7 +94,7 @@ class TokenTests(unittest.TestCase):
 
     def test_tokens_only_in_helper(self):
         self.assertEqual(response_diff.tokens_only_in(Fake(200, EDITED), None), [])
-        self.assertIn("unexpected" if False else "sqlstate",
+        self.assertIn("sqlstate",
                       response_diff.tokens_only_in(Fake(200, EDITED), Fake(200, PAGE)))
 
     def test_describe_mentions_the_verdict(self):
