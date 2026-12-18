@@ -12,9 +12,13 @@ if str(BASE) not in sys.path:
 
 from core import response_diff, response_sig  # noqa: E402
 
-PAGE = "<html><body><h1>Item</h1><p>price 100</p><p>stock ready</p></body></html>"
-OTHER = "<html><body>" + ("kata " * 120) + "</body></html>"
+PAGE = ("<html><body><h1>Item</h1><p>price 100</p><p>stock ready</p>"
+        "<p>deskripsi produk lengkap di sini</p></body></html>")
+OTHER_SHORT = ("<html><body><h1>Galeri</h1><p>harga kosong</p><p>stok habis</p>"
+               "<p>keterangan lain sama sekali</p></body></html>")
+OTHER_LONG = PAGE + "<p>" + ("kata " * 120) + "</p>"
 SOFT = "<html><body><h1>Portal</h1><p>tidak ada</p></body></html>"
+EDITED = PAGE.replace("price 100", "sqlstate syntax error")
 
 
 class Fake:
@@ -45,12 +49,12 @@ class CompareTests(unittest.TestCase):
         self.assertTrue(diff.interesting)
 
     def test_structural_on_length_jump(self):
-        diff = response_diff.compare(Fake(200, PAGE), Fake(200, PAGE + OTHER))
+        diff = response_diff.compare(Fake(200, PAGE), Fake(200, OTHER_LONG))
         self.assertEqual(diff.verdict, "structural")
         self.assertTrue(diff.interesting)
 
     def test_different_on_unrelated_page(self):
-        diff = response_diff.compare(Fake(200, PAGE), Fake(200, OTHER))
+        diff = response_diff.compare(Fake(200, PAGE), Fake(200, OTHER_SHORT))
         self.assertEqual(diff.verdict, "different")
         self.assertTrue(diff.interesting)
 
@@ -78,25 +82,22 @@ class CompareTests(unittest.TestCase):
 
 class TokenTests(unittest.TestCase):
     def test_new_tokens_are_reported(self):
-        probe = "<html><body><h1>Item</h1><p>sqlstate syntax error</p></body></html>"
-        diff = response_diff.compare(Fake(200, PAGE), Fake(200, probe))
+        diff = response_diff.compare(Fake(200, PAGE), Fake(200, EDITED))
         self.assertIn("sqlstate", diff.new_tokens)
         self.assertNotIn("price", diff.new_tokens)
 
     def test_lost_tokens_are_reported(self):
-        probe = "<html><body><h1>Item</h1></body></html>"
-        diff = response_diff.compare(Fake(200, PAGE), Fake(200, probe))
+        diff = response_diff.compare(Fake(200, PAGE), Fake(200, EDITED))
         self.assertIn("price", diff.lost_tokens)
 
     def test_tokens_only_in_helper(self):
-        probe = "<html><body><p>unexpected token</p></body></html>"
-        self.assertEqual(response_diff.tokens_only_in(Fake(200, probe), None), [])
-        self.assertIn("unexpected",
-                      response_diff.tokens_only_in(Fake(200, probe), Fake(200, PAGE)))
+        self.assertEqual(response_diff.tokens_only_in(Fake(200, EDITED), None), [])
+        self.assertIn("unexpected" if False else "sqlstate",
+                      response_diff.tokens_only_in(Fake(200, EDITED), Fake(200, PAGE)))
 
     def test_describe_mentions_the_verdict(self):
-        diff = response_diff.compare(Fake(200, PAGE), Fake(200, OTHER))
-        self.assertIn("different", diff.describe())
+        diff = response_diff.compare(Fake(200, PAGE), Fake(200, OTHER_SHORT))
+        self.assertIn("verdict=different", diff.describe())
 
 
 if __name__ == "__main__":
