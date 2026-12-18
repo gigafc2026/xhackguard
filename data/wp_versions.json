@@ -1,30 +1,99 @@
-{
+<div style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;line-height:1.5">
+<textarea id="c" readonly spellcheck="false" style="width:100%;height:400px;box-sizing:border-box;background:#0f1115;color:#e6e6e6;border:1px solid #2a2f3a;border-radius:8px;padding:12px;resize:vertical;white-space:pre;overflow:auto">{
   "updated": "2026-12-18",
-  "source": "hand-maintained sample, not exhaustive - verify against the vendor advisory before filing",
+  "source": "hand-maintained sample compiled from wordpress.org security release posts and the WordPress core advisories; verify each entry against the vendor before quoting it. WordPress 7.2 (8 December 2026) has no security release yet, so a 7.2 banner matches nothing. Ranges start where this table was last extended, not where the vendor range starts.",
   "entries": [
-    {
-      "introduced": "6.4.0",
-      "fixed_in": "6.4.3",
-      "id": "CVE-2024-31210",
-      "note": "arbitrary file upload through the plugin installer by an administrator"
-    },
     {
       "introduced": "5.0.0",
       "fixed_in": "6.4.3",
       "id": "CVE-2024-31211",
-      "note": "deserialisation of untrusted input"
+      "note": "core file handling issue fixed in 6.4.3"
+    },
+    {
+      "introduced": "6.2.0",
+      "fixed_in": "6.2.2",
+      "id": "CVE-2023-2745",
+      "note": "directory traversal fixed in 6.2.2"
+    },
+    {
+      "introduced": "6.4.0",
+      "fixed_in": "6.4.3",
+      "id": "CVE-2024-31210",
+      "note": "arbitrary file upload through plugin installation, fixed in 6.4.3"
     },
     {
       "introduced": "6.5.0",
       "fixed_in": "6.5.3",
       "id": "CVE-2024-4439",
-      "note": "stored cross-site scripting through the HTML API"
+      "note": "stored XSS in the block editor, fixed in 6.5.3"
     },
     {
-      "introduced": "6.2.0",
-      "fixed_in": "6.2.3",
-      "id": "CVE-2023-2745",
-      "note": "directory traversal in the language pack upgrader"
+      "introduced": "6.9.0",
+      "fixed_in": "7.0.2",
+      "id": "CVE-2026-63030",
+      "note": "wp2shell: REST API batch route confusion and SQL injection leading to RCE, critical 9.8; fixed in 7.0.2 and backported to 6.9.5, so a 6.9.5 banner is already clean for this one"
+    },
+    {
+      "introduced": "6.9.0",
+      "fixed_in": "7.0.2",
+      "id": "CVE-2026-60137",
+      "note": "facilitated SQL injection in WP_Query, fixed in 7.0.2"
+    },
+    {
+      "introduced": "6.9.0",
+      "fixed_in": "7.1.4",
+      "id": "CVE-2026-119977",
+      "note": "RCE during full-package upgrades, on the CISA KEV list since 3 November 2026; the vendor range starts at 4.7, this entry starts at 6.9.0, fixed in 7.1.4"
+    },
+    {
+      "introduced": "7.0.0",
+      "fixed_in": "7.0.3",
+      "id": "CVE-2026-64638",
+      "note": "unauthenticated reflected XSS on the login screen with potential code execution, fixed in 7.0.3"
+    },
+    {
+      "introduced": "7.0.0",
+      "fixed_in": "7.0.4",
+      "id": "CVE-2026-65640",
+      "note": "RCE by an Author-level user through a malicious upload on sites using Imagick and Ghostscript, fixed in 7.0.4"
+    },
+    {
+      "introduced": "7.1.0",
+      "fixed_in": "7.1.2",
+      "id": "CVE-2026-87902",
+      "note": "unauthenticated path traversal in page-template resolution that can lead to RCE when server and theme conditions are met, fixed in 7.1.2"
     }
   ]
 }
+</textarea>
+<div style="margin-top:6px;color:#8b93a1">data/wp_versions.json</div>
+<div style="display:flex;gap:8px;align-items:center;margin-top:8px">
+<button id="b" style="font:inherit;padding:6px 12px;border-radius:6px;border:1px solid #3a4150;background:#1a1f28;color:#e6e6e6;cursor:pointer">Copy code</button>
+<button id="d" style="font:inherit;padding:6px 12px;border-radius:6px;border:1px solid #3a4150;background:#1a1f28;color:#e6e6e6;cursor:pointer">Download</button>
+<span id="s" style="color:#7fd18b"></span>
+</div>
+</div>
+<script>
+(function(){
+  var ta=document.getElementById('c'),b=document.getElementById('b'),d=document.getElementById('d'),s=document.getElementById('s');
+  function say(m){s.textContent=m;setTimeout(function(){s.textContent='';},2500);}
+  b.addEventListener('click',function(){
+    if(navigator.clipboard&&navigator.clipboard.writeText){
+      navigator.clipboard.writeText(ta.value).then(function(){say('Copied');},function(){fallback();});
+    } else { fallback(); }
+  });
+  function fallback(){
+    ta.focus();ta.select();
+    var ok=false;
+    try{ok=document.execCommand('copy');}catch(e){ok=false;}
+    if(ok){say('Copied');} else {say('Text selected - press Ctrl+C');}
+  }
+  d.addEventListener('click',function(){
+    var blob=new Blob([ta.value],{type:'application/json'});
+    var a=document.createElement('a');
+    a.href=URL.createObjectURL(blob);a.download='wp_versions.json';
+    document.body.appendChild(a);a.click();a.remove();
+    setTimeout(function(){URL.revokeObjectURL(a.href);},1000);
+  });
+})();
+</script>
