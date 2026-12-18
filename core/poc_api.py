@@ -233,7 +233,7 @@ class PocPlugin(abc.ABC):
         pass
 
     def __repr__(self) -> str:
-        return f""
+        return f"<PocPlugin {self.id}>"
 
 
 @dataclasses.dataclass
