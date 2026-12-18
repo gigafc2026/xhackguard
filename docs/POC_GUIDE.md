@@ -76,6 +76,38 @@ the profile. Useful limits when a target is fragile:
 
 Only `confirmed` and `likely` are worth reporting. `observed` is a lead.
 
+## What the modules check
+
+| Module | Question it answers | Ceiling |
+|---|---|---|
+| `poc.exposure` | are `.git`, `.env`, dumps or backups served? | confirmed |
+| `poc.headers` | are security headers and banner hygiene missing? | confirmed |
+| `poc.cors` | is a foreign origin reflected with credentials? | confirmed |
+| `poc.sqli` | does a true/false condition split the response? | confirmed |
+| `poc.sqli_oob` | does the database call back out of band? | confirmed |
+| `poc.lfi` | does a traversal payload return file content? | confirmed |
+| `poc.redirect` | is the injected host followed? | confirmed |
+| `poc.ssrf` | does the server fetch an internal target? | confirmed |
+| `poc.methods` | which verbs does the server allow? | observed |
+| `poc.jwt` | is `alg:none` accepted? | confirmed |
+| `poc.jwtclaims` | are expiry, issuer and audience missing? | likely |
+| `poc.cookies` | do session cookies carry Secure/HttpOnly/SameSite? | confirmed |
+| `poc.csrf` | do forms post without a token? | likely |
+| `poc.upload` | are extension and type tricks accepted? | likely |
+| `poc.host_header` | is the Host header trusted for links? | likely |
+| `poc.idor` | can account B read account A's object? | confirmed |
+| `poc.authz` | who may read an endpoint at all? | likely |
+| `poc.forced` | do admin, actuator or docs paths answer? | observed |
+| `poc.verbs` | does another verb slip past a refused GET? | likely |
+| `poc.cache` | is an unkeyed header reflected, is a page cacheable? | confirmed |
+| `poc.hpp` | does a duplicated parameter or a JSON array change things? | observed |
+| `poc.graphql` | is introspection open? | confirmed |
+| `poc.ssti` | does `7*7` render as 49? | confirmed |
+| `poc.crlf` | does an injected newline create a header? | confirmed |
+
+The ceiling is what the module can reach on its own; a `likely` module needs
+your judgement or a second step before it belongs in a ticket.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -91,10 +123,11 @@ Every run writes into `poc_out/<host>-<epoch>/`:
 
 - `poc-report.md` always
 - one file per payload, referenced from the finding as an artifact
-- optional exports: `--poc-json`, `--poc-html`, `--poc-sarif`
+- optional exports: `--poc-json`, `--poc-html`, `--poc-sarif`, `--poc-har`
 
 `--poc-html` is a self-contained file for humans. `--poc-sarif` is SARIF 2.1.0
-for code scanning.
+for code scanning. `--poc-har` is the raw traffic in HAR 1.2, for a browser
+devtools import or a diff between runs.
 
 ## Baseline
 
@@ -112,7 +145,7 @@ parameter). Commit it and review the diff when it changes. A corrupt baseline
 stops the run with code 2. Suppressed findings still appear in the report; only
 the gate ignores them.
 
-## Retries and per-module budget
+## Retries, budget and workers
 
 `--retries` (default 2) repeats a GET/HEAD/OPTIONS on 429, 503 or a network
 failure, honouring `Retry-After` up to 30 s. POST is never repeated. Retries are
@@ -121,6 +154,10 @@ not charged to the request budget.
 Each module runs inside its own slice of the budget, a share of the total by
 default. A module that exceeds it ends with a budget note and the run carries
 on. Pin the slice with `--module-budget N` when one module needs more room.
+
+`--workers N` runs modules in parallel. Each worker carries its own slice, so
+the isolation survives; findings are appended under a lock. Parallelism buys
+speed, not coverage, and a target with a tight rate limit gains little.
 
 ## Soft-404 reference
 
@@ -141,9 +178,20 @@ crawl. OpenAPI 3 and Swagger 2 are both read; `servers[0].url` and `basePath`
 are honoured, path templates become `1`, and `$ref` parameters are resolved.
 JSON only — convert YAML first. `--spec-limit` caps the route count.
 
-A spec wins over `--from-scan` when both are given. Anything outside the scope
-is dropped before the first request, and an empty map falls back to the crawler
-when crawling is allowed.
+## From a capture
+
+```console
+$ python main.py --poc https://staging.example.com/ \
+    --from-har session.har --har-limit 100
+```
+
+A HAR exported from a browser after a manual walkthrough becomes the route list.
+Duplicates collapse, fragments are dropped, and only request URLs are reused —
+the run's own cookie jar is the one that counts. `--har-limit` caps the count.
+
+A spec wins over a capture, and a capture wins over `--from-scan`. Anything
+outside the scope is dropped before the first request, and an empty map falls
+back to the crawler when crawling is allowed.
 
 ## From a scan report
 
@@ -176,10 +224,10 @@ is recorded as an `auth` module error, so the process exits `1` and the reason
 appears under `module error auth`. `--no-require-login` continues anyway, with
 `Login A: failed` in the summary.
 
-A failed account B login is never fatal. IDOR is skipped and the rest of the
-run proceeds normally.
+A failed account B login is never fatal. IDOR and the access matrix are skipped
+and the rest of the run proceeds normally.
 
-## Two accounts and IDOR
+## Two accounts
 
 ```console
 $ python main.py --poc https://staging.example.com/ \
@@ -187,10 +235,11 @@ $ python main.py --poc https://staging.example.com/ \
     --as-a alice:secret --as-b bob:secret --idor-limit 30
 ```
 
-Account B runs in a second client with its own cookie jar. The `idor` module
-replays A's object URLs with B and reports a `confirmed` finding when B gets a
-2xx body that is not the login page. `--idor-limit` caps how many resources are
-compared.
+Account B runs in a second client with its own cookie jar. `poc.idor` replays
+A's object URLs with B and reports `confirmed` when B gets a 2xx body that is
+not the login page. `poc.authz` does the broader sweep: it flags endpoints that
+refuse A while serving B, and endpoints both can read with different bodies.
+`--idor-limit` caps how many resources are compared.
 
 ## Out-of-band listener
 
