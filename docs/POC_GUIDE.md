@@ -39,6 +39,10 @@ line starting with `re:` is a regular expression. The file is authoritative:
 once `--scope` is given, nothing outside the listed rules is requested, not
 even the target host itself.
 
+Rules match `host + path`. A rule with a path is compared against that pair, so
+`!staging.example.com/logout` works while a bare `/logout` does not. Include the
+port when the target runs on one.
+
 ## Running
 
 ```console
@@ -92,32 +96,66 @@ Every run writes into `poc_out/<host>-<epoch>/`:
 `--poc-html` is a self-contained file for humans. `--poc-sarif` is SARIF 2.1.0
 for code scanning.
 
-## CI gate
+## Baseline
+
+A gate that fires on findings you already accepted gets switched off within a
+week. Record them once, then gate only on what is new:
 
 ```console
-$ python main.py --poc https://staging.example.com/ --profile normal \
-    --scope scope.txt --fail-on high --poc-sarif poc.sarif
-$ echo $?
-3
+$ python main.py --poc https://staging.example.com/ --write-baseline poc-baseline.json
+$ python main.py --poc https://staging.example.com/ \
+    --baseline poc-baseline.json --fail-on high
 ```
 
-The gate only trips on `confirmed` findings at or above the named severity.
-`--fail-on none` never trips. Windows equivalent:
+The file is sorted JSON keyed by finding fingerprint (module, title, URL,
+parameter). Commit it and review the diff when it changes. A corrupt baseline
+stops the run with code 2. Suppressed findings still appear in the report; only
+the gate ignores them.
 
-```bat
-python main.py --poc %TARGET% --fail-on high --poc-sarif poc.sarif
-if errorlevel 3 goto blocked
+## Retries and per-module budget
+
+`--retries` (default 2) repeats a GET/HEAD/OPTIONS on 429, 503 or a network
+failure, honouring `Retry-After` up to 30 s. POST is never repeated. Retries are
+not charged to the request budget.
+
+Each module runs inside its own slice of the budget, a share of the total by
+default. A module that exceeds it ends with a budget note and the run carries
+on. Pin the slice with `--module-budget N` when one module needs more room.
+
+## Soft-404 reference
+
+Before any module runs, one path that cannot exist is requested and its
+signature kept. Modules compare against it, so a target that answers 200 for
+everything no longer looks fully exposed. `--no-soft404` skips the probe and the
+comparison.
+
+## From a spec
+
+```console
+$ python main.py --poc https://staging.example.com/ \
+    --from-spec openapi.json --spec-limit 100
 ```
 
-GitHub Actions:
+Routes, parameters and their locations come from the document instead of a
+crawl. OpenAPI 3 and Swagger 2 are both read; `servers[0].url` and `basePath`
+are honoured, path templates become `1`, and `$ref` parameters are resolved.
+JSON only — convert YAML first. `--spec-limit` caps the route count.
 
-```yaml
-- run: python main.py --poc ${{ vars.TARGET }} --fail-on high --poc-sarif poc.sarif
-- uses: github/codeql-action/upload-sarif@v3
-  if: always()
-  with:
-    sarif_file: poc.sarif
+A spec wins over `--from-scan` when both are given. Anything outside the scope
+is dropped before the first request, and an empty map falls back to the crawler
+when crawling is allowed.
+
+## From a scan report
+
+```console
+$ python main.py --poc https://staging.example.com/ \
+    --from-scan report.json --map-root ./src
 ```
+
+Static findings are mapped to live URLs: the route enclosing the flagged line
+plus its parameter. `--map-limit` caps the result (default 200). Scripts with
+no route annotation (PHP, ASP, JSP) use their own path as the route. Pass
+`--map-root` when the report's target directory no longer exists.
 
 ## Login
 
@@ -180,17 +218,33 @@ seconds (default 300). `--no-cache` ignores the cache, `--force` accepts a
 state file recorded against a different target. State is written atomically
 after every module, so an interrupted run is resumable.
 
-## From a scan report
+## CI gate
 
 ```console
-$ python main.py --poc https://staging.example.com/ \
-    --from-scan report.json --map-root ./src
+$ python main.py --poc https://staging.example.com/ --profile normal \
+    --scope scope.txt --baseline poc-baseline.json \
+    --fail-on high --poc-sarif poc.sarif
+$ echo $?
+3
 ```
 
-Static findings are mapped to live URLs: the route enclosing the flagged line
-plus its parameter. `--map-limit` caps the result (default 200). Scripts with
-no route annotation (PHP, ASP, JSP) use their own path as the route. Pass
-`--map-root` when the report's target directory no longer exists.
+The gate only trips on `confirmed` findings at or above the named severity that
+are absent from the baseline. `--fail-on none` never trips. Windows equivalent:
+
+```bat
+python main.py --poc %TARGET% --fail-on high --poc-sarif poc.sarif
+if errorlevel 3 goto blocked
+```
+
+GitHub Actions:
+
+```yaml
+- run: python main.py --poc ${{ vars.TARGET }} --fail-on high --poc-sarif poc.sarif
+- uses: github/codeql-action/upload-sarif@v3
+  if: always()
+  with:
+    sarif_file: poc.sarif
+```
 
 ## GUI
 
