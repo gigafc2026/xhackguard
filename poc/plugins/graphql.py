@@ -2,6 +2,9 @@
 
 Introspection is a read, so it runs even without state-changing. The query is
 the smallest one that proves the schema is exposed: the list of type names.
+
+The base URL is stripped of its query before candidate paths are appended,
+otherwise a target like ``/page?id=1`` would yield ``/page?id=1/graphql``.
 """
 
 from __future__ import annotations
@@ -13,19 +16,18 @@ from core.plugin_api import Severity
 
 PATHS = ("graphql", "api/graphql", "v1/graphql", "query")
 QUERY = {"query": "{__schema{types{name kind}}}"}
-BOGUS = {"query": "{xhackguardNothing}"}
 
 
 class Graphql(PocPlugin):
     id = "poc.graphql"
     name = "GraphQL introspection"
     description = "Posts an introspection query and reads the schema back."
-    version = "1.0.0"
+    version = "1.1.0"
     order = 86
     needs = ()
 
     def run(self, ctx: PocContext) -> None:
-        base = ctx.target.rstrip("/")
+        base = ctx.target.split("?")[0].rstrip("/")
         candidates = [ctx.target] + [f"{base}/{path}" for path in PATHS]
         seen = set()
         for url in candidates:
