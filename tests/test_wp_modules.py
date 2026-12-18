@@ -78,8 +78,10 @@ class DiscoveredTests(_Base):
 
     def test_open_registration_fires(self):
         ctx = self._run("poc.wp_register", WORDPRESS)
-        self.assertEqual(len(ctx.findings()), 1)
-        self.assertIn("register", ctx.findings()[0].title.lower())
+        findings = ctx.findings()
+        self.assertEqual(len(findings), 1)
+        self.assertTrue(findings[0].url.endswith("action=register"), findings[0].url)
+        self.assertIn("open", findings[0].title.lower())
 
     def test_xmlrpc_fires_and_stays_observed(self):
         ctx = self._run("poc.wp_xmlrpc", WORDPRESS)
