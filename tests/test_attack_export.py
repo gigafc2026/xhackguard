@@ -1,5 +1,6 @@
 """Attack and patch blocks must survive every exporter."""
 
+import html
 import json
 import sys
 import unittest
@@ -43,12 +44,12 @@ class RenderedTests(unittest.TestCase):
     def test_html_has_both_blocks(self):
         doc = exporters.export_html(build({"attack": ATTACK, "patch": PATCH}))
         self.assertIn("Attack method", doc)
-        self.assertIn("pre class=\"evidence patch\"", doc)
+        self.assertIn('pre class="evidence patch"', doc)
         self.assertIn("bind_param", doc)
 
     def test_html_escapes_payload_markup(self):
         doc = exporters.export_html(build({"attack": XSS_ATTACK}))
-        self.assertIn("<script>", doc)
+        self.assertIn(html.escape(XSS_ATTACK), doc)
         self.assertNotIn("<script>alert", doc)
 
     def test_sarif_carries_attack_in_help_and_properties(self):
