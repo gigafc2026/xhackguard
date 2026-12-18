@@ -1,7 +1,9 @@
 """Attack and patch text enrichment."""
 
 import json
+import shutil
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -14,12 +16,12 @@ from core.plugin_api import Finding, Severity  # noqa: E402
 TABLE = REPO / "data" / "attack_methods.json"
 
 
-def make(sink, cwe="CWE-89", tag="sqli.php", file="app/x.php", extra=None):
+def make(sink, cwe="CWE-89", tag="sqli.php", file="app/x.php", extra=None, line=7):
     payload = {"sink": sink} if sink is not None else {}
     payload.update(extra or {})
     return Finding(
         title="t", severity=Severity.CRITICAL, category="injection",
-        file=file, line=7, cwe=cwe, tags=[tag] if tag else [],
+        file=file, line=line, cwe=cwe, tags=[tag] if tag else [],
         extra=payload,
     )
 
@@ -80,6 +82,48 @@ class QuoteTests(unittest.TestCase):
 
     def test_plain_line_is_bare(self):
         self.assertEqual(attack._is_quoted("limit $batas,20", "batas"), (False, False))
+
+
+class ResolveTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+        attack.reset_cache()
+
+    def _write(self, name, text):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def test_variable_is_traced_to_the_parameter(self):
+        self._write("app/x.php",
+                    "$p = $_GET['pasar'];\n"
+                    "$r = mysqli_query($db, \"select 1 where id='$p'\");\n")
+        f = make("$r = mysqli_query($db, \"select 1 where id='$p'\")", line=2)
+        text, _ = attack.describe(f, root=self.root)
+        self.assertIn("pasar=x'", text)
+
+    def test_source_on_the_line_wins(self):
+        self._write("app/x.php", "$r = mysqli_query($db, $_GET['id']);\n")
+        f = make("$r = mysqli_query($db, $_GET['id'])", line=1)
+        text, _ = attack.describe(f, root=self.root)
+        self.assertIn("id=", text)
+
+    def test_missing_file_is_not_fatal(self):
+        f = make("$r = mysqli_query($db, \"id='$q'\")", file="app/none.php", line=9)
+        text, _ = attack.describe(f, root=self.root)
+        self.assertIn("PARAM", text)
+
+    def test_no_root_uses_the_placeholder(self):
+        f = make("$r = mysqli_query($db, \"id='$q'\")")
+        text, _ = attack.describe(f)
+        self.assertIn("PARAM", text)
+
+    def test_unrelated_assignment_is_ignored(self):
+        self._write("app/x.php", "$q = 5;\n$r = mysqli_query($db, \"id='$q'\");\n")
+        f = make("$r = mysqli_query($db, \"id='$q'\")", line=2)
+        text, _ = attack.describe(f, root=self.root)
+        self.assertIn("PARAM", text)
 
 
 class DescribeTests(unittest.TestCase):
