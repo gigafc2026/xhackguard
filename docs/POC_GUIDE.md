@@ -6,6 +6,8 @@ requests to a target you own.
 ## Safety contract
 
 - GET/HEAD/OPTIONS by default; POST/PUT/DELETE only with `--state-changing`.
+- The one exception is the login submit, which is a POST and runs whenever a
+  login is configured, `--state-changing` or not.
 - Every URL is checked against the scope before a socket is opened.
 - Rate, budget and crawl depth come from a profile; explicit flags override it.
 - Redirects are not followed unless asked; the crawl stays in scope.
@@ -227,6 +229,52 @@ appears under `module error auth`. `--no-require-login` continues anyway, with
 A failed account B login is never fatal. IDOR and the access matrix are skipped
 and the rest of the run proceeds normally.
 
+### Finding the form instead of naming it
+
+```console
+$ python main.py --poc https://staging.example.com/ --auto-login --as-a alice:secret
+```
+
+`--auto-login` drops `--login-url` and looks for the form itself. The target
+page is read first, then at most two links whose href or text look like a way
+in, so three pages in total. A link that says register, logout, forgot or reset
+is skipped.
+
+A form is accepted only when all of this holds:
+
+- exactly one field of type `password`, with a name
+- an action on the same origin (a missing action means the page itself)
+- a user field derivable from the markup just before the password box
+
+Anything fuzzier is rejected and the run continues without a session. Two
+submit quirks are handled without JavaScript: a CSRF token published as a meta
+tag is lifted into the matching hidden field, and a field whose name looks like
+a captcha (`captcha`, `kode`, `code`, `security`, `verifikasi`, `val`) or a
+captcha image on the form marks the form as manual. The captcha value is left
+empty, so the submit usually fails at the server and the session stays
+unproven.
+
+`--auto-login` needs an account, otherwise there is nothing to submit: it
+refuses to start without `--as-a` or a store entry that carries a user.
+`--login-json` does not apply, because a discovered form is always urlencoded.
+
+`--login-url` beats discovery. With both given, the manual URL is used and
+discovery is never attempted.
+
+The summary reports which one was used:
+
+```text
+Login source: manual
+Login source: discovered
+```
+
+The same value lands in the JSON report as `login_source`, so a session that
+came from a guess is distinguishable from one that was configured.
+
+Discovery is a guess. Against a site where the form sits behind a path no link
+points to, and where `/login` is not linked from the landing page, it will find
+nothing and you go back to `--login-url`.
+
 ## Two accounts
 
 ```console
@@ -299,9 +347,12 @@ GitHub Actions:
 
 The PoC tab mirrors the flags above and adds a Requests pane:
 
+- `Auto` next to the login fields replaces the Login URL box; it still needs
+  account A, and the manual URL wins if both are filled
 - the Requests pane lists every exchange; selecting one shows headers and body
 - `Replay` refetches the selected finding or request with a fresh single-request
   client, so a payload can be tuned without rerunning a module
 - `Open artifacts` and `Export JSON` act on the finished run
+- the status line reports `login via manual` or `login via discovered`
 - stored bodies are trimmed to 8 KB and the pane keeps the newest 1500 rows,
   so a long crawl stays responsive
