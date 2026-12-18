@@ -4,6 +4,10 @@ The heuristics must be narrow: one named password field, an in-origin action and
 a user field that can be derived from the markup. These tests pin both the hits
 and the misses, because a false positive here submits credentials to the wrong
 place.
+
+Reachability is pinned too: a linked page must win over a guessed path, a guess
+must still find an unlinked form, and the total number of fetches must stay
+inside the documented ceilings.
 """
 
 from __future__ import annotations
@@ -28,6 +32,11 @@ PLAIN = """<html><body>
 <input type="hidden" name="_token" value="tok999">
 <input name="email">
 <input type="password" name="password">
+</form></body></html>"""
+
+LOGIN_PLAIN = """<html><body>
+<form method="post" action="/login">
+<input name="user"><input type="password" name="password">
 </form></body></html>"""
 
 TWO_PASSWORDS = """<html><body>
@@ -65,6 +74,22 @@ LINKS = """<html><body>
 <a href="/login">login</a>
 <a href="/logout">logout</a>
 </body></html>"""
+
+BARE = "<html><body>nothing here</body></html>"
+
+
+class Fetch:
+    """Stand-in for the engine's fetch callback, keyed by URL."""
+
+    def __init__(self, pages):
+        self.pages = pages
+        self.calls = []
+
+    def __call__(self, url):
+        self.calls.append(url)
+        if url in self.pages:
+            return self.pages[url]
+        raise OSError("404")
 
 
 class ParseTests(unittest.TestCase):
@@ -141,6 +166,41 @@ class LinkTests(unittest.TestCase):
         self.assertNotIn(SITE + "logout", links)
 
 
+class GuessTests(unittest.TestCase):
+    def test_guess_reaches_an_unlinked_login_page(self):
+        fetch = Fetch({SITE: BARE, SITE + "login": LOGIN_PLAIN})
+        form = login_form.discover(fetch, SITE)
+        self.assertIsNotNone(form)
+        self.assertTrue(form.action.endswith("/login"))
+        self.assertIn(SITE + "login", fetch.calls)
+
+    def test_links_win_over_guesses(self):
+        fetch = Fetch({SITE: 'sign in',
+                       SITE + "signin": PLAIN,
+                       SITE + "login": LOGIN_PLAIN})
+        form = login_form.discover(fetch, SITE)
+        self.assertTrue(form.action.endswith("/signin"))
+        self.assertNotIn(SITE + "login", fetch.calls)
+
+    def test_the_landing_page_itself_wins(self):
+        fetch = Fetch({SITE: PLAIN, SITE + "login": LOGIN_PLAIN})
+        form = login_form.discover(fetch, SITE)
+        self.assertEqual(form.source_url, SITE)
+        self.assertEqual(len(fetch.calls), 1)
+
+    def test_guessing_is_bounded(self):
+        fetch = Fetch({SITE: BARE})
+        self.assertIsNone(login_form.discover(fetch, SITE))
+        self.assertLessEqual(len(fetch.calls),
+                             login_form.MAX_PAGES + login_form.MAX_GUESSES)
+
+    def test_no_duplicate_fetch_when_the_target_is_already_login(self):
+        fetch = Fetch({SITE + "login": LOGIN_PLAIN})
+        form = login_form.discover(fetch, SITE + "login")
+        self.assertIsNotNone(form)
+        self.assertEqual(fetch.calls.count(SITE + "login"), 1)
+
+
 def _fetch(url, timeout=5.0):
     with urllib.request.urlopen(url, timeout=timeout) as resp:
         return resp.read().decode("utf-8", "replace")
@@ -173,6 +233,7 @@ class ServerTests(unittest.TestCase):
 
     def test_limits_are_documented_numbers(self):
         self.assertEqual(login_form.MAX_PAGES, 3)
+        self.assertEqual(login_form.MAX_GUESSES, 3)
         self.assertLessEqual(login_form.USER_WINDOW, 4)
 
 
