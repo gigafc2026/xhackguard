@@ -233,7 +233,7 @@ class PocPlugin(abc.ABC):
         pass
 
     def __repr__(self) -> str:
-        return f"<PocPlugin {self.id}>"
+        return f""
 
 
 @dataclasses.dataclass
@@ -274,6 +274,7 @@ class PocReport:
     scan_report: str = ""
     login: str = ""
     login_b: str = ""
+    login_source: str = ""
     resumed: bool = False
     skipped: List[str] = dataclasses.field(default_factory=list)
     results: List[PocResult] = dataclasses.field(default_factory=list)
@@ -312,6 +313,7 @@ class PocReport:
             "scan_report": self.scan_report,
             "login": self.login,
             "login_b": self.login_b,
+            "login_source": self.login_source,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "requests": self.requests,
