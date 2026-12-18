@@ -1,8 +1,8 @@
 """WordPress REST user enumeration.
 
 The unauthenticated users endpoint lists author slugs, which is the input a
-password spray or an author-archive crawl needs. One request, and only when the
-fingerprint already said WordPress.
+password spray or an author-archive crawl needs. One request, and only when
+wp_common says a WordPress target is in play.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ import re
 
 from core.poc_api import PocContext, PocPlugin, Status
 from core.plugin_api import Severity
+from poc import wp_common
 
 MAX_SLUGS = 5
 SLUG = re.compile(r'"slug"\s*:\s*"([^"]+)"')
@@ -25,8 +26,7 @@ class WpUsers(PocPlugin):
     needs = ()
 
     def run(self, ctx: PocContext) -> None:
-        cms = ctx.config.get("_cms") or {}
-        if cms.get("name") != "wordpress" or cms.get("score", 0) < 2:
+        if not wp_common.wanted(ctx):
             return
 
         url = ctx.target.rstrip("/") + "/wp-json/wp/v2/users"
