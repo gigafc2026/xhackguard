@@ -5,9 +5,10 @@ modules can aim at the paths that platform actually uses. Version numbers are
 recorded but never trusted on their own: security plugins mask them, distros
 backport without changing them, and readme files go stale.
 
-Every signal costs one request and the whole module stops at MAX_PROBES. Two
-points are needed before anything is written, so a single coincidental marker
-does not redirect the rest of the run. Nothing here reaches CONFIRMED.
+The landing page costs the first of MAX_PROBES requests and each signal after it
+costs one more, so the module never exceeds that ceiling. Two points are needed
+before anything is written, so a single coincidental marker does not redirect
+the rest of the run. Nothing here reaches CONFIRMED.
 
 Results land in two config keys for other modules to read:
 
@@ -74,6 +75,7 @@ class CmsFingerprint(PocPlugin):
         probes = 0
 
         landing = ctx.get(ctx.target)
+        probes += 1
         if landing is not None and not landing.blocked:
             match = GENERATOR.search(landing.text)
             if match:
