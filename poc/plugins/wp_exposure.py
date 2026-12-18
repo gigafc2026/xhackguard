@@ -9,6 +9,7 @@ from __future__ import annotations
 from core.poc_api import PocContext, PocPlugin, Status
 from core.plugin_api import Severity
 from core.poc_util import slug
+from poc import wp_common
 
 # path, marker, severity, status, label
 TARGETS = [
@@ -32,8 +33,7 @@ class WpExposure(PocPlugin):
     needs = ()
 
     def run(self, ctx: PocContext) -> None:
-        cms = ctx.config.get("_cms") or {}
-        if cms.get("name") != "wordpress" or cms.get("score", 0) < 2:
+        if not wp_common.wanted(ctx):
             return
 
         base = ctx.target.rstrip("/")
