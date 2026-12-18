@@ -2,7 +2,7 @@
 
 No server: the module only reads the fingerprint config and the committed table.
 Both edges of the range are checked, plus a version past every entry, a missing
-version and a foreign platform.
+version, a foreign platform and the explicit-selection guard.
 """
 
 from __future__ import annotations
@@ -106,6 +106,11 @@ class LookupTests(unittest.TestCase):
 
     def test_other_platform_is_quiet(self):
         self.assertEqual(self._run(_cms("6.4.2", name="joomla")).findings(), [])
+
+    def test_explicit_selection_without_a_fingerprint_has_no_version(self):
+        ctx = self._run({"explicit_plugins": True})
+        self.assertEqual(ctx.findings(), [])
+        self.assertEqual(ctx.http.count, 0)
 
     def test_no_requests_are_made(self):
         ctx = self._run(_cms("6.4.2"))
