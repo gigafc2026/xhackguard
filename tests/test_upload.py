@@ -1,4 +1,4 @@
-"""Upload bypass detection, and the state-changing gate."""
+"""Upload bypass detection, the state-changing gate, and a server probe."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import http.server
 import sys
 import threading
 import unittest
+import urllib.request
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parents[1]
@@ -13,6 +14,7 @@ if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
 from poc.engine import PocEngine, PocOptions  # noqa: E402
+from poc.plugins.upload_bypass import _multipart  # noqa: E402
 from poc.registry import PocRegistry  # noqa: E402
 
 
@@ -37,10 +39,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length).decode("utf-8", "replace")
         name = "unknown"
-        for part in raw.split('filename="'):
-            if part:
-                name = part.split('"')[0]
-                break
+        marker = 'filename="'
+        if marker in raw:
+            name = raw.split(marker, 1)[1].split('"')[0] or "unknown"
         if name.endswith(".php") or ".php." in name:
             return self._send(f"<html>stored {name} as script</html>")
         return self._send(f"<html>stored {name}</html>")
@@ -67,6 +68,15 @@ class UploadTests(unittest.TestCase):
         kw.setdefault("soft404", False)
         engine = PocEngine(self.registry)
         return engine.run(PocOptions(url=self.url, **kw))
+
+    def test_server_names_the_uploaded_file(self):
+        body, ctype = _multipart("xhg.php", "<?php ?>", "application/x-php")
+        req = urllib.request.Request(
+            self.url + "upload", data=body,
+            headers={"Content-Type": ctype}, method="POST")
+        with urllib.request.urlopen(req) as res:
+            text = res.read().decode("utf-8", "replace")
+        self.assertIn("xhg", text)
 
     def test_bypass_is_reported_when_allowed(self):
         report = self._run(plugin_ids=["upload"], allow_state_changing=True)
