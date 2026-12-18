@@ -1,5 +1,4 @@
-<div style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;line-height:1.5">
-<textarea id="c" readonly spellcheck="false" style="width:100%;height:300px;box-sizing:border-box;background:#0f1115;color:#e6e6e6;border:1px solid #2a2f3a;border-radius:8px;padding:12px;resize:vertical;white-space:pre;overflow:auto">{
+{
   "updated": "2026-12-18",
   "source": "hand-maintained sample compiled from wordpress.org security release posts and the WordPress core advisories; verify each entry against the vendor before quoting it. WordPress 7.2 (8 December 2026) has no security release yet, so a 7.2 banner matches nothing. Ranges start where this table was last extended, not where the vendor range starts.",
   "entries": [
@@ -15,35 +14,3 @@
     {"introduced": "7.1.0", "fixed_in": "7.1.2", "id": "CVE-2026-87902", "note": "unauthenticated path traversal in page-template resolution that can lead to RCE when server and theme conditions are met, fixed in 7.1.2"}
   ]
 }
-</textarea>
-<div style="margin-top:6px;color:#8b93a1">data/wp_versions.json</div>
-<div style="display:flex;gap:8px;align-items:center;margin-top:8px">
-<button id="b" style="font:inherit;padding:6px 12px;border-radius:6px;border:1px solid #3a4150;background:#1a1f28;color:#e6e6e6;cursor:pointer">Copy code</button>
-<button id="d" style="font:inherit;padding:6px 12px;border-radius:6px;border:1px solid #3a4150;background:#1a1f28;color:#e6e6e6;cursor:pointer">Download</button>
-<span id="s" style="color:#7fd18b"></span>
-</div>
-</div>
-<script>
-(function(){
-  var ta=document.getElementById('c'),b=document.getElementById('b'),d=document.getElementById('d'),s=document.getElementById('s');
-  function say(m){s.textContent=m;setTimeout(function(){s.textContent='';},2500);}
-  function fallback(){
-    ta.focus();ta.select();
-    var ok=false;
-    try{ok=document.execCommand('copy');}catch(e){ok=false;}
-    say(ok?'Copied':'Text selected - press Ctrl+C');
-  }
-  b.addEventListener('click',function(){
-    if(navigator.clipboard&&navigator.clipboard.writeText){
-      navigator.clipboard.writeText(ta.value).then(function(){say('Copied');},fallback);
-    } else { fallback(); }
-  });
-  d.addEventListener('click',function(){
-    var blob=new Blob([ta.value],{type:'application/json'});
-    var a=document.createElement('a');
-    a.href=URL.createObjectURL(blob);a.download='wp_versions.json';
-    document.body.appendChild(a);a.click();a.remove();
-    setTimeout(function(){URL.revokeObjectURL(a.href);},1000);
-  });
-})();
-</script>
