@@ -4,14 +4,22 @@ XHackGuard - HTTP client for PoC mode
 
 Small, dependency-free wrapper over urllib with the guardrails an active
 verifier needs: scope enforcement, request budget, rate limit, optional
-redirect following, TLS toggle, cookie jar, response cache, and a full
-request/response record for the report.
+redirect following, TLS toggle, cookie jar, response cache, retry on pressure,
+and a full request/response record for the report.
 
 Nothing here is destructive on its own - the caller decides the method.
+
+Budget discipline
+-----------------
+``push_budget`` narrows the budget for the duration of one module, so a single
+greedy module cannot spend the whole run. ``pop_budget`` restores it. Retries
+are not charged to the budget: one logical request reserves one slot, however
+many attempts it takes.
 """
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import http.cookiejar
 import socket
@@ -22,13 +30,14 @@ import urllib.error
 import urllib.request
 import zlib
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, Iterator, List, Optional
 
 from .scope import Scope
 
 MAX_BODY = 512 * 1024
 DEFAULT_UA = "XHackGuard-PoC/1.1 (+static analyzer, authorised testing)"
 SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
+RETRY_STATUS = (429, 503)
 
 
 class BudgetExceeded(Exception):
@@ -47,6 +56,7 @@ class HttpResult:
     error: str = ""
     cached: bool = False
     blocked: bool = False
+    attempts: int = 1
 
     def header(self, name: str, default: str = "") -> str:
         return self.headers.get(name.lower(), default)
@@ -81,12 +91,15 @@ class HttpClient:
                  max_requests: int = 400, headers: Optional[Dict[str, str]] = None,
                  cookie: str = "", user_agent: str = DEFAULT_UA,
                  proxy: str = "", scope: Optional[Scope] = None,
-                 state=None, cache_ttl: float = 300.0):
+                 state=None, cache_ttl: float = 300.0,
+                 retries: int = 2, max_retry_wait: float = 30.0):
         self.timeout = timeout
         self.verify_tls = verify_tls
         self.follow_redirects = follow_redirects
         self.rate = max(0.0, rate or 0.0)
         self.max_requests = max_requests
+        self.retries = max(0, int(retries or 0))
+        self.max_retry_wait = max(0.0, float(max_retry_wait or 0.0))
         self.headers = dict(headers or {})
         self.cookie = cookie
         self.user_agent = user_agent
@@ -97,11 +110,13 @@ class HttpClient:
         self.count = 0
         self.blocked = 0
         self.cached = 0
+        self.retried = 0
         self.records: List[HttpResult] = []
         self._jar = http.cookiejar.CookieJar()
         self._lock = threading.Lock()
         self._next_slot = 0.0
         self._openers: Dict[bool, urllib.request.OpenerDirector] = {}
+        self._budget_stack: List[int] = []
 
     # -- budget / pacing --------------------------------------------------- #
     def _reserve(self) -> None:
@@ -118,6 +133,25 @@ class HttpClient:
                 wait = 0.0
         if wait > 0:
             time.sleep(wait)
+
+    def push_budget(self, requests: int) -> None:
+        """Narrow the budget to ``requests`` more requests, keeping the old one."""
+        with self._lock:
+            self._budget_stack.append(self.max_requests)
+            self.max_requests = self.count + max(1, int(requests))
+
+    def pop_budget(self) -> None:
+        with self._lock:
+            if self._budget_stack:
+                self.max_requests = self._budget_stack.pop()
+
+    @contextlib.contextmanager
+    def budget_scope(self, requests: int) -> Iterator["HttpClient"]:
+        self.push_budget(requests)
+        try:
+            yield self
+        finally:
+            self.pop_budget()
 
     @property
     def remaining(self) -> int:
@@ -160,6 +194,57 @@ class HttpClient:
             self._openers[follow] = urllib.request.build_opener(*handlers)
         return self._openers[follow]
 
+    def _attempt(self, method: str, url: str, body, hdrs: Dict[str, str],
+                 follow: bool) -> HttpResult:
+        req = urllib.request.Request(url, data=body, method=method, headers=hdrs)
+        started = time.perf_counter()
+        result = HttpResult(url=url, method=method)
+        try:
+            with self._opener(follow).open(req, timeout=self.timeout) as resp:
+                result.status = resp.status
+                result.reason = resp.reason or ""
+                result.headers = {k.lower(): v for k, v in resp.headers.items()}
+                result.body = self._read(resp)
+        except urllib.error.HTTPError as exc:
+            result.status = exc.code
+            result.reason = str(exc.reason or "")
+            result.headers = {k.lower(): v for k, v in (exc.headers or {}).items()}
+            try:
+                result.body = self._read(exc)
+            except Exception:
+                result.body = b""
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+        except (urllib.error.URLError, socket.timeout, ssl.SSLError,
+                ConnectionError, TimeoutError) as exc:
+            result.error = f"{type(exc).__name__}: {exc}"
+        except Exception as exc:  # pragma: no cover - defensive
+            result.error = f"{type(exc).__name__}: {exc}"
+        finally:
+            result.elapsed = time.perf_counter() - started
+        return result
+
+    @staticmethod
+    def _retryable(result: HttpResult) -> bool:
+        if result.error:
+            return True
+        return result.status in RETRY_STATUS
+
+    def _backoff(self, result: HttpResult, attempt: int) -> float:
+        wait = 0.0
+        raw = (result.header("retry-after") or "").strip()
+        if raw:
+            try:
+                wait = float(raw)
+            except ValueError:
+                wait = 0.0
+        if wait <= 0:
+            wait = 0.5 * (2 ** attempt)
+        return min(wait, self.max_retry_wait) if self.max_retry_wait else wait
+
     def request(self, method: str, url: str, *, data=None,
                 headers: Optional[Dict[str, str]] = None,
                 follow: Optional[bool] = None) -> HttpResult:
@@ -200,39 +285,24 @@ class HttpClient:
                 hdrs[header_name] = value
 
         body = data.encode("utf-8") if isinstance(data, str) else data
-        req = urllib.request.Request(url, data=body, method=method, headers=hdrs)
-        started = time.perf_counter()
-        result = HttpResult(url=url, method=method)
-        try:
-            with self._opener(follow).open(req, timeout=self.timeout) as resp:
-                result.status = resp.status
-                result.reason = resp.reason or ""
-                result.headers = {k.lower(): v for k, v in resp.headers.items()}
-                result.body = self._read(resp)
-        except urllib.error.HTTPError as exc:
-            result.status = exc.code
-            result.reason = str(exc.reason or "")
-            result.headers = {k.lower(): v for k, v in (exc.headers or {}).items()}
-            try:
-                result.body = self._read(exc)
-            except Exception:
-                result.body = b""
-            finally:
-                try:
-                    exc.close()
-                except Exception:
-                    pass
-        except (urllib.error.URLError, socket.timeout, ssl.SSLError,
-                ConnectionError, TimeoutError) as exc:
-            result.error = f"{type(exc).__name__}: {exc}"
-        except Exception as exc:  # pragma: no cover - defensive
-            result.error = f"{type(exc).__name__}: {exc}"
-        finally:
-            result.elapsed = time.perf_counter() - started
+        allowed = self.retries if method in SAFE_METHODS else 0
+        result = None
+        attempt = 0
+        while True:
+            result = self._attempt(method, url, body, hdrs, follow)
+            result.attempts = attempt + 1
+            if attempt >= allowed or not self._retryable(result):
+                break
+            delay = self._backoff(result, attempt)
             with self._lock:
-                self.records.append(result)
-            if key and not result.error and result.status < 400:
-                self.state.put_cached(key, result)
+                self.retried += 1
+            time.sleep(delay)
+            attempt += 1
+
+        with self._lock:
+            self.records.append(result)
+        if key and not result.error and result.status < 400:
+            self.state.put_cached(key, result)
         return result
 
     @staticmethod
@@ -262,3 +332,4 @@ class HttpClient:
 
     def close(self) -> None:
         self._openers.clear()
+        self._budget_stack.clear()
