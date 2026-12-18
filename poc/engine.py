@@ -28,6 +28,12 @@ instead of pretending the submit will succeed. An explicit ``login_url`` always
 wins over discovery, and the source that was used lands in
 ``report.login_source`` so a reader can tell a proven session from a guessed one.
 
+Platform-aware modules
+----------------------
+``config["explicit_plugins"]`` records whether the operator named modules on the
+command line. A platform module reads it to tell "no CMS was detected" apart
+from "the fingerprint was filtered out because it was not asked for".
+
 Isolation
 ---------
 Each module runs inside a narrowed request budget, so a greedy module cannot
@@ -429,6 +435,7 @@ class PocEngine:
             "collab": options.collab,
             "jwt": options.jwt,
             "allow_state_changing": str(bool(options.allow_state_changing)),
+            "explicit_plugins": bool(options.plugin_ids),
             "max_params": int(options.max_params_per_module or 10),
             "idor_limit": int(options.idor_limit or 30),
             "oob_timeout": float(options.oob_timeout or 15),
