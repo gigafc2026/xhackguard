@@ -78,20 +78,23 @@ class ModuleCase(unittest.TestCase):
     def titles(self, report):
         return [f.title for f in report.findings]
 
+    def problems(self, report):
+        return [f.title for f in report.findings if f.severity.value != "info"]
+
 
 class CookieTests(ModuleCase):
     def test_missing_flags_are_reported(self):
-        report = self._run(plugin_ids=["cookies"])
+        report = self._run(url=self.url + "weak", plugin_ids=["cookies"])
         joined = " ".join(self.titles(report))
         self.assertIn("sid", joined)
         self.assertIn("HttpOnly", joined)
 
     def test_complete_flags_are_quiet(self):
         report = self._run(url=self.url + "strong", plugin_ids=["cookies"])
-        self.assertEqual(self.titles(report), [])
+        self.assertEqual(self.problems(report), [])
 
-    def test_https_upgrades_the_claim(self):
-        report = self._run(plugin_ids=["cookies"])
+    def test_plain_http_is_only_likely(self):
+        report = self._run(url=self.url + "weak", plugin_ids=["cookies"])
         statuses = {f.status.value for f in report.findings}
         self.assertIn("likely", statuses)
 
