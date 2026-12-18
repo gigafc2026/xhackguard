@@ -230,7 +230,7 @@ class ScanEngine:
         # collect whatever the plugin managed to report before dying
         findings = ctx.findings()
         # attach attack + patch text before anything downstream sees them
-        attack.enrich_all(findings)
+        attack.enrich_all(findings, root=ctx.root)
         for f in findings:
             f.plugin_id = f.plugin_id or plugin.id
             if on_finding:
