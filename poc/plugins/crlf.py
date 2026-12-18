@@ -2,10 +2,12 @@
 
 A parameter that lands in a header unsanitised lets the value close the header
 and start a new one. The marker header is checked in the response headers first;
-if the value is only echoed into the body the finding drops to observed, because
-that may be the page and not a header.
+if the value only appears in the body the finding drops to observed, because
+that may be the page echoing the input.
 
-Parameters come from whatever the crawl found, not from a name allowlist.
+A body echo is common and would mask a real header hit, so the scan does not
+stop there: weak evidence is collected and only emitted when no parameter
+produced a header.
 """
 
 from __future__ import annotations
@@ -26,11 +28,12 @@ class Crlf(PocPlugin):
     id = "poc.crlf"
     name = "CRLF header injection"
     description = "Injects encoded newlines and looks for a new response header."
-    version = "1.1.0"
+    version = "1.2.0"
     order = 88
     needs = ("params",)
 
     def run(self, ctx: PocContext) -> None:
+        weak = None
         for endpoint in ctx.endpoints()[:MAX_TARGETS]:
             if not endpoint.params:
                 continue
@@ -44,9 +47,11 @@ class Crlf(PocPlugin):
                 if HEADER in res.headers:
                     self._report(ctx, target, param, res, header=True)
                     return
-                if HEADER in res.text.lower():
-                    self._report(ctx, target, param, res, header=False)
-                    return
+                if weak is None and HEADER in res.text.lower():
+                    weak = (target, param, res)
+                    break
+        if weak is not None:
+            self._report(ctx, weak[0], weak[1], weak[2], header=False)
 
     def _report(self, ctx, target, param, res, header):
         ctx.emit(
