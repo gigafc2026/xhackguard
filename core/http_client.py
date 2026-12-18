@@ -12,9 +12,12 @@ Nothing here is destructive on its own - the caller decides the method.
 Budget discipline
 -----------------
 ``push_budget`` narrows the budget for the duration of one module, so a single
-greedy module cannot spend the whole run. ``pop_budget`` restores it. Retries
-are not charged to the budget: one logical request reserves one slot, however
-many attempts it takes.
+greedy module cannot spend the whole run. ``pop_budget`` restores it. The stack
+form only suits a sequential run; with workers, each thread instead calls
+``set_thread_cap`` and the cap travels with that thread.
+
+Retries are not charged to the budget: one logical request reserves one slot,
+however many attempts it takes.
 """
 
 from __future__ import annotations
@@ -114,6 +117,7 @@ class HttpClient:
         self.records: List[HttpResult] = []
         self._jar = http.cookiejar.CookieJar()
         self._lock = threading.Lock()
+        self._local = threading.local()
         self._next_slot = 0.0
         self._openers: Dict[bool, urllib.request.OpenerDirector] = {}
         self._budget_stack: List[int] = []
@@ -123,6 +127,11 @@ class HttpClient:
         with self._lock:
             if self.count >= self.max_requests:
                 raise BudgetExceeded(f"request budget of {self.max_requests} exhausted")
+            cap = getattr(self._local, "cap", None)
+            used = getattr(self._local, "used", 0)
+            if cap is not None and used >= cap:
+                raise BudgetExceeded(f"module cap of {cap} requests reached")
+            self._local.used = used + 1
             self.count += 1
             if self.rate:
                 now = time.monotonic()
@@ -153,6 +162,15 @@ class HttpClient:
         finally:
             self.pop_budget()
 
+    def set_thread_cap(self, requests: int) -> None:
+        """Cap requests made from this thread; used when modules run in parallel."""
+        self._local.cap = max(1, int(requests))
+        self._local.used = 0
+
+    def clear_thread_cap(self) -> None:
+        self._local.cap = None
+        self._local.used = 0
+
     @property
     def remaining(self) -> int:
         return max(0, self.max_requests - self.count)
@@ -177,7 +195,10 @@ class HttpClient:
 
     # -- transport --------------------------------------------------------- #
     def _opener(self, follow: bool) -> urllib.request.OpenerDirector:
-        if follow not in self._openers:
+        with self._lock:
+            opener = self._openers.get(follow)
+            if opener is not None:
+                return opener
             handlers: List[urllib.request.BaseHandler] = [
                 urllib.request.HTTPCookieProcessor(self._jar),
             ]
@@ -191,8 +212,9 @@ class HttpClient:
                 ctx.check_hostname = False
                 ctx.verify_mode = ssl.CERT_NONE
             handlers.append(urllib.request.HTTPSHandler(context=ctx))
-            self._openers[follow] = urllib.request.build_opener(*handlers)
-        return self._openers[follow]
+            opener = urllib.request.build_opener(*handlers)
+            self._openers[follow] = opener
+            return opener
 
     def _attempt(self, method: str, url: str, body, hdrs: Dict[str, str],
                  follow: bool) -> HttpResult:
@@ -331,5 +353,6 @@ class HttpClient:
         return self.request("POST", url, **kw)
 
     def close(self) -> None:
-        self._openers.clear()
-        self._budget_stack.clear()
+        with self._lock:
+            self._openers.clear()
+            self._budget_stack.clear()
