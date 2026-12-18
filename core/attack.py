@@ -6,6 +6,10 @@ module answers both from ``data/attack_methods.json``, shaped by what the
 finding actually contains - the request source, the parameter name and whether
 the value sits inside a quoted literal.
 
+When the sink line only shows a local variable, the assignment is looked up a
+few dozen lines above so the real request parameter can be named. That lookup
+needs the scan root; without it the text falls back to a PARAM placeholder.
+
 Text is written into ``finding.extra["attack"]`` and ``finding.extra["patch"]``
 so nothing downstream has to change shape, and so a plugin that already wrote
 its own text keeps it. Nothing here raises: a broken table or an exotic finding
@@ -17,10 +21,11 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 TABLE = Path(__file__).resolve().parents[1] / "data" / "attack_methods.json"
 MAX_TEXT = 2600
+LOOKBACK = 40
 
 # rule tag prefix -> class
 CLASS_BY_KEY = {
@@ -87,8 +92,11 @@ _PARAMS = (
     re.compile(r"""\bparams\[\s*:?['"]?([A-Za-z0-9_.\-]{1,40})"""),
 )
 
+_VAR = re.compile(r"\$([A-Za-z_]\w{0,39})")
+
 _CACHE: Optional[dict] = None
 _LAST_ERROR = ""
+_FILE_CACHE: Dict[str, List[str]] = {}
 
 
 def _load(path: Optional[Path] = None) -> dict:
@@ -148,6 +156,55 @@ def _param_of(text: str) -> str:
             if name and name.upper() != "PHP_SELF":
                 return name
     return ""
+
+
+def _lines_of(path: Path) -> List[str]:
+    key = str(path)
+    cached = _FILE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        lines = []
+    if len(_FILE_CACHE) > 2000:
+        _FILE_CACHE.clear()
+    _FILE_CACHE[key] = lines
+    return lines
+
+
+def _resolve(finding, root) -> Tuple[str, str, str]:
+    """(sink, source kind, parameter) - chasing a local variable upward."""
+    sink = _sink_of(finding)
+    kind = _source_of(sink)
+    if kind:
+        return sink, kind, _param_of(sink)
+    if root is None:
+        return sink, "", ""
+
+    rel = str(getattr(finding, "file", "") or "")
+    line = int(getattr(finding, "line", 0) or 0)
+    if not rel or line < 1:
+        return sink, "", ""
+
+    lines = _lines_of(Path(root) / rel)
+    if not lines or line > len(lines):
+        return sink, "", ""
+
+    for var in dict.fromkeys(_VAR.findall(sink)):
+        assign = re.compile(r"\$" + re.escape(var) + r"\s*=\s*(.+)")
+        for back in range(1, LOOKBACK + 1):
+            idx = line - 1 - back
+            if idx < 0:
+                break
+            m = assign.search(lines[idx])
+            if not m:
+                continue
+            found = m.group(1)
+            inner = _source_of(found)
+            if inner:
+                return sink, inner, _param_of(found)
+    return sink, "", ""
 
 
 def _is_quoted(text: str, param: str) -> Tuple[bool, bool]:
@@ -266,7 +323,7 @@ def _patch_text(data: dict, lang: str, sink: str) -> str:
     return "\n".join(out).strip()[:MAX_TEXT]
 
 
-def describe(finding) -> Tuple[str, str]:
+def describe(finding, root=None) -> Tuple[str, str]:
     """(attack, patch) text for a finding. Either may be empty."""
     cls = _class_of(finding)
     if not cls:
@@ -275,9 +332,7 @@ def describe(finding) -> Tuple[str, str]:
     if not isinstance(data, dict):
         return "", ""
 
-    sink = _sink_of(finding)
-    kind = _source_of(sink)
-    param = _param_of(sink)
+    sink, kind, param = _resolve(finding, root)
     single, double = _is_quoted(sink, param)
     variant = _variant(kind, single, double, data.get("payloads") or {})
 
@@ -285,7 +340,7 @@ def describe(finding) -> Tuple[str, str]:
     return _attack_text(cls, data, variant, param, kind, finding), _patch_text(data, lang, sink)
 
 
-def enrich(finding) -> bool:
+def enrich(finding, root=None) -> bool:
     """Fill ``extra['attack']`` and ``extra['patch']`` when empty. Never raises."""
     try:
         extra = getattr(finding, "extra", None)
@@ -293,7 +348,7 @@ def enrich(finding) -> bool:
             finding.extra = extra = {}
         if extra.get("attack") and extra.get("patch"):
             return False
-        attack, patch = describe(finding)
+        attack, patch = describe(finding, root)
         changed = False
         if attack and not extra.get("attack"):
             extra["attack"] = attack
@@ -306,6 +361,13 @@ def enrich(finding) -> bool:
         return False
 
 
-def enrich_all(findings) -> int:
+def enrich_all(findings, root=None) -> int:
     """Enrich a sequence. Returns how many were changed."""
-    return sum(1 for f in findings if enrich(f))
+    return sum(1 for f in findings if enrich(f, root))
+
+
+def reset_cache() -> None:
+    """Drop cached file contents and the table (tests, long-lived processes)."""
+    global _CACHE
+    _CACHE = None
+    _FILE_CACHE.clear()
