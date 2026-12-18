@@ -12,8 +12,8 @@ which is meant to be committed and reviewed.
 
 Target sources
 --------------
-``--from-spec`` reads an OpenAPI/Swagger JSON document and prefers it over
-``--from-scan``; both are filtered by the scope before anything is requested.
+``--from-spec`` and ``--from-har`` are preferred over ``--from-scan``; all three
+are filtered by the scope before anything is requested.
 """
 
 from __future__ import annotations
@@ -35,6 +35,7 @@ def add_arguments(parser) -> None:
     group.add_argument("--poc-md", metavar="FILE", help="write Markdown results")
     group.add_argument("--poc-html", metavar="FILE", help="write an HTML PoC report")
     group.add_argument("--poc-sarif", metavar="FILE", help="write a SARIF 2.1.0 PoC report")
+    group.add_argument("--poc-har", metavar="FILE", help="write the raw traffic as HAR")
     group.add_argument("--baseline", metavar="FILE",
                        help="suppress findings already recorded in this baseline")
     group.add_argument("--write-baseline", metavar="FILE",
@@ -59,6 +60,10 @@ def add_arguments(parser) -> None:
                        help="map routes from an OpenAPI/Swagger JSON document")
     group.add_argument("--spec-limit", type=int, default=200,
                        help="maximum routes taken from the spec (default 200)")
+    group.add_argument("--from-har", metavar="FILE",
+                       help="map routes from a HAR capture")
+    group.add_argument("--har-limit", type=int, default=200,
+                       help="maximum routes taken from the capture (default 200)")
     group.add_argument("--from-scan", metavar="FILE",
                        help="map static findings from a JSON scan report to URLs")
     group.add_argument("--map-root", metavar="DIR",
@@ -179,6 +184,9 @@ def cmd_poc(args) -> int:
     if args.from_spec and not Path(args.from_spec).is_file():
         print(f"spec not found: {args.from_spec}", file=sys.stderr)
         return 2
+    if args.from_har and not Path(args.from_har).is_file():
+        print(f"capture not found: {args.from_har}", file=sys.stderr)
+        return 2
 
     known = set()
     if args.baseline:
@@ -212,6 +220,9 @@ def cmd_poc(args) -> int:
         cache_ttl=args.cache_ttl,
         from_spec=args.from_spec,
         spec_limit=args.spec_limit,
+        from_har=args.from_har,
+        har_limit=args.har_limit,
+        har_out=args.poc_har,
         from_scan=args.from_scan,
         map_root=args.map_root,
         map_limit=args.map_limit,
@@ -296,6 +307,8 @@ def cmd_poc(args) -> int:
     if args.poc_sarif:
         exporters.export_poc_sarif(report, args.poc_sarif)
         print(f"SARIF     -> {args.poc_sarif}")
+    if args.poc_har:
+        print(f"HAR       -> {args.poc_har}")
     print(f"\nArtifacts -> {folder}")
     if args.resume:
         print(f"State     -> {args.resume}")
