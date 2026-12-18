@@ -4,16 +4,17 @@ Only profiles is imported at module level, because argument registration needs
 the profile names. Everything heavier is imported inside cmd_poc so a broken
 engine can never stop --poc from being recognised.
 
+Target and credentials
+----------------------
+``--poc`` may be a bare host; the scheme is resolved before anything else runs.
+``--creds`` fills login URL, fields, account A and cookie from a store keyed by
+host, but never overrides a flag you passed yourself.
+
 Baseline discipline
 -------------------
 ``--baseline`` suppresses findings already accepted, so the gate only fires on
 something new. ``--write-baseline`` merges the current run into a baseline file,
 which is meant to be committed and reviewed.
-
-Target sources
---------------
-``--from-spec`` and ``--from-har`` are preferred over ``--from-scan``; all three
-are filtered by the scope before anything is requested.
 """
 
 from __future__ import annotations
@@ -28,7 +29,9 @@ from . import profiles
 
 def add_arguments(parser) -> None:
     group = parser.add_argument_group("PoC mode (active)")
-    group.add_argument("--poc", metavar="URL", help="verify findings against a running URL")
+    group.add_argument("--poc", metavar="URL", help="target URL or bare host")
+    group.add_argument("--creds", metavar="FILE",
+                       help="credential store; fills login URL, user and cookie")
     group.add_argument("--poc-only", help="comma separated module ids to run")
     group.add_argument("--poc-out", metavar="DIR", help="artifact folder")
     group.add_argument("--poc-json", metavar="FILE", help="write JSON results")
@@ -147,12 +150,27 @@ def _validate_login(args) -> str:
     return ""
 
 
+def _apply_creds(args, store) -> None:
+    """Fill empty login settings from a matched entry."""
+    entry = store
+    if not args.login_url and entry.get("login_url"):
+        args.login_url = entry["login_url"]
+    if not args.login_field and entry.get("login_fields"):
+        args.login_field = list(entry["login_fields"])
+    if not args.as_a and entry.get("user"):
+        args.as_a = f"{entry['user']}:{entry.get('password', '')}"
+    if not args.cookie and entry.get("cookie"):
+        args.cookie = entry["cookie"]
+
+
 def cmd_poc(args) -> int:
     try:
         from core import baseline
         from core.baseline import BaselineError
         from core.scope import Scope, ScopeError
+        from . import creds as cred_store
         from . import exporters, report as report_writer
+        from . import target as target_mod
         from .engine import PocEngine, PocOptions
         from .registry import PocRegistry
         from .state import RunState, StateError
@@ -172,10 +190,15 @@ def cmd_poc(args) -> int:
         print("no PoC modules loaded", file=sys.stderr)
         return 2
 
-    problem = _validate_login(args)
-    if problem:
-        print(f"login error: {problem}", file=sys.stderr)
-        return 2
+    if target_mod.looks_bare(args.poc):
+        try:
+            args.poc, how = target_mod.normalize(
+                args.poc, timeout=args.http_timeout or 8.0,
+                verify_tls=not args.insecure)
+        except target_mod.TargetError as exc:
+            print(f"target error: {exc}", file=sys.stderr)
+            return 2
+        print(f"target resolved: {args.poc} ({how} answered)")
 
     try:
         scope = Scope.from_file(args.scope, args.poc) if args.scope else None
@@ -188,6 +211,25 @@ def cmd_poc(args) -> int:
         return 2
     if args.from_har and not Path(args.from_har).is_file():
         print(f"capture not found: {args.from_har}", file=sys.stderr)
+        return 2
+
+    if args.creds:
+        try:
+            entries = cred_store.load(args.creds)
+        except cred_store.CredsError as exc:
+            print(f"credentials error: {exc}", file=sys.stderr)
+            return 2
+        entry = cred_store.match(entries, args.poc)
+        if entry:
+            _apply_creds(args, entry)
+            args.login_url = cred_store.absolute(args.login_url, args.poc)
+            print("credentials: " + cred_store.describe(entry, "matched entry"))
+        else:
+            print("credentials: no entry for this host")
+
+    problem = _validate_login(args)
+    if problem:
+        print(f"login error: {problem}", file=sys.stderr)
         return 2
 
     known = set()
