@@ -17,6 +17,7 @@ from pathlib import Path
 
 from core.poc_api import PocContext, PocPlugin, Status
 from core.plugin_api import Severity
+from poc import wp_common
 
 TABLE = Path(__file__).resolve().parents[2] / "data" / "wp_versions.json"
 PARTS = re.compile(r"\d+")
@@ -51,11 +52,10 @@ class WpCve(PocPlugin):
     needs = ()
 
     def run(self, ctx: PocContext) -> None:
-        cms = ctx.config.get("_cms") or {}
-        if cms.get("name") != "wordpress" or cms.get("score", 0) < 2:
+        if not wp_common.wanted(ctx):
             return
 
-        raw = cms.get("version") or ""
+        raw = (ctx.config.get("_cms") or {}).get("version") or ""
         current = _version(raw)
         if current is None:
             ctx.log("wp_cve: no usable version in the banner")
