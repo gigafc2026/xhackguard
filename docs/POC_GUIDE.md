@@ -235,10 +235,17 @@ and the rest of the run proceeds normally.
 $ python main.py --poc https://staging.example.com/ --auto-login --as-a alice:secret
 ```
 
-`--auto-login` drops `--login-url` and looks for the form itself. The target
-page is read first, then at most two links whose href or text look like a way
-in, so three pages in total. A link that says register, logout, forgot or reset
-is skipped.
+`--auto-login` drops `--login-url` and looks for the form itself, in three
+stages with separate ceilings: the target page, then at most two pages behind
+login-ish links, then at most three conventional paths (`login`, `signin`,
+`sign-in`, `masuk`, `admin`, `wp-login.php`). Six fetches at most. The target
+page wins over a link, a link wins over a guessed path, and nothing is fetched
+twice. Links whose href or text say register, logout, forgot or reset are
+skipped.
+
+Guessing exists because plenty of sites keep the form on a path nothing links
+to. It is still a guess: a site that renames the path, or hides the form behind
+a JavaScript router, stays invisible and `--login-url` remains the answer.
 
 A form is accepted only when all of this holds:
 
@@ -270,10 +277,6 @@ Login source: discovered
 
 The same value lands in the JSON report as `login_source`, so a session that
 came from a guess is distinguishable from one that was configured.
-
-Discovery is a guess. Against a site where the form sits behind a path no link
-points to, and where `/login` is not linked from the landing page, it will find
-nothing and you go back to `--login-url`.
 
 ## Two accounts
 
