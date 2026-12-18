@@ -1,13 +1,16 @@
 """Attack and patch text enrichment."""
 
-import re
+import json
+import sys
 import unittest
 from pathlib import Path
 
-from core import attack
-from core.plugin_api import Finding, Severity
-
 REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
+
+from core import attack  # noqa: E402
+from core.plugin_api import Finding, Severity  # noqa: E402
+
 TABLE = REPO / "data" / "attack_methods.json"
 
 
@@ -23,7 +26,6 @@ def make(sink, cwe="CWE-89", tag="sqli.php", file="app/x.php", extra=None):
 
 class TableTests(unittest.TestCase):
     def test_table_parses(self):
-        import json
         data = json.loads(TABLE.read_text(encoding="utf-8"))
         self.assertRegex(data["updated"], r"^\d{4}-\d{2}-\d{2}$")
 
