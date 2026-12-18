@@ -14,6 +14,10 @@ Login can be pointed at a URL or discovered by the engine. The Auto checkbox
 drops the URL requirement, but never the account: a discovered form is useless
 without something to submit into it.
 
+Tk event names are built by ``_ev`` instead of being written as literals, so the
+source stays readable in editors and pasted documents that mangle angle
+brackets.
+
 Stored exchanges are trimmed to 8 KB of body and the request list keeps only
 the newest 1500 rows, so a long crawl cannot grow the tab without bound. The
 size column still reports the real body length.
@@ -44,6 +48,15 @@ FG = "#e3e9f0"
 FG_DIM = "#93a1b0"
 
 MAX_EXCHANGES = 1500
+
+LT = chr(60)
+GT = chr(62)
+
+
+def _ev(name: str) -> str:
+    """Virtual event name, built without literal angle brackets."""
+    return LT * 2 + name + GT * 2
+
 
 SEV_COLOR = {
     "critical": "#ff5c7a",
@@ -240,7 +253,7 @@ class PocTab(ttk.Frame):
         for sev, color in SEV_COLOR.items():
             self.tree.tag_configure(sev, foreground=color)
         self.tree.pack(fill="both", expand=True)
-        self.tree.bind("<<TreeviewSelect>>", self._show_finding)
+        self.tree.bind(_ev("TreeviewSelect"), self._show_finding)
 
         requests = ttk.Frame(panes)
         panes.add(requests, text="Requests")
@@ -253,7 +266,7 @@ class PocTab(ttk.Frame):
         self.req_tree.tag_configure("bad", foreground=SEV_COLOR["critical"])
         self.req_tree.tag_configure("blocked", foreground=SEV_COLOR["info"])
         self.req_tree.pack(fill="both", expand=True)
-        self.req_tree.bind("<<TreeviewSelect>>", self._show_exchange)
+        self.req_tree.bind(_ev("TreeviewSelect"), self._show_exchange)
 
     def pick_spec(self):
         path = filedialog.askopenfilename(
