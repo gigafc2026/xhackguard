@@ -75,6 +75,8 @@ def add_arguments(parser) -> None:
     group.add_argument("--max-pages", type=int, default=None)
     group.add_argument("--module-budget", type=int, default=None,
                        help="request cap per module (default: a share of the budget)")
+    group.add_argument("--workers", type=int, default=1,
+                       help="modules run in parallel (default 1)")
     group.add_argument("--retries", type=int, default=2,
                        help="retries on 429/503 or network failure (default 2)")
     group.add_argument("--no-soft404", action="store_true",
@@ -231,6 +233,7 @@ def cmd_poc(args) -> int:
         max_requests=args.max_requests,
         max_pages=args.max_pages,
         module_budget=args.module_budget,
+        workers=max(1, args.workers),
         retries=max(0, args.retries),
         soft404=not args.no_soft404,
         verify_tls=not args.insecure,
