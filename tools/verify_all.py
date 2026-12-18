@@ -17,11 +17,17 @@ COMPILE_TARGETS = [
     os.path.join(ROOT, "core", "http_client.py"),
     os.path.join(ROOT, "core", "scope.py"),
     os.path.join(ROOT, "core", "poc_api.py"),
+    os.path.join(ROOT, "core", "poc_util.py"),
+    os.path.join(ROOT, "core", "display_trim.py"),
     os.path.join(ROOT, "poc", "engine.py"),
     os.path.join(ROOT, "poc", "crawler.py"),
     os.path.join(ROOT, "poc", "auth.py"),
     os.path.join(ROOT, "poc", "oob.py"),
+    os.path.join(ROOT, "poc", "routes.py"),
+    os.path.join(ROOT, "poc", "exporters.py"),
     os.path.join(ROOT, "ui", "poc_tab.py"),
+    os.path.join(ROOT, "tests", "fixtures", "poc_server.py"),
+    os.path.join(ROOT, "tests", "fixtures", "safe_server.py"),
 ]
 
 TAIL = 25
@@ -55,7 +61,10 @@ def run_step(label, argv):
 def main():
     steps = []
 
-    for path in COMPILE_TARGETS:
+    tests = sorted(glob.glob(os.path.join(ROOT, "tests", "test_*.py")))
+    targets = list(COMPILE_TARGETS) + tests
+
+    for path in targets:
         if not os.path.exists(path):
             steps.append((os.path.relpath(path, ROOT), "MISSING"))
             continue
@@ -64,7 +73,6 @@ def main():
             [sys.executable, "-m", "py_compile", path],
         ))
 
-    tests = sorted(glob.glob(os.path.join(ROOT, "tests", "test_*.py")))
     if not tests:
         print("no tests found under tests/")
     for path in tests:
