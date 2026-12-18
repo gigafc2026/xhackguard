@@ -240,7 +240,7 @@ class PocTab(ttk.Frame):
         for sev, color in SEV_COLOR.items():
             self.tree.tag_configure(sev, foreground=color)
         self.tree.pack(fill="both", expand=True)
-        self.tree.bind("<>", self._show_finding)
+        self.tree.bind("<<TreeviewSelect>>", self._show_finding)
 
         requests = ttk.Frame(panes)
         panes.add(requests, text="Requests")
@@ -253,7 +253,7 @@ class PocTab(ttk.Frame):
         self.req_tree.tag_configure("bad", foreground=SEV_COLOR["critical"])
         self.req_tree.tag_configure("blocked", foreground=SEV_COLOR["info"])
         self.req_tree.pack(fill="both", expand=True)
-        self.req_tree.bind("<>", self._show_exchange)
+        self.req_tree.bind("<<TreeviewSelect>>", self._show_exchange)
 
     def pick_spec(self):
         path = filedialog.askopenfilename(
