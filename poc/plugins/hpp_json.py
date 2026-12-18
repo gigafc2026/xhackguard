@@ -5,8 +5,8 @@ about which value wins. The body variant sends an array where the schema says
 string; a handler that trusts its schema without validating turns that into a
 type error or a bypass.
 
-Both are read-mostly: the query probe never changes anything, the body probe
-only runs when state-changing is allowed.
+Both probes run for the same parameter: a target can be confused by one and not
+the other. The body probe only runs when state-changing is allowed.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ class HppJson(PocPlugin):
     id = "poc.hpp"
     name = "Parameter pollution"
     description = "Duplicates query parameters and confuses JSON body types."
-    version = "1.0.0"
+    version = "1.1.0"
     order = 85
     needs = ("params",)
 
@@ -36,18 +36,17 @@ class HppJson(PocPlugin):
                 continue
             if ctx.is_soft(single):
                 continue
-            if self._query(ctx, url, param, single):
-                continue
+            self._query(ctx, url, param, single)
             if allow_body:
-                self._body(ctx, url, param, single)
+                self._body(ctx, url, param)
 
-    def _query(self, ctx, url, param, single) -> bool:
+    def _query(self, ctx, url, param, single) -> None:
         polluted = ctx.get(ctx.url_with(url, param, "1") + f"&{param}=2")
         if polluted is None or polluted.blocked or polluted.status >= 400:
-            return False
+            return
         diff = response_diff.compare(single, polluted, ctx.soft())
         if not diff.interesting:
-            return False
+            return
         ctx.emit(
             title=f"Duplicate '{param}' changes the response",
             severity=Severity.LOW, status=Status.OBSERVED, confidence="low",
@@ -61,9 +60,8 @@ class HppJson(PocPlugin):
             remediation="Read the parameter through one parser only and reject "
                         "duplicates, or normalise them at the edge.",
             cwe="CWE-235", owasp="A03:2021", tags=["hpp", "parser"])
-        return True
 
-    def _body(self, ctx, url, param, single) -> None:
+    def _body(self, ctx, url, param) -> None:
         plain = json.dumps({param: "1"})
         confused = json.dumps({param: ["1", "2"]})
         first = ctx.http.request("POST", url, data=plain,
