@@ -1,4 +1,4 @@
-"""PoC run orchestration: scope, login, OOB, target map, modules, artifacts.
+"""PoC run orchestration: scope, login, OOB, target sources, modules, artifacts.
 
 Callbacks
 ---------
@@ -10,6 +10,12 @@ State discipline
 ----------------
 The HTTP client lives for exactly one run, is assigned before any module starts,
 guarded in _run_one and released in finally.
+
+Target sources
+--------------
+Routes come from a spec, a static scan report, or the crawler - in that order of
+preference. Every mapped URL is filtered by the scope before it is used, and an
+empty map falls back to the crawler when crawling is allowed.
 
 Isolation
 ---------
@@ -42,6 +48,7 @@ from core.poc_util import Endpoint
 from core.scope import Scope
 
 from . import auth, profiles, report as report_writer, routes
+from . import spec as spec_reader
 from .crawler import crawl
 from .oob import make_oob
 from .registry import PocRegistry
@@ -61,6 +68,8 @@ class PocOptions:
     force: bool = False
     cache_ttl: float = 300.0
     from_scan: Optional[str] = None
+    from_spec: Optional[str] = None
+    spec_limit: int = 200
     map_root: Optional[str] = None
     map_limit: int = 200
     timeout: Optional[float] = None
@@ -127,8 +136,33 @@ class PocEngine:
                     if p.id in wanted or p.id.split(".")[-1] in wanted]
         return pool
 
+    def _in_scope(self, endpoints: List[Endpoint], scope: Scope,
+                  label: str, log: Callable[[str], None]) -> List[Endpoint]:
+        before = len(endpoints)
+        kept = [e for e in endpoints if scope.allows(e.url)]
+        if len(kept) < before:
+            log(f"{before - len(kept)} {label} URL(s) outside scope dropped")
+        return kept
+
     def _build_targets(self, options: PocOptions, scope: Scope,
                        log: Callable[[str], None]) -> List[Endpoint]:
+        if options.from_spec:
+            try:
+                endpoints, stats = spec_reader.map_spec(
+                    options.from_spec, options.url, limit=options.spec_limit)
+            except Exception as exc:
+                log(f"spec map failed: {type(exc).__name__}: {exc}")
+                endpoints, stats = [], None
+            if stats is not None:
+                log(f"mapped {stats.mapped} of {stats.operations} operation(s) "
+                    f"from spec (paths {stats.paths}, capped {stats.capped}, "
+                    f"refs missing {stats.refs_missing})")
+            endpoints = self._in_scope(endpoints, scope, "spec", log)
+            if endpoints:
+                return endpoints
+            if options.crawl:
+                log("spec map is empty - falling back to the crawler")
+
         if options.from_scan:
             try:
                 endpoints, stats = routes.map_report(
@@ -142,10 +176,7 @@ class PocEngine:
                     f"(no route {stats.skipped_no_route}, "
                     f"no param {stats.skipped_no_param}, "
                     f"file unreadable {stats.outside_root})")
-            before = len(endpoints)
-            endpoints = [e for e in endpoints if scope.allows(e.url)]
-            if len(endpoints) < before:
-                log(f"{before - len(endpoints)} mapped URL(s) outside scope dropped")
+            endpoints = self._in_scope(endpoints, scope, "mapped", log)
             if endpoints:
                 return endpoints
             if options.crawl:
@@ -306,6 +337,9 @@ class PocEngine:
             log(f"Scope: {scope.describe()}")
             if not options.verify_tls:
                 log("TLS verification disabled")
+            if options.from_spec:
+                log(f"Spec map: {options.from_spec}")
+                report.scan_report = options.from_spec
             if options.from_scan:
                 log(f"Target map: {options.from_scan}")
                 report.scan_report = options.from_scan
