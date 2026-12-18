@@ -3,6 +3,12 @@
 Only profiles is imported at module level, because argument registration needs
 the profile names. Everything heavier is imported inside cmd_poc so a broken
 engine can never stop --poc from being recognised.
+
+Baseline discipline
+-------------------
+``--baseline`` suppresses findings already accepted, so the gate only fires on
+something new. ``--write-baseline`` merges the current run into a baseline file,
+which is meant to be committed and reviewed.
 """
 
 from __future__ import annotations
@@ -24,9 +30,13 @@ def add_arguments(parser) -> None:
     group.add_argument("--poc-md", metavar="FILE", help="write Markdown results")
     group.add_argument("--poc-html", metavar="FILE", help="write an HTML PoC report")
     group.add_argument("--poc-sarif", metavar="FILE", help="write a SARIF 2.1.0 PoC report")
+    group.add_argument("--baseline", metavar="FILE",
+                       help="suppress findings already recorded in this baseline")
+    group.add_argument("--write-baseline", metavar="FILE",
+                       help="merge this run's findings into a baseline file")
     group.add_argument("--fail-on", choices=["none", "medium", "high", "critical"],
                        default="none",
-                       help="exit 3 when a confirmed finding reaches this severity")
+                       help="exit 3 when a new confirmed finding reaches this severity")
     group.add_argument("--profile", choices=sorted(profiles.PROFILES),
                        default=profiles.DEFAULT_PROFILE,
                        help="pacing/reach preset (default: normal)")
@@ -49,6 +59,12 @@ def add_arguments(parser) -> None:
     group.add_argument("--rate", type=float, default=None, help="requests per second")
     group.add_argument("--max-requests", type=int, default=None)
     group.add_argument("--max-pages", type=int, default=None)
+    group.add_argument("--module-budget", type=int, default=None,
+                       help="request cap per module (default: a share of the budget)")
+    group.add_argument("--retries", type=int, default=2,
+                       help="retries on 429/503 or network failure (default 2)")
+    group.add_argument("--no-soft404", action="store_true",
+                       help="skip the missing-path reference probe")
     group.add_argument("--http-timeout", type=float, default=None,
                        help="per-request timeout in seconds")
     group.add_argument("--insecure", action="store_true", help="skip TLS verification")
@@ -117,6 +133,8 @@ def _validate_login(args) -> str:
 
 def cmd_poc(args) -> int:
     try:
+        from core import baseline
+        from core.baseline import BaselineError
         from core.scope import Scope, ScopeError
         from . import exporters, report as report_writer
         from .engine import PocEngine, PocOptions
@@ -149,6 +167,14 @@ def cmd_poc(args) -> int:
         print(f"scope error: {exc}", file=sys.stderr)
         return 2
 
+    known = set()
+    if args.baseline:
+        try:
+            known = baseline.load(args.baseline)
+        except BaselineError as exc:
+            print(f"baseline error: {exc}", file=sys.stderr)
+            return 2
+
     state = None
     if args.resume:
         try:
@@ -178,6 +204,9 @@ def cmd_poc(args) -> int:
         rate=args.rate,
         max_requests=args.max_requests,
         max_pages=args.max_pages,
+        module_budget=args.module_budget,
+        retries=max(0, args.retries),
+        soft404=not args.no_soft404,
         verify_tls=not args.insecure,
         follow_redirects=args.follow_redirects,
         allow_state_changing=args.state_changing,
@@ -216,6 +245,8 @@ def cmd_poc(args) -> int:
     counts = report.counts()
     print(f"\nProfile: {report.profile}  Requests: {report.requests}  "
           f"Endpoints: {report.endpoints}")
+    if report.retried:
+        print(f"Retries: {report.retried}")
     if report.mapped:
         print(f"Mapped from static report: {report.mapped}")
     if report.cached:
@@ -259,9 +290,24 @@ def cmd_poc(args) -> int:
         first = (result.error or "?").splitlines()[0]
         print(f"module error {result.plugin_id}: {first}")
 
+    if args.write_baseline:
+        try:
+            baseline.save(args.write_baseline,
+                          baseline.merge(known, report.findings), args.poc)
+        except OSError as exc:
+            print(f"baseline write failed: {exc}", file=sys.stderr)
+        else:
+            print(f"Baseline  -> {args.write_baseline} "
+                  f"({len(known)} known, {len(report.findings)} live)")
+
     gating = exporters.gating_findings(report, args.fail_on)
+    if known:
+        fresh = [f for f in gating if f.fingerprint() not in known]
+        if len(fresh) < len(gating):
+            print(f"Suppressed by baseline: {len(gating) - len(fresh)}")
+        gating = fresh
     if gating:
-        print(f"\nGate tripped: {len(gating)} confirmed finding(s) at or above "
+        print(f"\nGate tripped: {len(gating)} new confirmed finding(s) at or above "
               f"{args.fail_on}")
         for finding in gating:
             print(f"  [{finding.severity.value}] {finding.title} - {finding.location()}")
