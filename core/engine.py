@@ -14,6 +14,9 @@ Design points
 * A plugin exception is converted into ``PluginResult(ok=False, error=...)``
   and never aborts the remaining plugins.
 * Findings are de-duplicated across plugins at the end.
+* Every finding gets attack/patch text attached before it leaves the engine, so
+  a plugin that only fills description and remediation still produces an
+  actionable report.
 """
 
 from __future__ import annotations
@@ -28,6 +31,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence
 
 from . import APP_VERSION
+from . import attack
 from .plugin_api import (
     Finding,
     Plugin,
@@ -225,6 +229,8 @@ class ScanEngine:
 
         # collect whatever the plugin managed to report before dying
         findings = ctx.findings()
+        # attach attack + patch text before anything downstream sees them
+        attack.enrich_all(findings)
         for f in findings:
             f.plugin_id = f.plugin_id or plugin.id
             if on_finding:
