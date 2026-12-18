@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import sys
 import unittest
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -73,6 +74,10 @@ LINKS = """<html><body>
 <a href="/register">register</a>
 <a href="/login">login</a>
 <a href="/logout">logout</a>
+</body></html>"""
+
+LANDING_WITH_LINK = """<html><body>
+<a href="/signin">sign in</a>
 </body></html>"""
 
 BARE = "<html><body>nothing here</body></html>"
@@ -165,6 +170,10 @@ class LinkTests(unittest.TestCase):
         self.assertNotIn(SITE + "register", links)
         self.assertNotIn(SITE + "logout", links)
 
+    def test_single_anchor_page_is_found(self):
+        self.assertEqual(login_form.login_links(LANDING_WITH_LINK, SITE),
+                         [SITE + "signin"])
+
 
 class GuessTests(unittest.TestCase):
     def test_guess_reaches_an_unlinked_login_page(self):
@@ -175,12 +184,15 @@ class GuessTests(unittest.TestCase):
         self.assertIn(SITE + "login", fetch.calls)
 
     def test_links_win_over_guesses(self):
-        fetch = Fetch({SITE: 'sign in',
+        fetch = Fetch({SITE: LANDING_WITH_LINK,
                        SITE + "signin": PLAIN,
                        SITE + "login": LOGIN_PLAIN})
         form = login_form.discover(fetch, SITE)
-        self.assertTrue(form.action.endswith("/signin"))
-        self.assertNotIn(SITE + "login", fetch.calls)
+        self.assertIsNotNone(form, "calls=" + repr(fetch.calls))
+        self.assertEqual(form.source_url, SITE + "signin",
+                         "calls=" + repr(fetch.calls))
+        self.assertNotIn(SITE + "login", fetch.calls,
+                         "calls=" + repr(fetch.calls))
 
     def test_the_landing_page_itself_wins(self):
         fetch = Fetch({SITE: PLAIN, SITE + "login": LOGIN_PLAIN})
@@ -202,8 +214,14 @@ class GuessTests(unittest.TestCase):
 
 
 def _fetch(url, timeout=5.0):
-    with urllib.request.urlopen(url, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", "replace")
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        try:
+            return exc.read().decode("utf-8", "replace")
+        finally:
+            exc.close()
 
 
 class ServerTests(unittest.TestCase):
