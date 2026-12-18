@@ -65,6 +65,23 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(attack._param_of("where id='$idx'"), "")
 
 
+class QuoteTests(unittest.TestCase):
+    def test_variable_in_a_literal_is_single_quoted(self):
+        self.assertEqual(attack._is_quoted("where id='$idx'", "idx"), (True, False))
+
+    def test_variable_outside_a_literal_is_bare(self):
+        self.assertEqual(attack._is_quoted("balance-$jumlah", "jumlah"), (False, False))
+
+    def test_array_key_quote_is_ignored(self):
+        self.assertEqual(attack._is_quoted("$p = $_GET['p']", "p"), (False, False))
+
+    def test_unknown_param_falls_back_to_the_pattern(self):
+        self.assertEqual(attack._is_quoted("where id='$idx'", ""), (True, False))
+
+    def test_plain_line_is_bare(self):
+        self.assertEqual(attack._is_quoted("limit $batas,20", "batas"), (False, False))
+
+
 class DescribeTests(unittest.TestCase):
     def test_quoted_get_uses_the_real_param(self):
         f = make("mysqli_query($db, \"select kode from t where id='$idx'\") "
@@ -97,13 +114,18 @@ class DescribeTests(unittest.TestCase):
         f = make("cur.execute(f'select 1 where id={i}')", file="app/x.py",
                  tag="sqli.python")
         _, patch = attack.describe(f)
-        self.assertIn("placeholder", patch.lower())
+        self.assertIn("%s", patch)
 
     def test_no_source_still_yields_generic_text(self):
         f = make("mysqli_query($db, \"select 1 where id='$idx'\")")
         text, _ = attack.describe(f)
         self.assertIn("PARAM", text)
         self.assertIn("belum terlihat", text)
+
+    def test_missing_sink_is_not_fatal(self):
+        f = make(None)
+        text, _ = attack.describe(f)
+        self.assertIn("PARAM", text)
 
     def test_unknown_class_is_quiet(self):
         f = make("x()", cwe="CWE-999", tag="lain")
@@ -112,16 +134,13 @@ class DescribeTests(unittest.TestCase):
     def test_tag_wins_over_cwe(self):
         f = make("system($x)", cwe="CWE-89", tag="cmdi.php")
         text, _ = attack.describe(f)
-        self.assertIn("; id", text)
-
-    def test_missing_sink_is_quiet_not_fatal(self):
-        f = make(None)
-        self.assertEqual(attack.describe(f), ("", ""))
+        self.assertIn(";id", text)
 
 
 class EnrichTests(unittest.TestCase):
     def test_fills_both_fields(self):
-        f = make("mysqli_query($db, \"select 1 where id='$idx'\")")
+        f = make("mysqli_query($db, \"select 1 where id='$idx'\") "
+                 "with $idx = $_GET['p']")
         self.assertTrue(attack.enrich(f))
         self.assertIn("curl", f.extra["attack"])
         self.assertIn("prepare", f.extra["patch"])
