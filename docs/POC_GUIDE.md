@@ -83,6 +83,10 @@ Only `confirmed` and `likely` are worth reporting. `observed` is a lead.
 | Module | Question it answers | Ceiling |
 |---|---|---|
 | `poc.cms` | is a known CMS behind the target? | observed |
+| `poc.wp_users` | does the REST API name accounts? | confirmed |
+| `poc.wp_exposure` | are backups, logs or listings served? | confirmed |
+| `poc.wp_register` | is self sign-up open? | likely |
+| `poc.wp_xmlrpc` | does xmlrpc.php answer? | observed |
 | `poc.exposure` | are `.git`, `.env`, dumps or backups served? | confirmed |
 | `poc.headers` | are security headers and banner hygiene missing? | confirmed |
 | `poc.cors` | is a foreign origin reflected with credentials? | confirmed |
@@ -128,6 +132,23 @@ The version is a hint, not a patch level: security plugins mask it, distros
 backport without changing it, and readme files go stale. Matching versions to
 CVEs is a later step, and such a table would have to print the date it was last
 updated.
+
+## WordPress modules
+
+Four modules read `_cms` and stay silent unless the fingerprint said WordPress
+with a score of at least two. They add at most seven requests between them.
+
+| Module | Request | Claim |
+|---|---|---|
+| `poc.wp_users` | `GET /wp-json/wp/v2/users` | author slugs, `confirmed` |
+| `poc.wp_exposure` | four fixed paths | backup, log, listing, readme |
+| `poc.wp_register` | `GET /wp-login.php?action=register` | self sign-up, `likely` |
+| `poc.wp_xmlrpc` | `GET /xmlrpc.php` | endpoint live, `observed` |
+
+Registration is judged on the form action, not the word "register", because
+closed sites still say the word in their footer. XML-RPC is judged on the fixed
+banner and stays `observed`: reachability does not prove which methods are
+allowed, and no POST is sent.
 
 ## Exit codes
 
