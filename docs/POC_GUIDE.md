@@ -32,3 +32,167 @@ staging.example.com
 *.example.com/api/*
 !example.com/logout
 re:^api\.example\.com/v[12]/
+```
+
+One rule per line. A bare line is an allow rule. A leading `!` denies, and a
+line starting with `re:` is a regular expression. The file is authoritative:
+once `--scope` is given, nothing outside the listed rules is requested, not
+even the target host itself.
+
+## Running
+
+```console
+$ python tests/fixtures/poc_server.py
+fixture listening on http://127.0.0.1:<port>/
+
+$ python main.py --poc http://127.0.0.1:<port>/ --profile safe --scope scope.txt
+```
+
+`--poc` takes the base URL only. Everything else is optional and defaults to
+the profile. Useful limits when a target is fragile:
+
+| Flag | Effect |
+|---|---|
+| `--max-requests N` | hard budget for the whole run |
+| `--max-pages N` | crawl ceiling |
+| `--rate N` | requests per second |
+| `--http-timeout S` | per-request timeout |
+| `--no-crawl` | test the target URL and mapped routes only |
+| `--poc-only a,b` | restrict the run to the listed module ids |
+| `--list-poc` | print module ids and versions, then exit |
+
+## Statuses
+
+| Status | Meaning |
+|---|---|
+| `confirmed` | the response proves the behaviour; safe to file |
+| `likely` | strong signal, one more step would settle it |
+| `observed` | the surface exists, no proof of impact |
+| `info` | context only |
+
+Only `confirmed` and `likely` are worth reporting. `observed` is a lead.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | run finished, no module errors |
+| `1` | at least one module raised an error |
+| `2` | setup failed: bad flag, unreadable scope, broken state file |
+| `3` | `--fail-on` gate tripped |
+
+## Reports and artifacts
+
+Every run writes into `poc_out/<host>-<epoch>/`:
+
+- `poc-report.md` always
+- one file per payload, referenced from the finding as an artifact
+- optional exports: `--poc-json`, `--poc-html`, `--poc-sarif`
+
+`--poc-html` is a self-contained file for humans. `--poc-sarif` is SARIF 2.1.0
+for code scanning.
+
+## CI gate
+
+```console
+$ python main.py --poc https://staging.example.com/ --profile normal \
+    --scope scope.txt --fail-on high --poc-sarif poc.sarif
+$ echo $?
+3
+```
+
+The gate only trips on `confirmed` findings at or above the named severity.
+`--fail-on none` never trips. Windows equivalent:
+
+```bat
+python main.py --poc %TARGET% --fail-on high --poc-sarif poc.sarif
+if errorlevel 3 goto blocked
+```
+
+GitHub Actions:
+
+```yaml
+- run: python main.py --poc ${{ vars.TARGET }} --fail-on high --poc-sarif poc.sarif
+- uses: github/codeql-action/upload-sarif@v3
+  if: always()
+  with:
+    sarif_file: poc.sarif
+```
+
+## Login
+
+```console
+$ python main.py --poc https://staging.example.com/ \
+    --login-url https://staging.example.com/login \
+    --login-field user={user} --login-field pass={pass} \
+    --as-a alice:secret --login-ok "Sign out"
+```
+
+`{user}` and `{pass}` are filled from `--as-a`. `--login-json` sends the form
+as JSON instead of urlencoded. `--login-ok` and `--login-fail` are texts that
+prove success or failure; without them the module decides from the cookie jar
+and the final URL.
+
+A failed login aborts the run with code 2 unless `--no-require-login` is set.
+
+## Two accounts and IDOR
+
+```console
+$ python main.py --poc https://staging.example.com/ \
+    --login-url https://staging.example.com/login \
+    --as-a alice:secret --as-b bob:secret --idor-limit 30
+```
+
+Account B runs in a second client with its own cookie jar. The `idor` module
+replays A's object URLs with B and reports a `confirmed` finding when B gets a
+2xx body that is not the login page. `--idor-limit` caps how many resources are
+compared.
+
+## Out-of-band listener
+
+```console
+$ python main.py --poc https://staging.example.com/ --oob \
+    --oob-advertise 203.0.113.10 --oob-port 8899
+```
+
+The listener answers on `/_hits?token=` and starts a thread that waits up to
+`--oob-timeout` seconds for a callback. Any hit promotes a blind finding to
+`confirmed`. Use `--oob-advertise` whenever the target cannot reach
+`127.0.0.1`. `--collab` points at an external collector instead and implies OOB.
+
+The listener is local only. Open the port in your firewall if the target sits
+on another machine.
+
+## Resume and cache
+
+```console
+$ python main.py --poc https://staging.example.com/ --resume run.json
+```
+
+Completed modules are skipped, their responses are reused for `--cache-ttl`
+seconds (default 300). `--no-cache` ignores the cache, `--force` accepts a
+state file recorded against a different target. State is written atomically
+after every module, so an interrupted run is resumable.
+
+## From a scan report
+
+```console
+$ python main.py --poc https://staging.example.com/ \
+    --from-scan report.json --map-root ./src
+```
+
+Static findings are mapped to live URLs: the route enclosing the flagged line
+plus its parameter. `--map-limit` caps the result (default 200). Scripts with
+no route annotation (PHP, ASP, JSP) use their own path as the route. Pass
+`--map-root` when the report's target directory no longer exists.
+
+## GUI
+
+The PoC tab mirrors the flags above and adds a Requests pane:
+
+- the Requests pane lists every exchange; selecting one shows headers and body
+- `Replay` refetches the selected finding or request with a fresh single-request
+  client, so a payload can be tuned without rerunning a module
+- `Open artifacts` and `Export JSON` act on the finished run
+- stored bodies are trimmed to 8 KB and the pane keeps the newest 1500 rows,
+  so a long crawl stays responsive
