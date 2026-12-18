@@ -6,9 +6,14 @@ Usage
     python main.py                     # launch the GUI
     python main.py --scan PATH         # headless scan, print summary
     python main.py --scan PATH --html out.html
+    python main.py --scan PATH --show-evidence
     python main.py --poc URL           # active PoC verification
     python main.py --list-plugins      # show discovered modules
     python main.py --self-test         # verify the install works
+
+``--show-evidence`` prints the evidence, the attack method and the patch for
+each finding. Without it the console output stays a one-line-per-finding
+summary.
 """
 
 from __future__ import annotations
@@ -28,11 +33,22 @@ from core.registry import PluginRegistry  # noqa: E402
 from reports.exporters import (export_html, export_json, export_markdown,  # noqa: E402
                                export_sarif)
 
+INDENT = " " * 12
+
 
 def build_registry() -> PluginRegistry:
     reg = PluginRegistry(BASE / "plugins")
     reg.discover()
     return reg
+
+
+def _block(label: str, text: str, limit: int = 40) -> None:
+    """Print an indented labelled block, capped by lines."""
+    if not text:
+        return
+    print(f"{INDENT}-- {label} --")
+    for line in text.strip().splitlines()[:limit]:
+        print(INDENT + line)
 
 
 # --------------------------------------------------------------------------- #
@@ -77,10 +93,15 @@ def cmd_scan(reg: PluginRegistry, args) -> int:
 
     for f in report.sorted_findings()[:args.show]:
         print(f"\n[{f.severity.value.upper():<8}] {f.title}")
-        print(f"            {f.location()}")
-        if f.evidence and args.show_evidence:
+        print(f"{INDENT}{f.location()}")
+        if not args.show_evidence:
+            continue
+        if f.evidence:
             for line in f.evidence.strip().splitlines()[:6]:
-                print("            " + line)
+                print(INDENT + line)
+        extra = f.extra if isinstance(f.extra, dict) else {}
+        _block("cara serang", extra.get("attack") or "")
+        _block("perbaikan", extra.get("patch") or "")
 
     if args.html:
         export_html(report, args.html); print(f"\nHTML   -> {args.html}")
@@ -159,7 +180,8 @@ def main(argv=None) -> int:
     parser.add_argument("--sarif", metavar="FILE", help="write a SARIF 2.1.0 report")
     parser.add_argument("--show", type=int, default=40,
                         help="how many findings to print (default 40)")
-    parser.add_argument("--show-evidence", action="store_true")
+    parser.add_argument("--show-evidence", action="store_true",
+                        help="print the evidence, the attack method and the patch")
     parser.add_argument("--list-plugins", action="store_true", help="list modules and exit")
     parser.add_argument("--self-test", action="store_true",
                         help="scan the bundled vulnerable fixture and verify detection")
