@@ -10,6 +10,11 @@ places static analysis already suspects instead of crawling blindly.
 Nothing here sends a request. Mapping is pure file work and fails soft: an
 unreadable file, a missing route or a finding without a parameter simply
 produces fewer endpoints.
+
+When a finding sits in a script that carries no route annotation at all
+(plain PHP, ASP, JSP and friends) the file path itself is the route, so the
+relative path is used instead. That fallback never fires when an annotation
+is present.
 """
 
 from __future__ import annotations
@@ -50,11 +55,27 @@ PATH_PARAM = re.compile(r"<(?:\w+:)?(\w+)>|:(\w+)|\{(\w+)\}")
 SAFE_PARAM = re.compile(r"[^A-Za-z0-9_\-]+")
 ROUTE_SEARCH_UP = 250
 
+# Extensions the web server executes directly, so the file path is a route.
+WEB_EXTENSIONS = {
+    ".php", ".php3", ".php4", ".php5", ".php7", ".phtml", ".phar",
+    ".asp", ".aspx", ".ashx", ".asmx",
+    ".jsp", ".jspx", ".do", ".action",
+    ".cgi", ".pl", ".cfm", ".cfml",
+    ".html", ".htm", ".shtml",
+}
+
+# Document-root directories that never appear in the public URL.
+WEB_ROOT_SEGMENTS = {
+    "public", "public_html", "www", "wwwroot", "htdocs",
+    "web", "html", "site", "dist", "build", "static", "assets",
+}
+
 
 @dataclass
 class MapStats:
     findings: int = 0
     mapped: int = 0
+    derived: int = 0
     skipped_no_file: int = 0
     skipped_no_route: int = 0
     skipped_no_param: int = 0
@@ -130,6 +151,25 @@ def _route_at(lines: Sequence[str], index: int) -> Optional[Tuple[str, int]]:
             if match:
                 return match.group(1), pos + 1
     return None
+
+
+def _derive_route(root: Path, file: str) -> Optional[str]:
+    """Use the file path itself as the route for server-executed scripts."""
+    candidate = Path(file)
+    if not candidate.is_absolute():
+        candidate = root / file
+    try:
+        rel = candidate.resolve().relative_to(root.resolve())
+    except (OSError, ValueError):
+        return None
+    if rel.suffix.lower() not in WEB_EXTENSIONS:
+        return None
+    parts = [part for part in rel.parts if part not in ("", ".")]
+    if not parts:
+        return None
+    while len(parts) > 1 and parts[0].lower() in WEB_ROOT_SEGMENTS:
+        parts.pop(0)
+    return "/" + "/".join(parts)
 
 
 def _params_around(lines: Sequence[str], index: int, radius: int = 3) -> List[str]:
@@ -212,9 +252,15 @@ def map_report(report_path: str | Path, base_url: str, *,
 
         located = _route_at(lines, index)
         if located is None:
-            stats.skipped_no_route += 1
-            continue
-        route, route_line = located
+            derived = _derive_route(root, file)
+            if derived is None:
+                stats.skipped_no_route += 1
+                continue
+            route = derived
+            route_line = index + 1
+            stats.derived += 1
+        else:
+            route, route_line = located
 
         path, path_params = _concretise(route)
         params = _params_around(lines, index) or path_params
