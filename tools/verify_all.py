@@ -26,6 +26,7 @@ COMPILE_TARGETS = [
     os.path.join(ROOT, "poc", "crawler.py"),
     os.path.join(ROOT, "poc", "auth.py"),
     os.path.join(ROOT, "poc", "login_form.py"),
+    os.path.join(ROOT, "poc", "wp_common.py"),
     os.path.join(ROOT, "poc", "oob.py"),
     os.path.join(ROOT, "poc", "routes.py"),
     os.path.join(ROOT, "poc", "spec.py"),
