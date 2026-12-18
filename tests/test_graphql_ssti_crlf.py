@@ -21,6 +21,11 @@ SCHEMA = {"data": {"__schema": {"types": [{"name": "User", "kind": "OBJECT"},
                                            {"name": "Post", "kind": "OBJECT"}]}}}
 
 
+def has_newline(value: str) -> bool:
+    """The client may send CRLF literally or still percent-encoded."""
+    return "\r\n" in value or "\n" in value or "%0d%0a" in value.lower()
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -49,7 +54,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._send(f"<html><body>value {rendered}</body></html>")
         if parts.path == "/red":
             value = query.get("next", "")
-            if "%0d%0a" in value:
+            if has_newline(value):
                 return self._send("moved", headers={"X-XHG": "injected"})
             return self._send("plain")
         return self._send("nope", 404)
