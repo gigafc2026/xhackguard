@@ -10,11 +10,23 @@ State discipline
 ----------------
 The HTTP client lives for exactly one run, is assigned before any module starts,
 guarded in _run_one and released in finally.
+
+Isolation
+---------
+Each module runs inside a narrowed request budget, so a greedy module cannot
+spend the run. A module that exceeds its cap ends with a budget note and the
+remaining modules still run.
+
+Soft-404 reference
+------------------
+One missing path is probed before the modules start; the signature lands in the
+config as ``_soft404`` for ``ctx.is_soft()``.
 """
 
 from __future__ import annotations
 
 import queue
+import secrets
 import threading
 import time
 import traceback
@@ -23,6 +35,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
+from core import response_sig
 from core.http_client import BudgetExceeded, HttpClient, HttpResult
 from core.poc_api import PocContext, PocFinding, PocPlugin, PocReport, PocResult
 from core.poc_util import Endpoint
@@ -36,6 +49,7 @@ from .state import RunState, StateError
 
 MODULE_TIMEOUT_FACTOR = 6
 MODULE_TIMEOUT_FLOOR = 30.0
+MODULE_BUDGET_FLOOR = 30
 
 
 @dataclass
@@ -54,6 +68,9 @@ class PocOptions:
     max_requests: Optional[int] = None
     max_pages: Optional[int] = None
     max_params_per_module: Optional[int] = None
+    module_budget: Optional[int] = None
+    retries: int = 2
+    soft404: bool = True
     verify_tls: bool = True
     follow_redirects: Optional[bool] = None
     allow_state_changing: Optional[bool] = None
@@ -144,6 +161,29 @@ class PocEngine:
         log(f"{len(endpoints)} endpoint(s) collected")
         return endpoints
 
+    def _probe_soft404(self, options: PocOptions, http: HttpClient,
+                       scope: Scope, log: Callable[[str], None],
+                       config: Dict[str, object]) -> None:
+        if not options.soft404:
+            return
+        parts = urlsplit(options.url)
+        base = f"{parts.scheme}://{parts.netloc}{parts.path.rstrip('/')}"
+        url = f"{base}/xhackguard-nope-{secrets.token_hex(4)}"
+        if not scope.allows(url):
+            log("soft-404 reference skipped: probe path out of scope")
+            return
+        try:
+            result = http.get(url)
+        except BudgetExceeded:
+            log("soft-404 reference skipped: budget exhausted")
+            return
+        if result.blocked or result.error:
+            log("soft-404 reference unavailable: " + (result.error or "blocked"))
+            return
+        soft = response_sig.Soft404.from_result(result)
+        config["_soft404"] = soft
+        log(f"soft-404 reference: {soft.describe()}")
+
     def _login(self, options: PocOptions, http: HttpClient, scope: Scope,
                log: Callable[[str], None],
                config: Dict[str, object]) -> Tuple[bool, Optional[HttpClient], str]:
@@ -175,6 +215,7 @@ class PocEngine:
             max_requests=min(120, (options.max_requests or 400) // 3),
             headers=options.headers,
             scope=scope,
+            retries=options.retries,
         )
         result_b = auth.login(session_b, spec, user_b, pass_b)
         log(f"login B: {'ok' if result_b.ok else result_b.reason}")
@@ -239,11 +280,13 @@ class PocEngine:
             scope=scope,
             state=state,
             cache_ttl=options.cache_ttl,
+            retries=options.retries,
         )
         self._client = http
 
         config: Dict[str, object] = {
             "_endpoints": [],
+            "_soft404": None,
             "base": options.url,
             "collab": options.collab,
             "jwt": options.jwt,
@@ -266,6 +309,8 @@ class PocEngine:
             if options.from_scan:
                 log(f"Target map: {options.from_scan}")
                 report.scan_report = options.from_scan
+
+            self._probe_soft404(options, http, scope, log, config)
 
             if options.oob_enabled or options.oob_poll:
                 try:
@@ -315,13 +360,14 @@ class PocEngine:
                 plugins = [p for p in plugins if not state.is_done(p.id)]
             log(f"Running {len(plugins)} PoC module(s)")
 
+            per_module = self._module_budget(options, http, len(plugins))
             for plugin in plugins:
                 if self._cancel.is_set():
                     log("cancelled")
                     break
                 log(f"-> {plugin.name}")
                 result = self._run_one(plugin, options, config, log,
-                                       on_finding, on_exchange)
+                                       on_finding, on_exchange, per_module)
                 report.results.append(result)
                 if state is not None and result.ok:
                     state.mark_done(plugin.id, result.findings, result.requests)
@@ -343,6 +389,7 @@ class PocEngine:
             report.requests = http.count
             report.blocked = http.blocked
             report.cached = http.cached
+            report.retried = http.retried
             report.finished_at = time.time()
             self._running = False
             try:
@@ -364,10 +411,19 @@ class PocEngine:
             report_writer.write_index(report, Path(report.artifacts_dir))
         return report
 
+    @staticmethod
+    def _module_budget(options: PocOptions, http: HttpClient,
+                       module_count: int) -> int:
+        if options.module_budget:
+            return max(1, int(options.module_budget))
+        share = (http.max_requests * 2) // max(1, module_count)
+        return max(MODULE_BUDGET_FLOOR, share)
+
     def _run_one(self, plugin: PocPlugin, options: PocOptions,
                  config: Dict[str, object], log: Callable[[str], None],
                  on_finding: Optional[Callable[[PocFinding], None]],
-                 on_exchange: Optional[Callable[[HttpResult], None]]) -> PocResult:
+                 on_exchange: Optional[Callable[[HttpResult], None]],
+                 budget: int) -> PocResult:
         client = self.client
 
         result = PocResult(plugin_id=plugin.id, plugin_name=plugin.name)
@@ -396,12 +452,13 @@ class PocEngine:
                     pass
 
         thread = threading.Thread(target=worker, name=f"poc-{plugin.id}", daemon=True)
-        thread.start()
         limit = (options.timeout or 10.0) * MODULE_TIMEOUT_FACTOR + MODULE_TIMEOUT_FLOOR
-        try:
-            status, elapsed, note = box.get(timeout=limit)
-        except queue.Empty:
-            status, elapsed, note = "error", 0.0, f"module exceeded {limit:.0f}s"
+        with client.budget_scope(budget):
+            thread.start()
+            try:
+                status, elapsed, note = box.get(timeout=limit)
+            except queue.Empty:
+                status, elapsed, note = "error", 0.0, f"module exceeded {limit:.0f}s"
 
         findings = ctx.findings()
         self._attach_leftover_artifacts(ctx, findings)
