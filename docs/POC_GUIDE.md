@@ -82,6 +82,7 @@ Only `confirmed` and `likely` are worth reporting. `observed` is a lead.
 
 | Module | Question it answers | Ceiling |
 |---|---|---|
+| `poc.cms` | is a known CMS behind the target? | observed |
 | `poc.exposure` | are `.git`, `.env`, dumps or backups served? | confirmed |
 | `poc.headers` | are security headers and banner hygiene missing? | confirmed |
 | `poc.cors` | is a foreign origin reflected with credentials? | confirmed |
@@ -109,6 +110,24 @@ Only `confirmed` and `likely` are worth reporting. `observed` is a lead.
 
 The ceiling is what the module can reach on its own; a `likely` module needs
 your judgement or a second step before it belongs in a ticket.
+
+## CMS fingerprint
+
+`poc.cms` runs before everything else and costs at most six requests: the target
+page, then at most five signals (`wp-login.php`, `wp-json/`, `readme.html`,
+Joomla's manifest, Drupal's `CHANGELOG.txt`, `user/login`). Two points are
+needed before anything is written, so one coincidental marker does not redirect
+the run, and a version banner alone is not enough.
+
+It never claims a weakness. It records the platform, the version if one is
+exposed, and the paths worth trying in `_cms` and `_cms_paths` for later modules
+to read, then emits one `info` / `observed` finding so the report shows what the
+rest of the run was aimed at.
+
+The version is a hint, not a patch level: security plugins mask it, distros
+backport without changing it, and readme files go stale. Matching versions to
+CVEs is a later step, and such a table would have to print the date it was last
+updated.
 
 ## Exit codes
 
