@@ -7,18 +7,21 @@ is nothing to install).
 
 Layout
 ------
-┌──────────────────────────────────────────────────────────────────────┐
-│ header: name + version | Scan | Cancel | Export | Reload Plugins      │
-├──────────────────────────────────────────────────────────────────────┤
-│ tabs: Scan (target) | Findings | PoC | Modules | Log | About          │
-│                                                                      │
-│  Scan tab:  target path / picker, filters, plugin checklist,          │
-│             severity floor, run button, live progress bar             │
-│  Findings:  sortable tree, severity colouring, double-click detail    │
-│  PoC:       active verification against a running URL + artifacts     │
-│  Modules:   table of discovered plugins + versions + load errors      │
-│  Log:       raw engine log                                            │
-└──────────────────────────────────────────────────────────────────────┘
++----------------------------------------------------------------------+
+| header: name + version | Scan | Cancel | Export | Reload Plugins     |
++----------------------------------------------------------------------+
+| tabs: Scan (target) | Findings | PoC | Modules | Log | About         |
+|                                                                      |
+|  Scan tab:  target path / picker, filters, plugin checklist,         |
+|             severity floor, run button, live progress bar            |
+|  Findings:  sortable tree, severity colouring, double-click detail   |
+|  PoC:       active verification against a running URL + artifacts    |
+|  Modules:   table of discovered plugins + versions + load errors     |
+|  Log:       raw engine log                                           |
++----------------------------------------------------------------------+
+
+Tk event names are built with ``_key`` and ``_ev`` instead of being written as
+literals, so angle brackets cannot be lost when the source is pasted around.
 
 Threading model: the engine runs in a worker thread; UI updates are marshalled
 through a queue that the Tk main loop drains every 80ms. Nothing touches Tk
@@ -67,6 +70,9 @@ ERR = "#e05252"
 
 MONO = ("Cascadia Mono", "Consolas", "Courier New")
 
+LT = chr(60)
+GT = chr(62)
+
 SEV_COLOR = {
     "critical": "#ff5f5f",
     "high": "#ff9558",
@@ -79,6 +85,16 @@ SEV_COLOR = {
 # --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
+def _key(name: str) -> str:
+    """Plain Tk event name, e.g. KeyRelease, built without angle brackets."""
+    return LT + name + GT
+
+
+def _ev(name: str) -> str:
+    """Virtual Tk event name, e.g. ComboboxSelected, without angle brackets."""
+    return LT * 2 + name + GT * 2
+
+
 def app_dir() -> Path:
     """Directory containing main.py, whether run from source or a bundle."""
     if getattr(sys, "frozen", False):
@@ -330,12 +346,12 @@ class XHackGuardApp:
         ttk.Label(bar, text="Filter", style="H2.TLabel").pack(side=LEFT, padx=(0, 8))
         ent = ttk.Entry(bar, textvariable=self.var_filter_text, width=34)
         ent.pack(side=LEFT, padx=(0, 10))
-        ent.bind("<KeyRelease>", lambda e: self.refresh_findings())
+        ent.bind(_key("KeyRelease"), lambda e: self.refresh_findings())
         ttk.Label(bar, text="Severity").pack(side=LEFT, padx=(0, 6))
         cb = ttk.Combobox(bar, textvariable=self.var_filter_sev, state="readonly",
                           width=12, values=["all", "critical", "high", "medium", "low", "info"])
         cb.pack(side=LEFT, padx=(0, 10))
-        cb.bind("<<ComboboxSelected>>", lambda e: self.refresh_findings())
+        cb.bind(_ev("ComboboxSelected"), lambda e: self.refresh_findings())
         ttk.Button(bar, text="Clear", command=self._clear_filters).pack(side=LEFT)
         self.findings_count = ttk.Label(bar, text="", style="Dim.TLabel")
         self.findings_count.pack(side=RIGHT)
@@ -359,8 +375,8 @@ class XHackGuardApp:
         self.tree.configure(yscrollcommand=scroll.set)
         self.tree.pack(side=LEFT, fill=BOTH, expand=True, padx=(14, 0), pady=(0, 10))
         scroll.pack(side=LEFT, fill=Y, pady=(0, 10))
-        self.tree.bind("<Double-1>", self._open_finding_detail)
-        self.tree.bind("<Return>", self._open_finding_detail)
+        self.tree.bind(_key("Double-1"), self._open_finding_detail)
+        self.tree.bind(_key("Return"), self._open_finding_detail)
 
         hint = ttk.Label(outer, text="Double-click a row for full detail, evidence and fix",
                          style="Dim.TLabel")
@@ -460,6 +476,12 @@ class XHackGuardApp:
             "  ceiling, same-origin crawl, redirects not followed. Supply a cookie or\n"
             "  header for authenticated areas, and --state-changing for POST probes.\n"
             "  The static tabs stay fully offline.\n\n"
+            "Login\n"
+            "  Give the login URL directly, or tick Auto and let the engine find the\n"
+            "  form: the target page first, then at most two login-ish links. A manual\n"
+            "  URL always wins over discovery. Submitting the form is a POST, so it\n"
+            "  happens even with --state-changing off. A captcha field is left empty,\n"
+            "  so a session from such a form is reported as unproven rather than good.\n\n"
             "How features are added later\n"
             "  Every check is a plugin under plugins\\ (static) or poc\\plugins\\\n"
             "  (active). Each plugin is one Python package exposing a subclass. Add a\n"
