@@ -6,6 +6,10 @@ the selected finding's URL so a payload can be tuned without rerunning a module.
 
 The action row is packed from the bottom first, so it stays visible when the
 window is short and the trees shrink instead.
+
+Stored exchanges are trimmed to 8 KB of body and the request list keeps only
+the newest 1500 rows, so a long crawl cannot grow the tab without bound. The
+size column still reports the real body length.
 """
 
 from __future__ import annotations
@@ -19,6 +23,7 @@ from tkinter import filedialog, messagebox, ttk
 
 import tkinter as tk
 
+from core.display_trim import trim_result
 from core.http_client import HttpClient
 from core.scope import Scope, ScopeError
 from poc import profiles
@@ -30,6 +35,8 @@ from poc import report as report_writer
 BG = "#151a21"
 FG = "#e3e9f0"
 FG_DIM = "#93a1b0"
+
+MAX_EXCHANGES = 1500
 
 SEV_COLOR = {
     "critical": "#ff5c7a",
@@ -443,6 +450,8 @@ class PocTab(ttk.Frame):
                 self.detail.insert("end", label + "\n" + value + "\n\n")
 
     def _add_exchange(self, result):
+        size = len(result.body)
+        result = trim_result(result)
         tag = ""
         if result.blocked:
             tag = "blocked"
@@ -453,8 +462,14 @@ class PocTab(ttk.Frame):
         iid = self.req_tree.insert(
             "", "end", tags=(tag,) if tag else (),
             values=(label, result.method, result.url,
-                    str(len(result.body)), f"{result.elapsed * 1000:.0f}"))
+                    str(size), f"{result.elapsed * 1000:.0f}"))
         self._exchanges[iid] = result
+        while len(self._exchanges) > MAX_EXCHANGES:
+            oldest = self.req_tree.get_children()[0]
+            if oldest == iid:
+                break
+            self._exchanges.pop(oldest, None)
+            self.req_tree.delete(oldest)
         self.req_tree.see(iid)
 
     def _show_exchange(self, _event=None):
