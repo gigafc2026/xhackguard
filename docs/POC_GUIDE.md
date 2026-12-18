@@ -148,6 +148,12 @@ closed sites still say the word in their footer. XML-RPC is judged on the fixed
 banner and stays `observed`: reachability does not prove which methods are
 allowed, and no POST is sent.
 
+The gate lives in `poc/wp_common.py`. When the fingerprint ran, the platform and
+its score decide. When it did not - because `--poc-only` filtered `poc.cms` out -
+a module still runs if it was named on the command line. Naming a module never
+overrides a fingerprint that said something else, so `--poc-only poc.wp_users`
+against a Joomla site still makes no requests.
+
 ### The version table
 
 `data/wp_versions.json` ships with the repo, so no network call is made. Each
