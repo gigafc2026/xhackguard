@@ -9,6 +9,11 @@ Baseline discipline
 ``--baseline`` suppresses findings already accepted, so the gate only fires on
 something new. ``--write-baseline`` merges the current run into a baseline file,
 which is meant to be committed and reviewed.
+
+Target sources
+--------------
+``--from-spec`` reads an OpenAPI/Swagger JSON document and prefers it over
+``--from-scan``; both are filtered by the scope before anything is requested.
 """
 
 from __future__ import annotations
@@ -50,6 +55,10 @@ def add_arguments(parser) -> None:
                        help="cache lifetime in seconds (default 300)")
     group.add_argument("--force", action="store_true",
                        help="reuse a state file recorded for another target")
+    group.add_argument("--from-spec", metavar="FILE",
+                       help="map routes from an OpenAPI/Swagger JSON document")
+    group.add_argument("--spec-limit", type=int, default=200,
+                       help="maximum routes taken from the spec (default 200)")
     group.add_argument("--from-scan", metavar="FILE",
                        help="map static findings from a JSON scan report to URLs")
     group.add_argument("--map-root", metavar="DIR",
@@ -167,6 +176,10 @@ def cmd_poc(args) -> int:
         print(f"scope error: {exc}", file=sys.stderr)
         return 2
 
+    if args.from_spec and not Path(args.from_spec).is_file():
+        print(f"spec not found: {args.from_spec}", file=sys.stderr)
+        return 2
+
     known = set()
     if args.baseline:
         try:
@@ -197,6 +210,8 @@ def cmd_poc(args) -> int:
         state=state,
         force=args.force,
         cache_ttl=args.cache_ttl,
+        from_spec=args.from_spec,
+        spec_limit=args.spec_limit,
         from_scan=args.from_scan,
         map_root=args.map_root,
         map_limit=args.map_limit,
@@ -248,7 +263,7 @@ def cmd_poc(args) -> int:
     if report.retried:
         print(f"Retries: {report.retried}")
     if report.mapped:
-        print(f"Mapped from static report: {report.mapped}")
+        print(f"Mapped: {report.mapped}")
     if report.cached:
         print(f"Cached responses reused: {report.cached}")
     if report.blocked:
