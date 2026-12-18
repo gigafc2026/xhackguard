@@ -10,6 +10,13 @@ Target and credentials
 ``--creds`` fills login URL, fields, account A and cookie from a store keyed by
 host, but never overrides a flag you passed yourself.
 
+Login
+-----
+Either name the form with ``--login-url`` or let ``--auto-login`` look for it on
+the target, bounded to three pages. A manual URL always wins over discovery. The
+form is never submitted without an account, so ``--auto-login`` insists on
+``--as-a`` (or a store entry that carries one).
+
 Baseline discipline
 -------------------
 ``--baseline`` suppresses findings already accepted, so the gate only fires on
@@ -116,6 +123,8 @@ def add_arguments(parser) -> None:
     group.add_argument("--login-ok", default="", help="text proving a successful login")
     group.add_argument("--login-fail", default="", help="text proving a failed login")
     group.add_argument("--login-json", action="store_true", help="send the login as JSON")
+    group.add_argument("--auto-login", action="store_true",
+                       help="find the login form on the target instead of --login-url")
     group.add_argument("--as-a", metavar="USER:PASS", help="account A")
     group.add_argument("--as-b", metavar="USER:PASS", help="second account for IDOR")
     group.add_argument("--no-require-login", action="store_true",
@@ -135,10 +144,14 @@ def _headers(values) -> dict:
 
 
 def _validate_login(args) -> str:
-    if args.login_field and not args.login_url:
-        return "--login-field needs --login-url"
-    if (args.as_a or args.as_b) and not args.login_url:
-        return "--as-a/--as-b need --login-url"
+    if args.login_field and not (args.login_url or args.auto_login):
+        return "--login-field needs --login-url or --auto-login"
+    if (args.as_a or args.as_b) and not (args.login_url or args.auto_login):
+        return "--as-a/--as-b need --login-url or --auto-login"
+    if args.auto_login and not args.as_a:
+        return "--auto-login needs --as-a (or a credential store with a user)"
+    if args.auto_login and args.login_json:
+        return "--login-json is ignored with --auto-login (a discovered form is urlencoded)"
     if args.as_b and not args.as_a:
         return "--as-b needs --as-a"
     for raw in (args.as_a, args.as_b):
@@ -298,6 +311,7 @@ def cmd_poc(args) -> int:
         login_ok=args.login_ok,
         login_fail=args.login_fail,
         login_json=args.login_json,
+        auto_login=args.auto_login,
         account_a=args.as_a or "",
         account_b=args.as_b or "",
         require_login=not args.no_require_login,
@@ -324,6 +338,8 @@ def cmd_poc(args) -> int:
         print(f"Cached responses reused: {report.cached}")
     if report.blocked:
         print(f"Blocked by scope: {report.blocked}")
+    if report.login_source:
+        print(f"Login source: {report.login_source}")
     if report.login:
         print(f"Login A: {report.login}")
     if report.login_b:
