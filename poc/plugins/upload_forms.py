@@ -8,10 +8,10 @@ from core.poc_util import slug
 
 
 class UploadForms(PocPlugin):
-    id = "poc.upload"
+    id = "poc.upload_forms"
     name = "Upload forms"
     description = "Finds multipart forms and emits an upload curl."
-    version = "1.0.0"
+    version = "1.0.1"
     order = 120
     needs = ("forms",)
 
@@ -27,7 +27,7 @@ class UploadForms(PocPlugin):
             ctx.emit(
                 title="File upload endpoint",
                 severity=Severity.INFO, status=Status.OBSERVED, confidence="high",
-                category="poc.upload", url=endpoint.url, method="POST",
+                category="poc.upload_forms", url=endpoint.url, method="POST",
                 evidence=f"field: {field}, enctype: {endpoint.enctype}",
                 description="A multipart upload form is reachable without login.",
                 impact="If extension and content are unchecked, a PHP/JSP shell "
