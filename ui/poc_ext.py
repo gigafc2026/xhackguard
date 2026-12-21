@@ -1,0 +1,206 @@
+"""Ekstensi tab PoC: PIN, captcha, dan daftar cakupan.
+
+Dipasang lewat pewarisan supaya poc_tab.py tidak perlu disisipi di tengah
+metode. Setiap metode di sini memanggil super() milik aslinya, jadi perilaku
+lama tetap utuh dan yang ditambahkan hanya mengapitnya.
+
+Kolom PIN baru bisa dipakai setelah _build asli selesai, karena itu _build
+ditimpa dan super() dipanggil lebih dulu. Dialog captcha muncul dari _drain,
+yang sudah berjalan di thread utama lewat after(), sementara thread pekerja
+menunggu sebuah Event.
+"""
+
+from __future__ import annotations
+
+import threading
+import tkinter as tk
+from pathlib import Path
+from tkinter import ttk
+
+from poc import auth, crawler
+
+LT = chr(60)
+GT = chr(62)
+
+
+def _ev(name: str) -> str:
+    return LT * 2 + name + GT * 2
+
+
+class PocExt:
+    def __init__(self, *args, **kwargs):
+        self._pending_captcha = None
+        self._captcha_open = False
+        self._captcha_answer = ""
+        self._captcha_event = threading.Event()
+        super().__init__(*args, **kwargs)
+
+    # -- kolom ----------------------------------------------------------- #
+
+    def _build(self):
+        super()._build()
+
+        pinrow = self._row(self)
+        ttk.Label(pinrow, text="PIN A").pack(side="left")
+        self.var_pin = tk.StringVar()
+        ttk.Entry(pinrow, textvariable=self.var_pin, width=10).pack(
+            side="left", padx=(2, 10))
+        ttk.Label(pinrow, text="PIN B").pack(side="left")
+        self.var_pin_b = tk.StringVar()
+        ttk.Entry(pinrow, textvariable=self.var_pin_b, width=10).pack(
+            side="left", padx=(2, 14))
+
+        self.var_headed = tk.BooleanVar(value=True)
+        ttk.Checkbutton(pinrow, text="Tampilkan browser",
+                        variable=self.var_headed).pack(side="left", padx=(0, 14))
+        self.var_coverage = tk.BooleanVar(value=True)
+        ttk.Checkbutton(pinrow, text="Daftar cakupan",
+                        variable=self.var_coverage).pack(side="left")
+
+    # -- captcha --------------------------------------------------------- #
+
+    def _ask_captcha(self, image_url: str, blob: bytes) -> str:
+        """Dipanggil dari thread pekerja; dialognya tampil di thread utama."""
+        self._captcha_answer = ""
+        self._captcha_event = threading.Event()
+        self._pending_captcha = (image_url, blob)
+        if not self._captcha_event.wait(180):
+            return ""
+        return self._captcha_answer
+
+    def _captcha_dialog(self, payload) -> None:
+        image_url, blob = payload
+        folder = getattr(self, "artifacts_dir", None) or Path("poc_out")
+        path = None
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / "captcha.png"
+            path.write_bytes(blob)
+        except OSError:
+            path = None
+
+        top = tk.Toplevel(self)
+        top.title("Captcha")
+        top.transient(self.winfo_toplevel())
+        top.resizable(False, False)
+
+        photo = None
+        if path is not None:
+            try:
+                photo = tk.PhotoImage(file=str(path))
+            except Exception:
+                photo = None
+        if photo is not None:
+            label = ttk.Label(top, image=photo)
+            label.image = photo
+            label.pack(padx=10, pady=8)
+        else:
+            ttk.Label(top, text=image_url, wraplength=320).pack(padx=10, pady=8)
+
+        entry = ttk.Entry(top, width=18)
+        entry.pack(padx=10, pady=(0, 8))
+        entry.focus_set()
+
+        def send(_event=None):
+            self._captcha_answer = entry.get().strip()
+            self._captcha_open = False
+            self._captcha_event.set()
+            top.destroy()
+
+        def skip():
+            self._captcha_answer = ""
+            self._captcha_open = False
+            self._captcha_event.set()
+            top.destroy()
+
+        buttons = ttk.Frame(top)
+        buttons.pack(padx=10, pady=(0, 10))
+        ttk.Button(buttons, text="Kirim", command=send).pack(side="left", padx=4)
+        ttk.Button(buttons, text="Lewati", command=skip).pack(side="left")
+        entry.bind(_ev("Return"), send)
+        top.protocol("WM_DELETE_WINDOW", skip)
+
+    def _drain(self):
+        pending = self._pending_captcha
+        if pending is not None and not self._captcha_open:
+            self._pending_captcha = None
+            self._captcha_open = True
+            self._captcha_dialog(pending)
+        super()._drain()
+
+    # -- jalankan -------------------------------------------------------- #
+
+    def _work(self, options):
+        pin = self.var_pin.get().strip()
+        if pin and not pin.isdigit():
+            self.queue.put(("log", "PIN A bukan angka, dikosongkan"))
+            pin = ""
+        pin_b = self.var_pin_b.get().strip()
+        if pin_b and not pin_b.isdigit():
+            self.queue.put(("log", "PIN B bukan angka, dikosongkan"))
+            pin_b = ""
+
+        auth.configure(pin=pin, pin_b=pin_b, ask=self._ask_captcha,
+                       headed=self.var_headed.get())
+        crawler.LEDGER.clear()
+        super()._work(options)
+
+    def _bootstrap(self, options):
+        """Sesi otomatis: lewati WAF, login, isi cookie. Tidak pernah fatal."""
+        try:
+            from poc import bootstrap
+        except Exception as exc:
+            self.queue.put(("log", "bootstrap tidak tersedia: " + str(exc)))
+            return
+        self.queue.put(("log", "menyiapkan sesi..."))
+        try:
+            session = bootstrap.prepare(
+                options.url, options.account_a,
+                pin=self.var_pin.get().strip(),
+                ask=self._ask_captcha,
+                headless=not self.var_headed.get())
+        except Exception as exc:
+            self.queue.put(("log", "bootstrap gagal: " + str(exc)))
+            return
+        if session.user_agent:
+            options.headers = {"User-Agent": session.user_agent}
+        if session.cookie:
+            options.cookie = session.cookie
+            self.queue.put(("log", "cookie siap: " + str(session.count)))
+        if session.logged_in:
+            options.auto_login = False
+            options.require_login = False
+            self.queue.put(("log", "login otomatis berhasil: " + session.note))
+        else:
+            options.require_login = False
+            self.queue.put(("log", "login otomatis gagal: " + session.note))
+
+    # -- hasil ----------------------------------------------------------- #
+
+    def _on_done(self, report):
+        super()._on_done(report)
+        if getattr(self, "var_coverage", None) is not None and self.var_coverage.get():
+            self._show_coverage()
+
+    def _show_coverage(self) -> None:
+        rows = list(crawler.LEDGER)
+        if not rows:
+            return
+        used = sum(1 for row in rows if row.get("status") == "pakai")
+        hosts = [row for row in rows if row.get("status") == "host"]
+        self.detail.insert("end", "=== cakupan ===\n")
+        self.detail.insert(
+            "end", str(used) + " dipakai, "
+            + str(len(rows) - used - len(hosts)) + " dilewati\n")
+        for row in hosts:
+            self.detail.insert("end", "+ host " + row.get("url", "") + "\n")
+        for row in rows:
+            if row.get("status") == "host":
+                continue
+            mark = "+" if row.get("status") == "pakai" else "-"
+            reason = row.get("reason") or ""
+            line = mark + " " + row.get("url", "")
+            if reason:
+                line += "  [" + reason + "]"
+            self.detail.insert("end", line + "\n")
+        self.detail.insert("end", "\n")
