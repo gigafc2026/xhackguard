@@ -134,6 +134,13 @@ class PocExt:
             self._dbg("PLACE " + str(exc))
             pinrow.pack(fill="x", pady=(0, 2))
 
+    def _place_row(self, row, before) -> None:
+        try:
+            row.pack(fill="x", pady=(0, 2), before=before)
+        except Exception as exc:
+            self._dbg("PLACE row " + str(exc))
+            row.pack(fill="x", pady=(0, 2))
+
     # -- captcha --------------------------------------------------------- #
 
     def _ask_captcha(self, image_url: str, blob: bytes) -> str:
