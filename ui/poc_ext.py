@@ -220,6 +220,7 @@ class PocExt:
     # -- jalankan -------------------------------------------------------- #
 
     def _work_ext(self, options):
+        print("WORK start", flush=True)
         pin = self.var_pin.get().strip()
         if pin and not pin.isdigit():
             self.queue.put(("log", "PIN A bukan angka, dikosongkan"))
