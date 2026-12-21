@@ -16,6 +16,7 @@ from the run configuration is used.
 from __future__ import annotations
 
 import re
+from pathlib import Path
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from core.poc_api import PocContext, PocPlugin, Status
@@ -105,6 +106,12 @@ def _artifact(ctx: PocContext, name: str, text: str) -> None:
                 return
             except Exception:
                 continue
+    try:
+        folder = Path("poc_out")
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text(text, "utf-8")
+    except OSError:
+        pass
 
 
 class SqliDump(PocPlugin):
