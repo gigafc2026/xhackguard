@@ -6,26 +6,32 @@ engine can never stop --poc from being recognised.
 
 Target and credentials
 ----------------------
-``--poc`` may be a bare host; the scheme is resolved before anything else runs.
-``--creds`` fills login URL, fields, account A and cookie from a store keyed by
+--poc may be a bare host; the scheme is resolved before anything else runs.
+--creds fills login URL, fields, account A and cookie from a store keyed by
 host, but never overrides a flag you passed yourself.
 
 Login
 -----
-Either name the form with ``--login-url`` or let ``--auto-login`` look for it on
-the target, bounded to three pages. A manual URL always wins over discovery. The
-form is never submitted without an account, so ``--auto-login`` insists on
-``--as-a`` (or a store entry that carries one).
+Either name the form with --login-url or let --auto-login look for it on the
+target, bounded to three pages. A manual URL always wins over discovery. The
+form is never submitted without an account, so --auto-login insists on --as-a
+(or a store entry that carries one).
+
+After the credentials are sent, the reply is classified: nothing, a PIN, or a
+captcha. A PIN is validated before it is sent and only sent once, because a
+handful of wrong attempts can lock the account. A captcha is fetched, written
+to the artifact folder and asked for on the terminal.
 
 Baseline discipline
 -------------------
-``--baseline`` suppresses findings already accepted, so the gate only fires on
-something new. ``--write-baseline`` merges the current run into a baseline file,
+--baseline suppresses findings already accepted, so the gate only fires on
+something new. --write-baseline merges the current run into a baseline file,
 which is meant to be committed and reviewed.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import sys
 import time
 from pathlib import Path
@@ -100,6 +106,8 @@ def add_arguments(parser) -> None:
     group.add_argument("--allow-external", action="store_true",
                        help="let the crawler leave the origin (scope still applies)")
     group.add_argument("--no-crawl", action="store_true")
+    group.add_argument("--show-coverage", action="store_true",
+                       help="print every URL that was used or skipped, with the reason")
     group.add_argument("--header", action="append", default=[],
                        metavar="K: V", help="extra header (repeatable)")
     group.add_argument("--cookie", default="", help="raw Cookie header")
@@ -127,6 +135,11 @@ def add_arguments(parser) -> None:
                        help="find the login form on the target instead of --login-url")
     group.add_argument("--as-a", metavar="USER:PASS", help="account A")
     group.add_argument("--as-b", metavar="USER:PASS", help="second account for IDOR")
+    group.add_argument("--pin", metavar="PIN",
+                       help="PIN or verification code asked after the login; "
+                            "remembered per host once it works")
+    group.add_argument("--headed", action="store_true",
+                       help="show the browser window (needed for a captcha widget)")
     group.add_argument("--no-require-login", action="store_true",
                        help="continue even if account A cannot log in")
     group.add_argument("--idor-limit", type=int, default=30,
@@ -154,6 +167,8 @@ def _validate_login(args) -> str:
         return "--login-json is ignored with --auto-login (a discovered form is urlencoded)"
     if args.as_b and not args.as_a:
         return "--as-b needs --as-a"
+    if args.pin and not (args.login_url or args.auto_login):
+        return "--pin needs --login-url or --auto-login"
     for raw in (args.as_a, args.as_b):
         if raw and ":" not in raw:
             return f"'{raw}' must be user:password"
@@ -174,6 +189,36 @@ def _apply_creds(args, store) -> None:
         args.as_a = f"{entry['user']}:{entry.get('password', '')}"
     if not args.cookie and entry.get("cookie"):
         args.cookie = entry["cookie"]
+
+
+def _captcha_asker(folder: Path):
+    """Write the captcha image out and read the answer from the terminal."""
+    def ask(image_url: str, blob: bytes) -> str:
+        target = folder / "captcha.png"
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(blob)
+        except OSError:
+            pass
+        print(f"  captcha: {image_url}")
+        if target.is_file():
+            print(f"  gambar : {target}")
+        try:
+            return input("  jawaban captcha: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return ""
+    return ask
+
+
+def _build_options(PocOptions, values: dict):
+    """Keep only the fields the engine actually declares."""
+    try:
+        known = {item.name for item in dataclasses.fields(PocOptions)}
+    except TypeError:
+        return PocOptions(**values), []
+    unknown = sorted(set(values) - known)
+    return PocOptions(**{k: v for k, v in values.items() if k in known}), unknown
 
 
 def cmd_poc(args) -> int:
@@ -268,7 +313,7 @@ def cmd_poc(args) -> int:
     folder = (Path(args.poc_out) if args.poc_out
               else Path("poc_out") / f"{host}-{int(time.time())}")
 
-    options = PocOptions(
+    values = dict(
         url=args.poc,
         profile=args.profile,
         scope=scope,
@@ -314,11 +359,18 @@ def cmd_poc(args) -> int:
         auto_login=args.auto_login,
         account_a=args.as_a or "",
         account_b=args.as_b or "",
+        pin=args.pin or "",
+        headed=args.headed,
+        captcha_ask=_captcha_asker(folder),
         require_login=not args.no_require_login,
         idor_limit=args.idor_limit,
         artifacts_dir=folder,
         plugin_ids=args.poc_only.split(",") if args.poc_only else None,
     )
+
+    options, unknown = _build_options(PocOptions, values)
+    if unknown:
+        print("engine belum mengenal: " + ", ".join(unknown), file=sys.stderr)
 
     engine = PocEngine(registry)
     try:
@@ -347,6 +399,20 @@ def cmd_poc(args) -> int:
     if report.skipped:
         print(f"Skipped (already done): {', '.join(report.skipped)}")
     print("Severity: " + "  ".join(f"{k}={v}" for k, v in counts.items() if v))
+
+    coverage = getattr(report, "coverage", None) or []
+    if args.show_coverage and coverage:
+        used = sum(1 for row in coverage if row.get("status") == "pakai")
+        print(f"\nCoverage: {used} used, {len(coverage) - used} skipped")
+        for row in coverage:
+            mark = "+" if row.get("status") == "pakai" else "-"
+            reason = row.get("reason") or ""
+            print(f"  {mark} {row.get('url', '')}"
+                  + (f"  [{reason}]" if reason else ""))
+    elif coverage:
+        used = sum(1 for row in coverage if row.get("status") == "pakai")
+        print(f"\nCoverage: {used} used, {len(coverage) - used} skipped "
+              f"(--show-coverage for the list)")
 
     for finding in report.sorted_findings():
         print(f"\n[{finding.status.value.upper():<9}] "
