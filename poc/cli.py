@@ -17,10 +17,10 @@ target, bounded to three pages. A manual URL always wins over discovery. The
 form is never submitted without an account, so --auto-login insists on --as-a
 (or a store entry that carries one).
 
-After the credentials are sent, the reply is classified: nothing, a PIN, or a
-captcha. A PIN is validated before it is sent and only sent once, because a
-handful of wrong attempts can lock the account. A captcha is fetched, written
-to the artifact folder and asked for on the terminal.
+The gate settings go to auth.configure rather than into the options dataclass,
+so the engine stays untouched. A PIN is validated before it is sent and sent
+once; a captcha is fetched, written into the artifact folder and asked for on
+the terminal. --pin-b carries a separate code for account B.
 
 Baseline discipline
 -------------------
@@ -136,8 +136,10 @@ def add_arguments(parser) -> None:
     group.add_argument("--as-a", metavar="USER:PASS", help="account A")
     group.add_argument("--as-b", metavar="USER:PASS", help="second account for IDOR")
     group.add_argument("--pin", metavar="PIN",
-                       help="PIN or verification code asked after the login; "
+                       help="PIN or verification code asked after account A logs in; "
                             "remembered per host once it works")
+    group.add_argument("--pin-b", metavar="PIN",
+                       help="same for account B, so A's attempts are not spent")
     group.add_argument("--headed", action="store_true",
                        help="show the browser window (needed for a captcha widget)")
     group.add_argument("--no-require-login", action="store_true",
@@ -169,6 +171,8 @@ def _validate_login(args) -> str:
         return "--as-b needs --as-a"
     if args.pin and not (args.login_url or args.auto_login):
         return "--pin needs --login-url or --auto-login"
+    if args.pin_b and not args.as_b:
+        return "--pin-b needs --as-b"
     for raw in (args.as_a, args.as_b):
         if raw and ":" not in raw:
             return f"'{raw}' must be user:password"
@@ -226,6 +230,7 @@ def cmd_poc(args) -> int:
         from core import baseline
         from core.baseline import BaselineError
         from core.scope import Scope, ScopeError
+        from . import auth, crawler
         from . import creds as cred_store
         from . import exporters, report as report_writer
         from . import target as target_mod
@@ -313,6 +318,10 @@ def cmd_poc(args) -> int:
     folder = (Path(args.poc_out) if args.poc_out
               else Path("poc_out") / f"{host}-{int(time.time())}")
 
+    asker = _captcha_asker(folder)
+    auth.configure(pin=args.pin, pin_b=args.pin_b, ask=asker, headed=args.headed)
+    crawler.LEDGER.clear()
+
     values = dict(
         url=args.poc,
         profile=args.profile,
@@ -360,8 +369,9 @@ def cmd_poc(args) -> int:
         account_a=args.as_a or "",
         account_b=args.as_b or "",
         pin=args.pin or "",
+        pin_b=args.pin_b or "",
         headed=args.headed,
-        captcha_ask=_captcha_asker(folder),
+        captcha_ask=asker,
         require_login=not args.no_require_login,
         idor_limit=args.idor_limit,
         artifacts_dir=folder,
@@ -400,19 +410,23 @@ def cmd_poc(args) -> int:
         print(f"Skipped (already done): {', '.join(report.skipped)}")
     print("Severity: " + "  ".join(f"{k}={v}" for k, v in counts.items() if v))
 
-    coverage = getattr(report, "coverage", None) or []
-    if args.show_coverage and coverage:
+    coverage = list(crawler.LEDGER)
+    if coverage:
         used = sum(1 for row in coverage if row.get("status") == "pakai")
-        print(f"\nCoverage: {used} used, {len(coverage) - used} skipped")
-        for row in coverage:
-            mark = "+" if row.get("status") == "pakai" else "-"
-            reason = row.get("reason") or ""
-            print(f"  {mark} {row.get('url', '')}"
-                  + (f"  [{reason}]" if reason else ""))
-    elif coverage:
-        used = sum(1 for row in coverage if row.get("status") == "pakai")
-        print(f"\nCoverage: {used} used, {len(coverage) - used} skipped "
-              f"(--show-coverage for the list)")
+        hosts = [row for row in coverage if row.get("status") == "host"]
+        print(f"\nCoverage: {used} used, {len(coverage) - used - len(hosts)} skipped")
+        for row in hosts:
+            print(f"  + host {row.get('url', '')}")
+        if args.show_coverage:
+            for row in coverage:
+                if row.get("status") == "host":
+                    continue
+                mark = "+" if row.get("status") == "pakai" else "-"
+                reason = row.get("reason") or ""
+                print(f"  {mark} {row.get('url', '')}"
+                      + (f"  [{reason}]" if reason else ""))
+        else:
+            print("  (--show-coverage untuk daftarnya)")
 
     for finding in report.sorted_findings():
         print(f"\n[{finding.status.value.upper():<9}] "
