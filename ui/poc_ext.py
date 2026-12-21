@@ -14,6 +14,7 @@ dijalankan tanpa jendela konsol.
 from __future__ import annotations
 
 import queue
+import os
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -95,6 +96,17 @@ class PocExt:
         self.var_coverage = tk.BooleanVar(value=True)
         ttk.Checkbutton(pinrow, text="Daftar cakupan",
                         variable=self.var_coverage).pack(side="left")
+
+        shellrow = self._row(self)
+        ttk.Label(shellrow, text="Dir shell").pack(side="left")
+        self.var_shell_dir = tk.StringVar()
+        ttk.Entry(shellrow, textvariable=self.var_shell_dir, width=30).pack(
+            side="left", padx=(2, 8))
+        ttk.Label(shellrow, text="URL shell").pack(side="left")
+        self.var_shell_url = tk.StringVar()
+        ttk.Entry(shellrow, textvariable=self.var_shell_url, width=26).pack(
+            side="left", padx=(2, 0))
+        self._place_row(shellrow, pinrow)
 
         self._place_pin_row(pinrow)
         self._dbg("BUILD done")
@@ -247,6 +259,10 @@ class PocExt:
             auth.configure(pin=pin, pin_b=pin_b, ask=self._ask_captcha,
                            headed=self.var_headed.get())
             crawler.LEDGER.clear()
+
+        os.environ["XHG_SHELL_DIR"] = self.var_shell_dir.get().strip()
+        os.environ["XHG_SHELL_URL"] = self.var_shell_url.get().strip()
+        
         except Exception as exc:
             self._dbg("WORK prepare " + repr(exc))
         self._call_original("_work", options)
