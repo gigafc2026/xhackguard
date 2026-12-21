@@ -178,6 +178,7 @@ class PocExt:
         top.protocol("WM_DELETE_WINDOW", skip)
 
     def _drain_ext(self):
+        print("DRAIN", flush=True)
         try:
             pending = self._pending_captcha
             if pending is not None and not self._captcha_open:
@@ -207,6 +208,7 @@ class PocExt:
 
     def _append_log(self, message) -> None:
         text = str(message)
+        print("LOG " + text, flush=True)
         try:
             self.detail.insert("end", text + "\n")
             self.detail.see("end")
@@ -237,6 +239,7 @@ class PocExt:
 
     def _bootstrap_ext(self, options):
         """Sesi otomatis: lewati WAF, login, isi cookie. Tidak pernah fatal."""
+        print("BOOT start", flush=True)
         try:
             from poc import bootstrap
         except Exception as exc:
