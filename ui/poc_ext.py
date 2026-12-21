@@ -57,6 +57,27 @@ class PocExt:
         ttk.Checkbutton(pinrow, text="Daftar cakupan",
                         variable=self.var_coverage).pack(side="left")
 
+        self._place_pin_row(pinrow)
+
+    def _place_pin_row(self, pinrow) -> None:
+        """Sisipkan sebelum panel yang melebar, bukan sesudahnya."""
+        others = [item for item in self.winfo_children() if item is not pinrow]
+        anchor = None
+        for child in others:
+            try:
+                info = child.pack_info()
+            except Exception:
+                continue
+            if info.get("expand") in (1, "1", True):
+                anchor = child
+                break
+        if anchor is None and others:
+            anchor = others[0]
+        if anchor is None:
+            pinrow.pack(fill="x", pady=(0, 2))
+        else:
+            pinrow.pack(fill="x", pady=(0, 2), before=anchor)
+
     # -- captcha --------------------------------------------------------- #
 
     def _ask_captcha(self, image_url: str, blob: bytes) -> str:
