@@ -1,13 +1,17 @@
 """Ekstensi tab PoC: PIN, captcha, dan daftar cakupan.
 
-Dipasang lewat pewarisan supaya poc_tab.py tidak perlu disisipi di tengah
-metode. Setiap metode di sini memanggil super() milik aslinya, jadi perilaku
-lama tetap utuh dan yang ditambahkan hanya mengapitnya.
+PocTab mendefinisikan sendiri _build, _drain, _work, _bootstrap, dan _on_done,
+dan PocTab berada lebih dulu di MRO, jadi menimpa nama yang sama tidak cukup:
+metode milik PocTab yang akan dipanggil. Karena itu setiap metode di sini diberi
+akhiran _ext, dan yang asli dipanggil lewat _original yang menelusuri MRO
+melewati PocExt.
 
-Kolom PIN baru bisa dipakai setelah _build asli selesai, karena itu _build
-ditimpa dan super() dipanggil lebih dulu. Dialog captcha muncul dari _drain,
-yang sudah berjalan di thread utama lewat after(), sementara thread pekerja
-menunggu sebuah Event.
+Pemasangannya lewat after_idle, karena _build milik PocTab baru selesai setelah
+__init__ kembali. Pengikatan _drain dan _on_done dilakukan di sana sebagai
+atribut instance, sehingga pencarian atribut mendahului kelas.
+
+Dialog captcha muncul dari _drain, yang berjalan di thread utama lewat after(),
+sementara thread pekerja menunggu sebuah Event.
 """
 
 from __future__ import annotations
@@ -34,11 +38,33 @@ class PocExt:
         self._captcha_answer = ""
         self._captcha_event = threading.Event()
         super().__init__(*args, **kwargs)
+        self.after_idle(self._build_ext)
+
+    # -- pencarian metode asli ------------------------------------------- #
+
+    def _original(self, name: str):
+        """Metode dengan nama itu pada kelas setelah PocExt di MRO."""
+        mro = type(self).__mro__
+        try:
+            start = mro.index(PocExt) + 1
+        except ValueError:
+            return None
+        for cls in mro[start:]:
+            found = cls.__dict__.get(name)
+            if found is not None:
+                return found
+        return None
+
+    def _call_original(self, name: str, *args):
+        found = self._original(name)
+        if found is None:
+            return None
+        return found(self, *args)
 
     # -- kolom ----------------------------------------------------------- #
 
-    def _build(self):
-        super()._build()
+    def _build_ext(self) -> None:
+        self._call_original("_build")
 
         pinrow = self._row(self)
         ttk.Label(pinrow, text="PIN A").pack(side="left")
@@ -58,6 +84,9 @@ class PocExt:
                         variable=self.var_coverage).pack(side="left")
 
         self._place_pin_row(pinrow)
+
+        self._drain = self._drain_ext
+        self._on_done = self._on_done_ext
 
     def _place_pin_row(self, pinrow) -> None:
         """Sisipkan sebelum panel yang melebar, bukan sesudahnya."""
@@ -141,17 +170,17 @@ class PocExt:
         entry.bind(_ev("Return"), send)
         top.protocol("WM_DELETE_WINDOW", skip)
 
-    def _drain(self):
+    def _drain_ext(self):
         pending = self._pending_captcha
         if pending is not None and not self._captcha_open:
             self._pending_captcha = None
             self._captcha_open = True
             self._captcha_dialog(pending)
-        super()._drain()
+        self._call_original("_drain")
 
     # -- jalankan -------------------------------------------------------- #
 
-    def _work(self, options):
+    def _work_ext(self, options):
         pin = self.var_pin.get().strip()
         if pin and not pin.isdigit():
             self.queue.put(("log", "PIN A bukan angka, dikosongkan"))
@@ -164,9 +193,9 @@ class PocExt:
         auth.configure(pin=pin, pin_b=pin_b, ask=self._ask_captcha,
                        headed=self.var_headed.get())
         crawler.LEDGER.clear()
-        super()._work(options)
+        self._call_original("_work", options)
 
-    def _bootstrap(self, options):
+    def _bootstrap_ext(self, options):
         """Sesi otomatis: lewati WAF, login, isi cookie. Tidak pernah fatal."""
         try:
             from poc import bootstrap
@@ -198,9 +227,10 @@ class PocExt:
 
     # -- hasil ----------------------------------------------------------- #
 
-    def _on_done(self, report):
-        super()._on_done(report)
-        if getattr(self, "var_coverage", None) is not None and self.var_coverage.get():
+    def _on_done_ext(self, report):
+        self._call_original("_on_done", report)
+        coverage = getattr(self, "var_coverage", None)
+        if coverage is not None and coverage.get():
             self._show_coverage()
 
     def _show_coverage(self) -> None:
