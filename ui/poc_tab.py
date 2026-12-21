@@ -12,11 +12,13 @@ a spec wins when both are given, and the scope still filters both.
 
 Login can be pointed at a URL or discovered by the engine. The Auto checkbox
 drops the URL requirement, but never the account: a discovered form is useless
-without something to submit into it.
+without something to submit into it. When only an account is filled in, the
+session bootstrap runs first: it clears the WAF in a browser, carries the
+resulting cookie and logs in, so a URL plus user:pass is enough.
 
-Tk event names are built by ``_ev`` instead of being written as literals, so the
-source stays readable in editors and pasted documents that mangle angle
-brackets.
+Tk event names are built by the _ev helper instead of being written as
+literals, so the source stays readable in editors and pasted documents that
+mangle angle brackets.
 
 Stored exchanges are trimmed to 8 KB of body and the request list keeps only
 the newest 1500 rows, so a long crawl cannot grow the tab without bound. The
@@ -354,9 +356,8 @@ class PocTab(ttk.Frame):
             return
         as_a = self.var_as_a.get().strip()
         as_b = self.var_as_b.get().strip()
-        if (as_a or as_b) and not (login_url or auto):
-            messagebox.showerror("PoC", "Accounts need a login URL or auto-login.")
-            return
+        if as_a and not login_url:
+            auto = True          # akun saja cukup: bootstrap yang mengurus login
         if auto and not as_a:
             messagebox.showerror("PoC", "Auto-login needs account A.")
             return
@@ -418,8 +419,35 @@ class PocTab(ttk.Frame):
         threading.Thread(
             target=self._work, args=(options,), daemon=True).start()
 
+    def _bootstrap(self, options):
+        """Sesi otomatis: lewati WAF, login, isi cookie. Tidak pernah fatal."""
+        try:
+            from poc import bootstrap
+        except Exception as exc:
+            self.queue.put(("log", "bootstrap tidak tersedia: " + str(exc)))
+            return
+        self.queue.put(("log", "menyiapkan sesi..."))
+        try:
+            session = bootstrap.prepare(options.url, options.account_a)
+        except Exception as exc:
+            self.queue.put(("log", "bootstrap gagal: " + str(exc)))
+            return
+        if session.user_agent:
+            options.headers = {"User-Agent": session.user_agent}
+        if session.cookie:
+            options.cookie = session.cookie
+            self.queue.put(("log", "cookie siap: " + str(session.count)))
+        if session.logged_in:
+            options.auto_login = False
+            options.require_login = False
+            self.queue.put(("log", "login otomatis berhasil: " + session.note))
+        else:
+            options.require_login = False
+            self.queue.put(("log", "login otomatis gagal: " + session.note))
+
     def _work(self, options):
         try:
+            self._bootstrap(options)
             report = self.engine.run(
                 options,
                 on_log=lambda m: self.queue.put(("log", m)),
