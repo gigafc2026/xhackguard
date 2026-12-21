@@ -1,17 +1,14 @@
-"""Ekstensi tab PoC: PIN, captcha, dan daftar cakupan.
+"""Ekstensi tab PoC: PIN, captcha, daftar cakupan, dan catatan debug.
 
 PocTab mendefinisikan sendiri _build, _drain, _work, _bootstrap, dan _on_done,
-dan PocTab berada lebih dulu di MRO, jadi menimpa nama yang sama tidak cukup:
-metode milik PocTab yang akan dipanggil. Karena itu setiap metode di sini diberi
-akhiran _ext, dan yang asli dipanggil lewat _original yang menelusuri MRO
-melewati PocExt.
+dan PocTab berada lebih dulu di MRO, jadi menimpa nama yang sama tidak cukup.
+Karena itu setiap metode di sini diberi akhiran _ext, lalu diikat sebagai
+atribut instance saat _build_ext selesai. Atribut instance didahului kelas,
+sehingga pengikatan itu yang menang. Metode asli dipanggil lewat _original yang
+menelusuri MRO melewati PocExt.
 
-Pemasangannya lewat after_idle, karena _build milik PocTab baru selesai setelah
-__init__ kembali. Pengikatan _drain dan _on_done dilakukan di sana sebagai
-atribut instance, sehingga pencarian atribut mendahului kelas.
-
-Dialog captcha muncul dari _drain, yang berjalan di thread utama lewat after(),
-sementara thread pekerja menunggu sebuah Event.
+Catatan debug ditulis ke debug_poc.log, bukan ke stdout, karena aplikasi bisa
+dijalankan tanpa jendela konsol.
 """
 
 from __future__ import annotations
@@ -41,6 +38,15 @@ class PocExt:
         super().__init__(*args, **kwargs)
         self.after_idle(self._build_ext)
 
+    # -- catatan --------------------------------------------------------- #
+
+    def _dbg(self, text) -> None:
+        try:
+            with open("debug_poc.log", "a", encoding="utf-8") as fh:
+                fh.write(str(text) + "\n")
+        except OSError:
+            pass
+
     # -- pencarian metode asli ------------------------------------------- #
 
     def _original(self, name: str):
@@ -59,12 +65,14 @@ class PocExt:
     def _call_original(self, name: str, *args):
         found = self._original(name)
         if found is None:
+            self._dbg("MISSING " + name)
             return None
         return found(self, *args)
 
     # -- kolom ----------------------------------------------------------- #
 
     def _build_ext(self) -> None:
+        self._dbg("BUILD start")
         if not hasattr(self, "detail"):
             self._call_original("_build")
 
@@ -72,6 +80,7 @@ class PocExt:
         self._on_done = self._on_done_ext
         self._work = self._work_ext
         self._bootstrap = self._bootstrap_ext
+        self._dbg("BUILD bound")
 
         pinrow = self._row(self)
         ttk.Label(pinrow, text="PIN A").pack(side="left")
@@ -91,6 +100,7 @@ class PocExt:
                         variable=self.var_coverage).pack(side="left")
 
         self._place_pin_row(pinrow)
+        self._dbg("BUILD done")
 
     def _place_pin_row(self, pinrow) -> None:
         """Sisipkan sebelum panel yang melebar, bukan sesudahnya."""
@@ -111,18 +121,22 @@ class PocExt:
                 pinrow.pack(fill="x", pady=(0, 2))
             else:
                 pinrow.pack(fill="x", pady=(0, 2), before=anchor)
-        except Exception:
+        except Exception as exc:
+            self._dbg("PLACE " + str(exc))
             pinrow.pack(fill="x", pady=(0, 2))
 
     # -- captcha --------------------------------------------------------- #
 
     def _ask_captcha(self, image_url: str, blob: bytes) -> str:
         """Dipanggil dari thread pekerja; dialognya tampil di thread utama."""
+        self._dbg("CAPTCHA asked")
         self._captcha_answer = ""
         self._captcha_event = threading.Event()
         self._pending_captcha = (image_url, blob)
         if not self._captcha_event.wait(180):
+            self._dbg("CAPTCHA timeout")
             return ""
+        self._dbg("CAPTCHA answered")
         return self._captcha_answer
 
     def _captcha_dialog(self, payload) -> None:
@@ -178,7 +192,6 @@ class PocExt:
         top.protocol("WM_DELETE_WINDOW", skip)
 
     def _drain_ext(self):
-        print("DRAIN", flush=True)
         try:
             pending = self._pending_captcha
             if pending is not None and not self._captcha_open:
@@ -199,6 +212,7 @@ class PocExt:
             for item in held:
                 self.queue.put(item)
         except Exception as exc:
+            self._dbg("DRAIN error " + repr(exc))
             try:
                 self.detail.insert("end", "drain: " + str(exc) + "\n")
             except Exception:
@@ -208,38 +222,42 @@ class PocExt:
 
     def _append_log(self, message) -> None:
         text = str(message)
-        print("LOG " + text, flush=True)
+        self._dbg("LOG " + text)
         try:
             self.detail.insert("end", text + "\n")
             self.detail.see("end")
-        except Exception:
-            pass
+        except Exception as exc:
+            self._dbg("LOG view " + repr(exc))
         try:
             self.var_status.set(text[:70])
-        except Exception:
-            pass
+        except Exception as exc:
+            self._dbg("LOG status " + repr(exc))
 
     # -- jalankan -------------------------------------------------------- #
 
     def _work_ext(self, options):
-        print("WORK start", flush=True)
-        pin = self.var_pin.get().strip()
-        if pin and not pin.isdigit():
-            self.queue.put(("log", "PIN A bukan angka, dikosongkan"))
-            pin = ""
-        pin_b = self.var_pin_b.get().strip()
-        if pin_b and not pin_b.isdigit():
-            self.queue.put(("log", "PIN B bukan angka, dikosongkan"))
-            pin_b = ""
+        self._dbg("WORK start")
+        try:
+            pin = self.var_pin.get().strip()
+            if pin and not pin.isdigit():
+                self.queue.put(("log", "PIN A bukan angka, dikosongkan"))
+                pin = ""
+            pin_b = self.var_pin_b.get().strip()
+            if pin_b and not pin_b.isdigit():
+                self.queue.put(("log", "PIN B bukan angka, dikosongkan"))
+                pin_b = ""
 
-        auth.configure(pin=pin, pin_b=pin_b, ask=self._ask_captcha,
-                       headed=self.var_headed.get())
-        crawler.LEDGER.clear()
+            auth.configure(pin=pin, pin_b=pin_b, ask=self._ask_captcha,
+                           headed=self.var_headed.get())
+            crawler.LEDGER.clear()
+        except Exception as exc:
+            self._dbg("WORK prepare " + repr(exc))
         self._call_original("_work", options)
+        self._dbg("WORK end")
 
     def _bootstrap_ext(self, options):
         """Sesi otomatis: lewati WAF, login, isi cookie. Tidak pernah fatal."""
-        print("BOOT start", flush=True)
+        self._dbg("BOOT start")
         try:
             from poc import bootstrap
         except Exception as exc:
@@ -253,6 +271,7 @@ class PocExt:
                 ask=self._ask_captcha,
                 headless=not self.var_headed.get())
         except Exception as exc:
+            self._dbg("BOOT fail " + repr(exc))
             self.queue.put(("log", "bootstrap gagal: " + str(exc)))
             return
         if session.user_agent:
@@ -267,10 +286,12 @@ class PocExt:
         else:
             options.require_login = False
             self.queue.put(("log", "login otomatis gagal: " + session.note))
+        self._dbg("BOOT end")
 
     # -- hasil ----------------------------------------------------------- #
 
     def _on_done_ext(self, report):
+        self._dbg("DONE")
         self._call_original("_on_done", report)
         coverage = getattr(self, "var_coverage", None)
         if coverage is not None and coverage.get():
