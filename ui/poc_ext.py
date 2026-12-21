@@ -16,6 +16,7 @@ sementara thread pekerja menunggu sebuah Event.
 
 from __future__ import annotations
 
+import queue
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -176,7 +177,25 @@ class PocExt:
             self._pending_captcha = None
             self._captcha_open = True
             self._captcha_dialog(pending)
+
+        held = []
+        try:
+            while True:
+                kind, payload = self.queue.get_nowait()
+                if kind == "log":
+                    self._append_log(payload)
+                else:
+                    held.append((kind, payload))
+        except queue.Empty:
+            pass
+        for item in held:
+            self.queue.put(item)
+
         self._call_original("_drain")
+
+    def _append_log(self, message) -> None:
+        self.detail.insert("end", str(message) + "\n")
+        self.detail.see("end")
 
     # -- jalankan -------------------------------------------------------- #
 
