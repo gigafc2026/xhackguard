@@ -16,7 +16,7 @@ from the run configuration is used.
 from __future__ import annotations
 
 import re
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from core.poc_api import PocContext, PocPlugin, Status
 from core.plugin_api import Severity
@@ -81,7 +81,7 @@ def _rebuild(url: str, name: str, value: str) -> str:
     pairs = parse_qsl(parts.query, keep_blank_values=True)
     rebuilt = [(key, value if key == name else old) for key, old in pairs]
     return urlunsplit((parts.scheme, parts.netloc, parts.path,
-                       urlencode(rebuilt), ""))
+                       urlencode(rebuilt, quote_via=quote), ""))
 
 
 def _value(url: str, name: str) -> str:
