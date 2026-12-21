@@ -32,6 +32,7 @@ which is meant to be committed and reviewed.
 from __future__ import annotations
 
 import dataclasses
+import os
 import sys
 import time
 from pathlib import Path
@@ -108,6 +109,10 @@ def add_arguments(parser) -> None:
     group.add_argument("--no-crawl", action="store_true")
     group.add_argument("--show-coverage", action="store_true",
                        help="print every URL that was used or skipped, with the reason")
+    group.add_argument("--shell-dir", default="", metavar="DIR",
+                       help="write the shell here first (comma separated)")
+    group.add_argument("--shell-url", default="", metavar="URL",
+                       help="URL prefix for fetching the shell written to --shell-dir")
     group.add_argument("--header", action="append", default=[],
                        metavar="K: V", help="extra header (repeatable)")
     group.add_argument("--cookie", default="", help="raw Cookie header")
@@ -321,6 +326,9 @@ def cmd_poc(args) -> int:
     asker = _captcha_asker(folder)
     auth.configure(pin=args.pin, pin_b=args.pin_b, ask=asker, headed=args.headed)
     crawler.LEDGER.clear()
+
+    os.environ["XHG_SHELL_DIR"] = args.shell_dir or ""
+    os.environ["XHG_SHELL_URL"] = args.shell_url or ""
 
     values = dict(
         url=args.poc,
