@@ -360,12 +360,18 @@ class SqliDump(PocPlugin):
     def _walk_selected(self, read, report: list, wanted: list, schema: str) -> None:
         for want_schema, table, columns in wanted:
             target_schema = want_schema or schema
+            count = read(f"(SELECT COUNT(*) FROM `{target_schema}`.`{table}`)")
+            if count in ("", "0") and want_schema and want_schema != schema:
+                alternate = read(f"(SELECT COUNT(*) FROM `{schema}`.`{table}`)")
+                if alternate not in ("", "0"):
+                    target_schema, count = schema, alternate
             cols = columns or self._columns_of(read, target_schema, table)
             if not cols:
-                report.append(f"[{target_schema}.{table}] tidak ditemukan")
+                report.append(f"[{target_schema}.{table}] kolom tidak ditemukan")
                 continue
             cols = cols[:MAX_COLUMNS_PICK]
             report.append(f"[{target_schema}.{table}] {', '.join(cols)}")
+            report.append(f"jumlah    : {count or '0'}")
             report.extend(self._rows(read, target_schema, table, cols,
                                      _row_limit()))
             report.append("")
