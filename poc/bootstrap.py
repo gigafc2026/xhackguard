@@ -1,11 +1,11 @@
-"""Sesi otomatis untuk PoC: lewati challenge WAF, lalu login.
+"""Sesi otomatis untuk PoC: lewati WAF, login, lalu tangani gerbang.
 
-Dipanggil dari tab PoC sebelum modul berjalan, supaya pengguna cukup mengisi
-URL dan akun. Browser dipakai hanya untuk mendapatkan cookie yang sah; login
-dilakukan lewat HTTP biasa memakai cookie itu.
+Kredensial dikirim lebih dulu, baru apa yang diminta server digolongkan lewat
+poc/gate.py. PIN dikirim sekali saja karena tiga kegagalan bisa mengunci akun;
+captcha boleh diulang karena tidak mengunci.
 
-Semua kegagalan bersifat lunak: fungsi mengembalikan objek Session dengan
-catatan, tidak pernah melempar, sehingga PoC tetap bisa jalan sebagai tamu.
+Semua kegagalan bersifat lunak: fungsi mengembalikan Session dengan catatan,
+tidak pernah melempar, sehingga PoC tetap bisa jalan sebagai tamu.
 """
 from __future__ import annotations
 
@@ -15,16 +15,25 @@ import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from . import gate as gate_mod
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
 LOGIN_PATHS = ("/json/post/ceklogin", "/ceklogin", "/login", "/auth/login", "/api/login")
-OK_MARKERS = (b"redirect_index", b'"status_code"')
-BAD_MARKERS = (b"salah", b"wrong", b"invalid", b"gagal", b"failed", b"error")
+VERIF_PATHS = ("/json/post/verifpin", "/verifpin", "/json/post/verif_pin",
+               "/json/post/pin", "/pin", "/otp")
+CAPTCHA_PATHS = ("/captcha", "/json/captcha", "/securimage", "/kode")
+PIN_KEYS = ("entered_pin", "pin", "otp", "verifpin", "code")
 CRED_PAIRS = (("entered_login", "entered_password"), ("username", "password"),
               ("email", "password"), ("user", "pass"))
+BAD_MARKERS = (b"salah", b"wrong", b"invalid", b"gagal", b"failed")
+
+STORE = Path(__file__).with_name("pins.json")
 
 
 @dataclass
@@ -34,6 +43,17 @@ class Session:
     logged_in: bool = False
     count: int = 0
     note: str = ""
+    gate: gate_mod.Gate = field(default_factory=lambda: gate_mod.Gate(gate_mod.UNKNOWN))
+    hosts: list = field(default_factory=list)
+    final_url: str = ""
+    pin_ok: bool = False
+    pin_len: int = gate_mod.DEFAULT_PIN_LEN
+    gate_url: str = ""
+
+    def track(self, url: str) -> None:
+        netloc = urlsplit(url).netloc.lower()
+        if netloc and netloc not in self.hosts:
+            self.hosts.append(netloc)
 
 
 def _ctx():
@@ -57,15 +77,40 @@ def _request(url, cookie="", ua=UA, body=None, headers=None):
         urllib.request.HTTPSHandler(context=_ctx()))
     try:
         with opener.open(req, timeout=25) as resp:
-            return resp.status, resp.read(300_000)
+            return resp.status, dict(resp.headers), resp.read(300_000)
     except urllib.error.HTTPError as exc:
-        return exc.code, (exc.read(120_000) if exc.fp else b"")
+        return exc.code, dict(exc.headers or {}), (exc.read(120_000) if exc.fp else b"")
     except Exception:
-        return 0, b""
+        return 0, {}, b""
 
 
-def warm(url: str) -> Session:
-    """Buka target di browser, tunggu challenge selesai, ambil cookienya."""
+def load_pin(host: str) -> str:
+    try:
+        return json.loads(STORE.read_text("utf-8")).get(host, "")
+    except Exception:
+        return ""
+
+
+def save_pin(host: str, pin: str) -> None:
+    try:
+        data = json.loads(STORE.read_text("utf-8"))
+    except Exception:
+        data = {}
+    data[host] = pin
+    try:
+        STORE.write_text(json.dumps(data, indent=2), "utf-8")
+    except Exception:
+        pass
+
+
+def _token(base: str, cookie: str, ua: str) -> str:
+    _, _, body = _request(base + "/", cookie, ua)
+    match = re.search(rb'name="csrf-token" content="([^"]+)"', body)
+    return match.group(1).decode() if match else ""
+
+
+def warm(url: str, headless: bool = True) -> Session:
+    """Buka target di browser, tunggu challenge, baca gerbang dari DOM."""
     session = Session()
     try:
         from playwright.sync_api import sync_playwright
@@ -74,7 +119,7 @@ def warm(url: str) -> Session:
         return session
 
     pw = sync_playwright().start()
-    browser = pw.chromium.launch(headless=True)
+    browser = pw.chromium.launch(headless=headless)
     try:
         context = browser.new_context(viewport={"width": 1366, "height": 900})
         page = context.new_page()
@@ -83,6 +128,22 @@ def warm(url: str) -> Session:
             if "just a moment" not in page.title().lower():
                 break
             page.wait_for_timeout(1000)
+
+        session.gate = gate_mod.from_dom(page)
+        session.gate_url = page.url
+        session.final_url = page.url
+        session.track(page.url)
+
+        if session.gate.kind == gate_mod.CAPTCHA and session.gate.widget:
+            for _ in range(3):
+                try:
+                    page.click(f".{session.gate.widget} input, .{session.gate.widget}", timeout=3000)
+                except Exception:
+                    pass
+                page.wait_for_timeout(4000)
+                if gate_mod.from_dom(page).kind != gate_mod.CAPTCHA:
+                    break
+
         session.user_agent = page.evaluate("navigator.userAgent") or UA
         jar = context.cookies()
         session.count = len(jar)
@@ -98,52 +159,140 @@ def warm(url: str) -> Session:
     return session
 
 
-def _token(base: str, cookie: str, ua: str) -> str:
-    _, body = _request(base + "/", cookie, ua)
-    match = re.search(rb'name="csrf-token" content="([^"]+)"', body)
-    return match.group(1).decode() if match else ""
+def _login_headers(base: str, token: str) -> dict:
+    headers = {"Content-Type": "application/json",
+               "Accept": "application/json",
+               "X-Requested-With": "XMLHttpRequest",
+               "Referer": base + "/"}
+    if token:
+        headers["X-CSRF-TOKEN"] = token
+    return headers
 
 
-def prepare(url: str, account: str = "") -> Session:
-    """Sesi siap pakai: cookie dari browser plus login bila akun diberikan."""
+def _try_login(base: str, session: Session, user: str, password: str,
+               token: str) -> str:
+    """Kirim kredensial. Kembalikan path yang menjawab, atau string kosong."""
+    for path in LOGIN_PATHS:
+        body = json.dumps({"entered_login": user,
+                           "entered_password": password}).encode()
+        status, headers, resp = _request(base + path, session.cookie,
+                                         session.user_agent, body,
+                                         _login_headers(base, token))
+        gate = gate_mod.from_json(status, resp)
+        if gate.kind == gate_mod.UNKNOWN and any(b in resp.lower() for b in BAD_MARKERS):
+            continue
+        session.gate = gate
+        session.track(headers.get("Location", "") or base)
+        if gate.kind in (gate_mod.NONE, gate_mod.PIN, gate_mod.CAPTCHA):
+            return path
+    return ""
+
+
+def _submit_pin(base: str, session: Session, login_path: str,
+                pin: str) -> bool:
+    if not gate_mod.valid_pin(pin, session.pin_len):
+        session.note = (f"PIN harus {session.pin_len} digit angka, "
+                        f"tidak dikirim supaya percobaan tidak terbuang")
+        return False
+
+    token = _token(base, session.cookie, session.user_agent)
+    headers = _login_headers(base, token)
+    paths = []
+    if "ceklogin" in login_path:
+        paths.append(login_path.replace("ceklogin", "verifpin"))
+    paths.extend(p for p in VERIF_PATHS if p not in paths)
+
+    for path in paths:
+        for key in PIN_KEYS[:2]:
+            body = json.dumps({key: pin}).encode()
+            status, resp_headers, resp = _request(
+                base + path, session.cookie, session.user_agent, body, headers)
+            gate = gate_mod.from_json(status, resp)
+            if gate.kind == gate_mod.NONE and gate.ok:
+                session.gate = gate
+                session.pin_ok = True
+                session.logged_in = True
+                session.note = "login + PIN " + path
+                session.track(resp_headers.get("Location", "") or base)
+                save_pin(urlsplit(base).netloc, pin)
+                return True
+            if gate.kind == gate_mod.PIN:
+                continue
+    session.note = "PIN ditolak"
+    return False
+
+
+def _solve_captcha(base: str, session: Session, login_path: str,
+                   user: str, password: str, token: str, ask) -> bool:
+    if ask is None:
+        session.note = "captcha dibutuhkan, tidak ada penjawab"
+        return False
+
+    image_url = session.gate.captcha_image
+    if not image_url:
+        for path in CAPTCHA_PATHS:
+            status, _, blob = _request(base + path, session.cookie, session.user_agent)
+            if status == 200 and blob[:4] not in (b"<!DO", b"<htm"):
+                image_url = base + path
+                break
+    if not image_url:
+        session.note = "gambar captcha tidak ditemukan"
+        return False
+
+    _, _, blob = _request(image_url, session.cookie, session.user_agent,
+                          headers={"Accept": "image/*"})
+    answer = (ask(image_url, blob) or "").strip()
+    if not answer:
+        session.note = "captcha kosong"
+        return False
+
+    field = session.gate.captcha_fields[0] if session.gate.captcha_fields else "captcha"
+    payload = {"entered_login": user, "entered_password": password, field: answer}
+    body = json.dumps(payload).encode()
+    status, headers, resp = _request(base + login_path, session.cookie,
+                                     session.user_agent, body,
+                                     _login_headers(base, token))
+    gate = gate_mod.from_json(status, resp)
+    session.gate = gate
+    session.track(headers.get("Location", "") or base)
+    if gate.kind == gate_mod.NONE and gate.ok:
+        session.logged_in = True
+        session.note = "login + captcha"
+        return True
+    return False
+
+
+def prepare(url: str, account: str = "", pin: str = "",
+            ask=None, headless: bool = True) -> Session:
+    """Sesi siap pakai: cookie dari browser, login, lalu gerbang apa pun."""
     base = url.rstrip("/")
-    session = warm(base)
+    session = warm(base, headless=headless)
     if not account or ":" not in account:
         return session
 
     user, _, password = account.partition(":")
     token = _token(base, session.cookie, session.user_agent)
-    json_headers = {"Content-Type": "application/json",
-                    "Accept": "application/json",
-                    "X-Requested-With": "XMLHttpRequest",
-                    "Referer": base + "/"}
-    if token:
-        json_headers["X-CSRF-TOKEN"] = token
+    login_path = _try_login(base, session, user, password, token)
 
-    for path in LOGIN_PATHS:
-        body = json.dumps({"entered_login": user,
-                           "entered_password": password}).encode()
-        status, resp = _request(base + path, session.cookie,
-                                session.user_agent, body, json_headers)
-        low = resp.lower()
-        if status in (200, 302) and any(m in resp for m in OK_MARKERS) \
-                and not any(b in low for b in BAD_MARKERS):
-            session.logged_in = True
-            session.note = "login json " + path
-            return session
+    if not login_path:
+        session.note = session.note or "semua percobaan login gagal"
+        return session
 
-    form_headers = {"Content-Type": "application/x-www-form-urlencoded",
-                    "Accept": "text/html", "Referer": base + "/"}
-    for path in LOGIN_PATHS:
-        for user_key, pass_key in CRED_PAIRS:
-            body = urllib.parse.urlencode(
-                {user_key: user, pass_key: password, "_token": token}).encode()
-            status, resp = _request(base + path, session.cookie,
-                                    session.user_agent, body, form_headers)
-            if status in (200, 302) and not any(b in resp.lower() for b in BAD_MARKERS):
-                session.logged_in = True
-                session.note = "login form " + path
-                return session
+    if session.gate.kind == gate_mod.NONE and session.gate.ok:
+        session.logged_in = True
+        session.note = "login tanpa gerbang " + login_path
+        return session
 
-    session.note = "semua percobaan login gagal"
+    if session.gate.kind == gate_mod.PIN:
+        session.pin_len = session.gate.pin_len
+        if not pin:
+            pin = load_pin(urlsplit(base).netloc)
+        _submit_pin(base, session, login_path, pin)
+        return session
+
+    if session.gate.kind == gate_mod.CAPTCHA:
+        _solve_captcha(base, session, login_path, user, password, token, ask)
+        return session
+
+    session.note = "gerbang tidak dikenal: " + session.gate.detail
     return session
