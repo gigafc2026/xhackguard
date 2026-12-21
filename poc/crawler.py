@@ -46,6 +46,8 @@ NUMERIC_RANGE = 15
 MAX_VALUES = 40
 MAX_DEPTH = 3
 
+LEDGER: List[dict] = []
+
 BLOCK = re.compile("<script[^>]*>(.*?)</" + "script>", re.S | re.I)
 
 ONCLICK_URL = re.compile(
@@ -195,8 +197,8 @@ def crawl(client: HttpClient, base: str, max_pages: int = 40,
             allowed.add(host)
 
     def log(url: str, status: str, reason: str = "") -> None:
-        if ledger is not None:
-            ledger.append({"url": url, "status": status, "reason": reason})
+        sink = LEDGER if ledger is None else ledger
+        sink.append({"url": url, "status": status, "reason": reason})
 
     def third_party(url: str) -> bool:
         host = urlsplit(url).netloc.lower()
@@ -311,7 +313,8 @@ def crawl(client: HttpClient, base: str, max_pages: int = 40,
 
         promote()
 
-    _expand(endpoints, values, seen, max_pages, ledger)
+    _expand(endpoints, values, seen, max_pages,
+            LEDGER if ledger is None else ledger)
     return endpoints
 
 
