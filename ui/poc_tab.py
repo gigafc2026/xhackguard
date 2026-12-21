@@ -70,7 +70,7 @@ SEV_COLOR = {
 }
 
 
-class PocTab(ttk.Frame):
+class PocTab(PocExt, ttk.Frame):
     def __init__(self, master, app=None):
         super().__init__(master, padding=10)
         self.app = app
