@@ -7,8 +7,13 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlsplit
 
 CHALLENGE_MARKERS = (b"Just a moment", b"cf-mitigated", b"__cf_chl")
+
+
+def _host(base: str) -> str:
+    return urlsplit(base).hostname or ""
 
 
 class Session:
@@ -32,7 +37,7 @@ class Session:
 
     def inject(self, cookies: dict) -> None:
         """Masukkan cookie hasil browser ke jar."""
-        host = urllib.parse_host(self.base)
+        host = _host(self.base)
         for name, value in (cookies or {}).items():
             c = http.cookiejar.Cookie(
                 0, name, value, None, False, host, False, False, "/", True,
@@ -89,8 +94,3 @@ class Session:
     @staticmethod
     def _challenged(status: int, data: bytes) -> bool:
         return status == 403 and any(m in data[:4000] for m in CHALLENGE_MARKERS)
-
-
-def urllib.parse_host(base: str) -> str:
-    from urllib.parse import urlsplit
-    return urlsplit(base).hostname or ""
