@@ -65,7 +65,13 @@ class PocExt:
     # -- kolom ----------------------------------------------------------- #
 
     def _build_ext(self) -> None:
-        self._call_original("_build")
+        if not hasattr(self, "detail"):
+            self._call_original("_build")
+
+        self._drain = self._drain_ext
+        self._on_done = self._on_done_ext
+        self._work = self._work_ext
+        self._bootstrap = self._bootstrap_ext
 
         pinrow = self._row(self)
         ttk.Label(pinrow, text="PIN A").pack(side="left")
@@ -86,27 +92,27 @@ class PocExt:
 
         self._place_pin_row(pinrow)
 
-        self._drain = self._drain_ext
-        self._on_done = self._on_done_ext
-
     def _place_pin_row(self, pinrow) -> None:
         """Sisipkan sebelum panel yang melebar, bukan sesudahnya."""
-        others = [item for item in self.winfo_children() if item is not pinrow]
-        anchor = None
-        for child in others:
-            try:
-                info = child.pack_info()
-            except Exception:
-                continue
-            if info.get("expand") in (1, "1", True):
-                anchor = child
-                break
-        if anchor is None and others:
-            anchor = others[0]
-        if anchor is None:
+        try:
+            others = [item for item in self.winfo_children() if item is not pinrow]
+            anchor = None
+            for child in others:
+                try:
+                    info = child.pack_info()
+                except Exception:
+                    continue
+                if info.get("expand") in (1, "1", True):
+                    anchor = child
+                    break
+            if anchor is None and others:
+                anchor = others[0]
+            if anchor is None:
+                pinrow.pack(fill="x", pady=(0, 2))
+            else:
+                pinrow.pack(fill="x", pady=(0, 2), before=anchor)
+        except Exception:
             pinrow.pack(fill="x", pady=(0, 2))
-        else:
-            pinrow.pack(fill="x", pady=(0, 2), before=anchor)
 
     # -- captcha --------------------------------------------------------- #
 
