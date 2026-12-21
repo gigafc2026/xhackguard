@@ -346,7 +346,7 @@ class SqliDump(PocPlugin):
     def _rows(self, read, schema: str, table: str, columns: list,
               limit: int) -> list:
         lines = []
-        picked = columns[:4]
+        picked = ["`" + item + "`" for item in columns[:4]]
         if not picked or limit <= 0:
             return lines
         for offset in range(limit):
