@@ -50,13 +50,10 @@ class PocExt:
     # -- pencarian metode asli ------------------------------------------- #
 
     def _original(self, name: str):
-        """Metode dengan nama itu pada kelas setelah PocExt di MRO."""
-        mro = type(self).__mro__
-        try:
-            start = mro.index(PocExt) + 1
-        except ValueError:
-            return None
-        for cls in mro[start:]:
+        """Metode asli dengan nama itu, PocExt dilewati."""
+        for cls in type(self).__mro__:
+            if cls is PocExt:
+                continue
             found = cls.__dict__.get(name)
             if found is not None:
                 return found
