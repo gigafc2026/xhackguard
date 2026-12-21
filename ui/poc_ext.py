@@ -178,30 +178,44 @@ class PocExt:
         top.protocol("WM_DELETE_WINDOW", skip)
 
     def _drain_ext(self):
-        pending = self._pending_captcha
-        if pending is not None and not self._captcha_open:
-            self._pending_captcha = None
-            self._captcha_open = True
-            self._captcha_dialog(pending)
-
-        held = []
         try:
-            while True:
-                kind, payload = self.queue.get_nowait()
-                if kind == "log":
-                    self._append_log(payload)
-                else:
-                    held.append((kind, payload))
-        except queue.Empty:
-            pass
-        for item in held:
-            self.queue.put(item)
+            pending = self._pending_captcha
+            if pending is not None and not self._captcha_open:
+                self._pending_captcha = None
+                self._captcha_open = True
+                self._captcha_dialog(pending)
+
+            held = []
+            try:
+                while True:
+                    kind, payload = self.queue.get_nowait()
+                    if kind == "log":
+                        self._append_log(payload)
+                    else:
+                        held.append((kind, payload))
+            except queue.Empty:
+                pass
+            for item in held:
+                self.queue.put(item)
+        except Exception as exc:
+            try:
+                self.detail.insert("end", "drain: " + str(exc) + "\n")
+            except Exception:
+                pass
 
         self._call_original("_drain")
 
     def _append_log(self, message) -> None:
-        self.detail.insert("end", str(message) + "\n")
-        self.detail.see("end")
+        text = str(message)
+        try:
+            self.detail.insert("end", text + "\n")
+            self.detail.see("end")
+        except Exception:
+            pass
+        try:
+            self.var_status.set(text[:70])
+        except Exception:
+            pass
 
     # -- jalankan -------------------------------------------------------- #
 
