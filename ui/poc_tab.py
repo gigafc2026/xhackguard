@@ -40,6 +40,7 @@ from core.display_trim import trim_result
 from core.http_client import HttpClient
 from core.scope import Scope, ScopeError
 from poc import profiles
+from .poc_ext import PocExt
 from poc.engine import PocEngine, PocOptions
 from poc.registry import PocRegistry
 from poc.state import RunState, StateError
