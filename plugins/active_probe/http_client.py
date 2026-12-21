@@ -12,21 +12,15 @@ CHALLENGE_MARKERS = (b"Just a moment", b"cf-mitigated", b"__cf_chl")
 
 
 class Session:
-    """Klien minimal: cookie Netscape, UA tetap, retry saat ditantang."""
-
-    def __init__(self, base_url: str, cookie_jar: Path | None, user_agent: str,
-                 referer: str = "", delay: float = 0.35, retries: int = 2,
-                 insecure: bool = True):
+    def __init__(self, base_url: str, user_agent: str, delay: float = 0.25,
+                 retries: int = 2, insecure: bool = True):
         self.base = base_url.rstrip("/")
         self.ua = user_agent
-        self.referer = referer or self.base + "/"
         self.delay = delay
         self.retries = retries
         self.requests = 0
         self.token = ""
-        self.jar = http.cookiejar.MozillaCookieJar()
-        if cookie_jar and Path(cookie_jar).exists():
-            self.jar.load(str(cookie_jar), ignore_discard=True, ignore_expires=True)
+        self.jar = http.cookiejar.CookieJar()
         ctx = ssl.create_default_context()
         if insecure:
             ctx.check_hostname = False
@@ -36,15 +30,24 @@ class Session:
             urllib.request.HTTPSHandler(context=ctx),
         )
 
+    def inject(self, cookies: dict) -> None:
+        """Masukkan cookie hasil browser ke jar."""
+        host = urllib.parse_host(self.base)
+        for name, value in (cookies or {}).items():
+            c = http.cookiejar.Cookie(
+                0, name, value, None, False, host, False, False, "/", True,
+                False, None, False, None, None, {})
+            self.jar.set_cookie(c)
+
     def url(self, path: str) -> str:
         return path if path.startswith("http") else self.base + path
 
-    def _headers(self, extra: dict | None, method: str) -> dict:
+    def _headers(self, extra, method: str) -> dict:
         h = {
             "User-Agent": self.ua,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.9",
-            "Referer": self.referer,
+            "Referer": self.base + "/",
             "Connection": "keep-alive",
         }
         if self.token and method != "GET":
@@ -87,8 +90,7 @@ class Session:
     def _challenged(status: int, data: bytes) -> bool:
         return status == 403 and any(m in data[:4000] for m in CHALLENGE_MARKERS)
 
-    def save(self, path: Path) -> None:
-        try:
-            self.jar.save(str(path), ignore_discard=True, ignore_expires=True)
-        except OSError:
-            pass
+
+def urllib.parse_host(base: str) -> str:
+    from urllib.parse import urlsplit
+    return urlsplit(base).hostname or ""
