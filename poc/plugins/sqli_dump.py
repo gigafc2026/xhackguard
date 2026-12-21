@@ -170,11 +170,10 @@ class SqliDump(PocPlugin):
                     _rebuild(url, name, original + quote + "-- -"))
                 if healed is None or healed.error or healed.blocked:
                     continue
-                if mode == "error":
-                    if _marker(healed.text):
+                restored = _restored(base, healed)
+                if not restored:
+                    if mode == "delta" or _marker(healed.text):
                         continue
-                elif not _restored(base, healed):
-                    continue
                 return name, quote, base, mode
         return None
 
