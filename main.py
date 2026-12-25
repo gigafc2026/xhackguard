@@ -206,7 +206,8 @@ def main(argv=None) -> int:
     if args.list_plugins:
         return cmd_list(reg)
 
-    if getattr(args, "list_poc", False) or getattr(args, "poc", None):
+    if (getattr(args, "list_poc", False) or getattr(args, "poc", None)
+            or getattr(args, "poc_follow", None)):
         if cmd_poc is None:
             print("PoC mode is unavailable: " + (poc_error or "poc package missing"),
                   file=sys.stderr)

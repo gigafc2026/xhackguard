@@ -310,8 +310,29 @@ class PocReport:
         return counts
 
     def sorted_findings(self) -> List[PocFinding]:
-        return sorted(self.findings, key=lambda f: (
+        ordered = sorted(self.findings, key=lambda f: (
             -f.status.rank, -f.severity.rank, f.url, f.param))
+        children: Dict[str, List[PocFinding]] = {}
+        roots: List[PocFinding] = []
+        for finding in ordered:
+            extra = finding.extra if isinstance(finding.extra, dict) else {}
+            parent = str(extra.get("follow_of") or "")
+            if parent:
+                children.setdefault(parent, []).append(finding)
+            else:
+                roots.append(finding)
+        out: List[PocFinding] = []
+        placed = set()
+        for finding in roots:
+            out.append(finding)
+            placed.add(id(finding))
+            for child in children.get(finding.fingerprint(), []):
+                out.append(child)
+                placed.add(id(child))
+        for finding in ordered:
+            if id(finding) not in placed:
+                out.append(finding)
+        return out
 
     def retest_counts(self) -> Dict[str, int]:
         counts = {RETEST_NEW: 0, RETEST_EXISTING: 0, RETEST_RESOLVED: 0}

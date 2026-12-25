@@ -6,24 +6,30 @@ endpoint, the live session cookie and a bounded set of options, then reads the
 result back.
 
 Environment:
-  XHG_SQLMAP         path to sqlmap.py, the sqlmap binary, or its folder
-  XHG_SQLMAP_QUERY   run this SQL with --sql-query instead of dumping
-  XHG_SQLMAP_EXTRA   extra arguments, split on spaces
-  XHG_SQLMAP_TIMEOUT seconds per endpoint, default 600
-  XHG_SQLI_TABLE     schema.table:col,col to dump
-  XHG_SQLI_WHERE     condition for the dump
-  XHG_SQLI_ROWS      not used; sqlmap dumps fully
+  XHG_SQLMAP             path to sqlmap.py, the sqlmap binary, or its folder
+  XHG_SQLMAP_QUERY       run this SQL with --sql-query instead of dumping
+  XHG_SQLMAP_EXTRA       extra arguments, split on spaces
+  XHG_SQLMAP_TIMEOUT     seconds per endpoint, default 600
+  XHG_SQLMAP_TECHNIQUE   techniques for --technique, default BEU
+  XHG_SQLMAP_LEVEL       --level 1..5, default 2
+  XHG_SQLMAP_RISK        --risk 1..3, default 2
+  XHG_SQLI_TABLE         schema.table:col,col to dump
+  XHG_SQLI_WHERE         condition for the dump
+  XHG_SQLI_ROWS          row limit for the dump (--stop)
 
 Dumped rows are read from the CSV files sqlmap writes under the output folder.
 
-Follow-up actions (databases, tables, dump, SQL query) run on one finding
-through ``follow_up``. They skip ``--flush-session`` so sqlmap reuses the
-session saved by the first run and does not test the parameter again.
+Follow-up actions (databases, tables, columns, dump, SQL query) run on one
+finding through ``follow_up``. They skip ``--flush-session`` so sqlmap reuses
+the session saved by the first run and does not test the parameter again.
+Follow-up history is kept in ``follow-history.json`` next to the sqlmap
+artifacts, and every saved command has the cookie value redacted.
 """
 
 from __future__ import annotations
 
 import csv
+import json
 import os
 import queue
 import re
@@ -43,15 +49,25 @@ MAX_ENDPOINTS = 3
 DETECT_TIMEOUT = 600
 INJECTABLE_MARKERS = ("is vulnerable", "appears to be", "injection point")
 MAX_LOG_LINES = 80
+MAX_ROWS = 200
+TECHNIQUES = "BEUSTQ"
+DEFAULT_TECHNIQUE = "BEU"
+DEFAULT_LEVEL = 2
+DEFAULT_RISK = 2
+HISTORY_FILE = "follow-history.json"
+NOT_FOLLOWABLE = ("not found", "no injection", "timed out",
+                  "could not be started", "dibatalkan")
 FOLLOW_ACTIONS = {
     "dbs": "Daftar database",
     "tables": "Daftar tabel",
+    "columns": "Daftar kolom",
     "dump": "Dump data",
     "query": "SQL query",
 }
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 STAMP_RE = re.compile(r"^\[\d{1,2}:\d{2}:\d{2}\]")
+STAR_RE = re.compile(r"^\s*\[\*\]\s+(\S.*?)\s*$")
 
 
 def _env(name: str, default: str = "") -> str:
@@ -65,9 +81,55 @@ def _timeout_limit() -> int:
     return DETECT_TIMEOUT
 
 
+def _technique() -> str:
+    raw = _env("XHG_SQLMAP_TECHNIQUE", DEFAULT_TECHNIQUE).upper()
+    cleaned = "".join(ch for ch in raw if ch in TECHNIQUES)
+    return cleaned or DEFAULT_TECHNIQUE
+
+
+def _bounded_env(name: str, default: int, low: int, high: int) -> int:
+    raw = _env(name)
+    if raw.isdigit():
+        return min(high, max(low, int(raw)))
+    return default
+
+
 def _injectable(output: str) -> bool:
     low = output.lower()
     return any(marker in low for marker in INJECTABLE_MARKERS)
+
+
+def is_followable(finding) -> bool:
+    """True when a finding came from sqlmap and has a URL to continue on."""
+    if finding is None:
+        return False
+    if getattr(finding, "plugin_id", "") != "poc.sqlmap":
+        return False
+    url = str(getattr(finding, "url", "") or "")
+    if not url.startswith(("http://", "https://")):
+        return False
+    title = str(getattr(finding, "title", "") or "").lower()
+    if any(part in title for part in NOT_FOLLOWABLE):
+        return False
+    return "sqlmap" in title and any(
+        part in title for part in ("confirmed", "extracted", "follow", "dump"))
+
+
+def redact_command(command) -> list:
+    """Copy the command with cookie values replaced, safe for files."""
+    out = [str(item) for item in (command or [])]
+    index = 0
+    while index < len(out):
+        item = out[index]
+        low = item.lower()
+        if low == "--cookie" and index + 1 < len(out):
+            out[index + 1] = "***"
+            index += 2
+            continue
+        if low.startswith("--cookie="):
+            out[index] = "--cookie=***"
+        index += 1
+    return out
 
 
 def _tool() -> list:
@@ -146,9 +208,9 @@ def _base_args(url: str, outdir: Path, cookie: str = "",
     command = [
         "-u", url,
         "--batch",
-        "--technique=BEU",
-        "--level", "2",
-        "--risk", "2",
+        "--technique=" + _technique(),
+        "--level", str(_bounded_env("XHG_SQLMAP_LEVEL", DEFAULT_LEVEL, 1, 5)),
+        "--risk", str(_bounded_env("XHG_SQLMAP_RISK", DEFAULT_RISK, 1, 3)),
         "--threads", "1",
         "--retries", "1",
         "--timeout", "20",
@@ -166,7 +228,8 @@ def _base_args(url: str, outdir: Path, cookie: str = "",
 
 def follow_command(base: list, url: str, action: str, value: str = "",
                    outdir: Path = None, cookie: str = "",
-                   headers=None) -> list:
+                   headers=None, where: str = "", rows: int = 0,
+                   start: int = 0) -> list:
     """Build the sqlmap command for one follow-up action on a finding."""
     if action not in FOLLOW_ACTIONS:
         raise ValueError("aksi tidak dikenal: " + str(action))
@@ -176,10 +239,17 @@ def follow_command(base: list, url: str, action: str, value: str = "",
     if action == "dbs":
         command += ["--dbs"]
     elif action == "tables":
-        wanted = value.strip().split(".")[0].strip()
+        wanted = (value.strip().split(";")[0].split(":")[0]
+                  .split(".")[0].strip())
         if wanted:
             command += ["-D", wanted]
         command += ["--tables"]
+    elif action == "columns":
+        if database:
+            command += ["-D", database]
+        if table:
+            command += ["-T", table]
+        command += ["--columns"]
     elif action == "dump":
         if database:
             command += ["-D", database]
@@ -187,6 +257,19 @@ def follow_command(base: list, url: str, action: str, value: str = "",
             command += ["-T", table]
         if columns:
             command += ["-C", columns]
+        try:
+            start_n = max(0, int(start or 0))
+            rows_n = max(0, int(rows or 0))
+        except (TypeError, ValueError):
+            start_n, rows_n = 0, 0
+        if start_n:
+            command += ["--start", str(start_n)]
+        if rows_n:
+            stop = start_n + rows_n - 1 if start_n else rows_n
+            command += ["--stop", str(stop)]
+        condition = (where or "").strip()
+        if condition:
+            command += ["--where", condition]
         command += ["--dump"]
     else:
         if not value.strip():
@@ -195,7 +278,8 @@ def follow_command(base: list, url: str, action: str, value: str = "",
     return command
 
 
-def _stream(log, command: list, limit: int, want_code: bool = False) -> tuple:
+def _stream(log, command: list, limit: int, want_code: bool = False,
+            cancel=None) -> tuple:
     """Run sqlmap, forward its progress to the log, and keep all output."""
     process = subprocess.Popen(
         command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -219,16 +303,20 @@ def _stream(log, command: list, limit: int, want_code: bool = False) -> tuple:
     shown = 0
     hidden = 0
     timed_out = False
+    cancelled = False
     while True:
+        if cancel is not None and cancel.is_set():
+            cancelled = True
+            break
         left = deadline - time.monotonic()
         if left <= 0:
             timed_out = True
             break
+        wait = left if cancel is None else min(left, 0.2)
         try:
-            raw = box.get(timeout=left)
+            raw = box.get(timeout=wait)
         except queue.Empty:
-            timed_out = True
-            break
+            continue
         if raw is None:
             break
         lines.append(raw)
@@ -244,7 +332,7 @@ def _stream(log, command: list, limit: int, want_code: bool = False) -> tuple:
             continue
         shown += 1
         log("sqlmap: " + cleaned[:220])
-    if timed_out:
+    if timed_out or cancelled:
         try:
             process.kill()
         except OSError:
@@ -253,27 +341,98 @@ def _stream(log, command: list, limit: int, want_code: bool = False) -> tuple:
         process.wait(timeout=5)
     except Exception:
         pass
-    if timed_out:
+    if cancelled:
+        log("sqlmap: dibatalkan, proses dihentikan")
+    elif timed_out:
         log(f"sqlmap: timeout setelah {limit} detik, proses dihentikan")
     if hidden:
         log(f"sqlmap: {hidden} baris lain tidak ditampilkan, lihat sqlmap.txt")
     text = "".join(lines)
     if want_code:
-        return text, timed_out, process.returncode
-    return text, timed_out
+        return text, timed_out, cancelled, process.returncode
+    return text, timed_out, cancelled
+
+
+def _pipe_cells(line: str):
+    """Cells of a sqlmap table row, or None when the line is not one."""
+    text = ANSI_RE.sub("", line or "").strip()
+    if len(text) < 2 or not (text.startswith("|") and text.endswith("|")):
+        return None
+    inner = text[1:-1]
+    cells = [cell.strip() for cell in inner.split("|")]
+    if not any(cells):
+        return None
+    return cells
+
+
+def _parse_list(action: str, output: str) -> list:
+    """Names listed by --dbs, --tables or --columns, in output order."""
+    text = ANSI_RE.sub("", output or "")
+    names = []
+
+    def add(name: str) -> None:
+        name = str(name or "").strip().strip("`\"'")
+        if not name or name.lower() in ("column", "type", "null", "default"):
+            return
+        if name not in names:
+            names.append(name)
+
+    if action == "dbs":
+        for line in text.splitlines():
+            match = STAR_RE.match(line)
+            if match:
+                add(match.group(1))
+    elif action == "tables":
+        for line in text.splitlines():
+            cells = _pipe_cells(line)
+            if cells is not None and len(cells) == 1:
+                add(cells[0])
+        if not names:
+            for line in text.splitlines():
+                match = STAR_RE.match(line)
+                if match:
+                    add(match.group(1))
+    elif action == "columns":
+        for line in text.splitlines():
+            cells = _pipe_cells(line)
+            if cells is not None and len(cells) >= 2:
+                add(cells[0])
+    return names[:MAX_ROWS]
+
+
+def _query_rows(output: str) -> list:
+    """Rows of a --sql-query result table read back from stdout."""
+    rows = []
+    for line in ANSI_RE.sub("", output or "").splitlines():
+        cells = _pipe_cells(line)
+        if cells is None:
+            continue
+        rows.append("sqlmap :: " + " | ".join(cells))
+        if len(rows) >= MAX_ROWS:
+            break
+    return rows
+
+
+def _stream_follow(say, command: list, limit: int, cancel=None) -> tuple:
+    return _stream(say, command, limit, True, cancel)
 
 
 def follow_up(url: str, action: str, value: str = "", *, cookie: str = "",
               headers=None, outdir=None, limit: int = None,
-              log=None) -> dict:
+              log=None, where: str = "", rows: int = 0, start: int = 0,
+              cancel=None) -> dict:
     """Run one follow-up action on a known URL, reusing sqlmap's session."""
     say = log or (lambda _message: None)
     base = _tool()
+    label = FOLLOW_ACTIONS.get(action, action)
     empty = {"ok": False, "error": "", "command": [], "output": "",
-             "rows": [], "file": "", "timed_out": False}
+             "rows": [], "lists": [], "file": "", "timed_out": False,
+             "cancelled": False, "label": label, "value": value or ""}
     if not base:
         return dict(empty, error="sqlmap tidak ditemukan; isi Path sqlmap di "
                                   "tab PoC")
+    if cancel is not None and cancel.is_set():
+        return dict(empty, error="dibatalkan", cancelled=True)
     folder = Path(outdir) if outdir else Path("poc_out") / "sqlmap"
     try:
         folder.mkdir(parents=True, exist_ok=True)
@@ -281,38 +440,54 @@ def follow_up(url: str, action: str, value: str = "", *, cookie: str = "",
         pass
     try:
         command = follow_command(base, url, action, value, folder, cookie,
-                                 headers)
+                                 headers, where=where, rows=rows, start=start)
     except ValueError as exc:
         return dict(empty, error=str(exc))
     before = _csv_snapshot(folder)
-    say("sqlmap: tindak lanjut " + FOLLOW_ACTIONS[action].lower()
-        + " di " + url)
+    say("sqlmap: tindak lanjut " + label.lower() + " di " + url)
     try:
-        output, timed_out, code = _stream(say, command,
-                                         limit or _timeout_limit(), True)
+        output, timed_out, cancelled, code = _stream_follow(
+            say, command, limit or _timeout_limit(), cancel)
     except OSError as exc:
         say("sqlmap: gagal dijalankan: " + str(exc))
         return dict(empty, error=str(exc), command=command)
-    rows = _rows_from(folder, before)
+    rows_found = _rows_from(folder, before)
+    if action == "query" and not rows_found:
+        rows_found = _query_rows(output)
+    lists = _parse_list(action, output)
     target = folder / ("follow-" + action + ".txt")
     try:
-        target.write_text(" ".join(command) + "\n\n" + output, "utf-8")
+        target.write_text(" ".join(redact_command(command)) + "\n\n" + output,
+                          "utf-8")
     except OSError:
         target = None
-    failed = (not timed_out) and code not in (0, None)
-    error = "timeout" if timed_out else (
-        f"sqlmap keluar dengan kode {code}" if failed else "")
-    if timed_out:
+    failed = (not timed_out and not cancelled
+              and code not in (0, None))
+    if cancelled:
+        error = "dibatalkan"
+    elif timed_out:
+        error = "timeout"
+    elif failed:
+        error = f"sqlmap keluar dengan kode {code}"
+    else:
+        error = ""
+    if cancelled:
+        say("sqlmap: tindak lanjut dibatalkan")
+    elif timed_out:
         say(f"sqlmap: timeout {limit or _timeout_limit()} detik saat tindak lanjut")
     elif failed:
         say("sqlmap: " + error)
-    return {"ok": not timed_out and not failed,
+    return {"ok": not timed_out and not cancelled and not failed,
             "error": error,
             "timed_out": timed_out,
+            "cancelled": cancelled,
             "command": command,
             "output": output,
-            "rows": rows,
-            "file": str(target) if target else ""}
+            "rows": rows_found,
+            "lists": lists,
+            "file": str(target) if target else "",
+            "label": label,
+            "value": value or ""}
 
 
 def _rows_from(folder: Path, before: dict = None) -> list:
@@ -333,9 +508,148 @@ def _rows_from(folder: Path, before: dict = None) -> list:
                         lines.append(path.name + " :: " + " | ".join(row))
         except OSError:
             continue
-        if len(lines) >= 200:
+        if len(lines) >= MAX_ROWS:
             break
     return lines
+
+
+# --------------------------------------------------------------------------- #
+# Follow-up history
+# --------------------------------------------------------------------------- #
+def _history_path(folder) -> Path:
+    return Path(folder) / HISTORY_FILE
+
+
+def load_history(folder) -> dict:
+    try:
+        data = json.loads(_history_path(folder).read_text("utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def history_for(folder, key: str) -> list:
+    entries = load_history(folder).get(str(key or ""))
+    return list(entries) if isinstance(entries, list) else []
+
+
+def append_history(folder, key: str, action: str, value: str,
+                   result: dict) -> dict:
+    """Add one follow-up attempt to follow-history.json, cookie redacted."""
+    folder = Path(folder)
+    entry = {
+        "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "action": action,
+        "label": FOLLOW_ACTIONS.get(action, action),
+        "value": str(value or ""),
+        "command": " ".join(redact_command(result.get("command") or [])),
+        "ok": bool(result.get("ok")),
+        "error": str(result.get("error") or ""),
+        "rows": len(result.get("rows") or []),
+        "file": str(result.get("file") or ""),
+    }
+    data = load_history(folder)
+    name = str(key or "")
+    items = data.get(name)
+    if not isinstance(items, list):
+        items = []
+    items.append(entry)
+    data[name] = items[-50:]
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        _history_path(folder).write_text(
+            json.dumps(data, indent=2, ensure_ascii=False) + "\n", "utf-8")
+    except OSError:
+        pass
+    return entry
+
+
+# --------------------------------------------------------------------------- #
+# Follow-up findings (shared by the UI and the CLI)
+# --------------------------------------------------------------------------- #
+def _artifact_rel(path, outdir) -> list:
+    if not path:
+        return []
+    try:
+        target = Path(path).resolve()
+        base = Path(outdir).resolve().parent.parent
+        return [target.relative_to(base).as_posix()]
+    except Exception:
+        return [str(path).replace("\\", "/")]
+
+
+def make_follow_finding(finding, action: str, result: dict):
+    """Build the PocFinding for a successful follow-up, or None."""
+    from core.poc_api import PocFinding, Status
+
+    label = result.get("label") or FOLLOW_ACTIONS.get(action, action)
+    rows = result.get("rows") or []
+    lists = result.get("lists") or []
+    output = result.get("output") or ""
+    extra = dict(getattr(finding, "extra", None) or {})
+    extra["follow_of"] = finding.fingerprint()
+    extra["follow_of_title"] = finding.title
+    extra["follow_action"] = action
+    extra["follow_value"] = str(result.get("value") or "")
+    url = str(extra.get("sqlmap_url") or finding.url)
+    outdir = str(extra.get("sqlmap_out") or Path("poc_out") / "sqlmap")
+    path = result.get("file") or ""
+    artifacts = _artifact_rel(path, outdir)
+    common = dict(
+        status=Status.CONFIRMED, confidence="high", category="poc.sqli",
+        url=url, param=finding.param, method=finding.method or "GET",
+        description="Follow-up from the selected sqlmap finding; sqlmap "
+                    "reused its saved session instead of a new scan.",
+        remediation="Prepared statements for every parameter.",
+        cwe="CWE-89", owasp="A03:2021", plugin_id="poc.sqlmap",
+        artifacts=artifacts, extra=extra)
+    if rows:
+        return PocFinding(
+            title="sqlmap follow-up: dumped rows (" + label.lower() + ")",
+            severity=Severity.CRITICAL,
+            evidence="\n".join(rows[:120])[:4000],
+            impact="Data behind the endpoint is readable.",
+            tags=["sqli", "sqlmap", "dump", "follow-up"], **common)
+    if lists:
+        return PocFinding(
+            title="sqlmap follow-up: " + label.lower(),
+            severity=Severity.HIGH,
+            evidence="\n".join(lists[:120])[:4000],
+            impact="The schema behind the endpoint is readable.",
+            tags=["sqli", "sqlmap", "follow-up"], **common)
+    tail = output.strip()[-2000:]
+    if not tail:
+        return None
+    return PocFinding(
+        title="sqlmap follow-up: " + label.lower(),
+        severity=Severity.HIGH, evidence=tail,
+        impact="The parameter reaches the query.",
+        tags=["sqli", "sqlmap", "follow-up"], **common)
+
+
+def add_follow_finding(report, new_finding) -> None:
+    """Append a follow-up finding to the report's sqlmap result."""
+    from core.poc_api import PocResult
+
+    target = None
+    for item in report.results:
+        if item.plugin_id == "poc.sqlmap":
+            target = item
+            break
+    if target is None:
+        target = PocResult(plugin_id="poc.sqlmap",
+                           plugin_name="sqlmap (delegated)")
+        report.results.append(target)
+    target.findings.append(new_finding)
+
+
+def record_follow(report, finding, action: str, result: dict):
+    """Build and attach the follow-up finding; returns it or None."""
+    new_finding = make_follow_finding(finding, action, result)
+    if new_finding is None:
+        return None
+    add_follow_finding(report, new_finding)
+    return new_finding
 
 
 class SqlmapRun(PocPlugin):
@@ -373,20 +687,72 @@ class SqlmapRun(PocPlugin):
         targets = [item.url for item in ctx.endpoints() if item.params]
         if isinstance(own, str) and own and own not in targets:
             targets.insert(0, own)
+        targets = targets[:MAX_ENDPOINTS]
 
-        for url in targets[:MAX_ENDPOINTS]:
-            if self._run_one(ctx, base, url):
-                return
+        outdir = _artifact_dir(ctx)
+        tested = []
+        found = 0
+        stopped = False
+        for url in targets:
+            outcome = self._run_one(ctx, base, url, tested)
+            if outcome == "injectable":
+                found += 1
+            elif outcome == "error":
+                stopped = True
+                break
 
-        ctx.emit(
-            title="sqlmap found no injection on the crawled endpoints",
-            severity=Severity.INFO, status=Status.OBSERVED, confidence="medium",
-            category="poc.sqli", url=str(own or ""), method="GET",
-            description="sqlmap was run against every candidate endpoint and "
-                        "reported nothing injectable.",
-            impact="Nothing to extract.",
-            remediation="Raise --level or --risk, or supply a login.",
-            cwe="CWE-89", owasp="A03:2021", tags=["sqli", "sqlmap"])
+        rel = self._write_tested(ctx, outdir, tested)
+        test_lines = [f"{outcome:<10} {url}" for url, outcome in tested]
+        tested_summary = "; ".join(f"{url} [{outcome}]"
+                                   for url, outcome in tested)
+
+        if found == 0 and not stopped:
+            finding = ctx.emit(
+                title="sqlmap found no injection on the crawled endpoints",
+                severity=Severity.INFO, status=Status.OBSERVED,
+                confidence="medium", category="poc.sqli", url=str(own or ""),
+                method="GET",
+                evidence="\n".join(test_lines) or "no endpoint was tested",
+                description=f"sqlmap was run against {len(tested)} candidate "
+                            "endpoint(s) and reported nothing injectable.",
+                impact="Nothing to extract.",
+                remediation="Raise --level or --risk, or supply a login.",
+                cwe="CWE-89", owasp="A03:2021",
+                tags=["sqli", "sqlmap", "tested"],
+                extra={"sqlmap_out": str(outdir),
+                       "sqlmap_tested": tested_summary})
+
+        self._decorate(ctx, tested_summary, rel)
+
+    def _write_tested(self, ctx: PocContext, outdir: Path, tested: list) -> str:
+        lines = [f"{outcome:<10} {url}" for url, outcome in tested]
+        path = Path(outdir) / "targets.txt"
+        try:
+            path.write_text("\n".join(lines) + ("\n" if lines else ""),
+                            "utf-8")
+        except OSError:
+            return ""
+        base = ctx.artifacts_dir
+        if not base:
+            raw = ctx.config.get("artifacts_dir")
+            base = Path(raw) if raw else None
+        if base:
+            try:
+                return path.resolve().relative_to(
+                    Path(base).resolve().parent).as_posix()
+            except Exception:
+                pass
+        return str(path).replace("\\", "/")
+
+    def _decorate(self, ctx: PocContext, tested_summary: str, rel: str) -> None:
+        for finding in ctx.findings():
+            extra = finding.extra if isinstance(finding.extra, dict) else {}
+            extra["sqlmap_tested"] = tested_summary
+            if rel:
+                extra["sqlmap_tested_file"] = rel
+                if rel not in finding.artifacts:
+                    finding.artifacts.append(rel)
+            finding.extra = extra
 
     def _command(self, ctx: PocContext, base: list, url: str,
                  outdir: Path) -> list:
@@ -407,6 +773,9 @@ class SqlmapRun(PocPlugin):
                 command += ["-T", table]
             if columns:
                 command += ["-C", columns]
+            limit = _env("XHG_SQLI_ROWS")
+            if limit.isdigit() and int(limit) > 0:
+                command += ["--stop", str(int(limit))]
             condition = _env("XHG_SQLI_WHERE")
             if condition:
                 command += ["--where", condition]
@@ -421,7 +790,14 @@ class SqlmapRun(PocPlugin):
         """Run sqlmap, forward its progress to the log, and keep all output."""
         return _stream(ctx.log, command, limit)
 
-    def _run_one(self, ctx: PocContext, base: list, url: str) -> bool:
+    def _run_one(self, ctx: PocContext, base: list, url: str,
+                 tested: list = None) -> str:
+        """Run one endpoint and return clean, injectable, timeout or error."""
+        def mark(outcome: str) -> str:
+            if tested is not None:
+                tested.append((url, outcome))
+            return outcome
+
         outdir = _artifact_dir(ctx)
         limit = _timeout_limit()
         command = self._command(ctx, base, url, outdir)
@@ -429,21 +805,21 @@ class SqlmapRun(PocPlugin):
         ctx.log("sqlmap: menjalankan " + url)
 
         try:
-            output, timed_out = self._run_stream(ctx, command, limit)
+            output, timed_out, _cancelled = self._run_stream(ctx, command, limit)
         except OSError as exc:
             ctx.log("sqlmap: gagal dijalankan: " + str(exc))
             ctx.emit(
                 title="sqlmap could not be started",
                 severity=Severity.INFO, status=Status.OBSERVED, confidence="high",
                 category="poc.sqli", url=url, method="GET",
-                evidence=" ".join(command) + "\n\n" + str(exc),
+                evidence=" ".join(redact_command(command)) + "\n\n" + str(exc),
                 description="The command was built but the process failed.",
                 impact="No delegated run.",
                 remediation="Check XHG_SQLMAP.",
                 cwe="CWE-89", owasp="A03:2021", tags=["sqli", "sqlmap"])
-            return True
+            return mark("error")
 
-        text = " ".join(command) + "\n\n" + output
+        text = " ".join(redact_command(command)) + "\n\n" + output
         try:
             (outdir / "sqlmap.txt").write_text(text, "utf-8")
         except OSError:
@@ -462,11 +838,11 @@ class SqlmapRun(PocPlugin):
                 remediation="Raise the sqlmap timeout field (XHG_SQLMAP_TIMEOUT), "
                             "or narrow with -p.",
                 cwe="CWE-89", owasp="A03:2021", tags=["sqli", "sqlmap"])
-            return True
+            return mark("timeout")
 
         if not _injectable(output):
             ctx.log("sqlmap: tidak ada injeksi di " + url)
-            return False
+            return mark("clean")
 
         payloads = [line.strip() for line in output.splitlines()
                     if "Payload:" in line][:6]
@@ -475,8 +851,8 @@ class SqlmapRun(PocPlugin):
 
         ctx.log("sqlmap: injeksi ditemukan di " + url)
         follow_hint = (" Select this finding and use Tindak lanjut sqlmap "
-                       "(Daftar database, Daftar tabel, Dump data, SQL query) "
-                       "to continue without scanning again.")
+                       "(Daftar database, Daftar tabel, Daftar kolom, Dump data, "
+                       "SQL query) to continue without scanning again.")
         extra = {"sqlmap_url": url, "sqlmap_out": str(outdir)}
         if rows:
             ctx.emit(
@@ -490,7 +866,7 @@ class SqlmapRun(PocPlugin):
                 remediation="Prepared statements for every parameter.",
                 cwe="CWE-89", owasp="A03:2021",
                 tags=["sqli", "sqlmap", "dump"], extra=extra)
-            return True
+            return mark("injectable")
 
         ctx.emit(
             title="sqlmap confirmed an injection",
@@ -503,4 +879,4 @@ class SqlmapRun(PocPlugin):
             remediation="Prepared statements for every parameter.",
             cwe="CWE-89", owasp="A03:2021", tags=["sqli", "sqlmap"],
             extra=extra)
-        return True
+        return mark("injectable")

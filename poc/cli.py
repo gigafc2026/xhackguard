@@ -50,6 +50,27 @@ def add_arguments(parser) -> None:
     group.add_argument("--poc-out", metavar="DIR", help="artifact folder")
     group.add_argument("--poc-json", metavar="FILE", help="write JSON results")
     group.add_argument("--poc-md", metavar="FILE", help="write Markdown results")
+    group.add_argument("--poc-follow", metavar="FINDING",
+                       help="run a sqlmap follow-up on a finding from poc-report.json "
+                            "(fingerprint, number, URL, or 'list')")
+    group.add_argument("--follow-action",
+                       choices=["dbs", "tables", "columns", "dump", "query"],
+                       default="dbs",
+                       help="sqlmap follow-up action (default: dbs)")
+    group.add_argument("--follow-value", default="", metavar="VALUE",
+                       help="DB[.table[:col,col]] or SQL for the follow-up")
+    group.add_argument("--follow-where", default="", metavar="SQL",
+                       help="WHERE condition for a dump follow-up")
+    group.add_argument("--follow-rows", type=int, default=0, metavar="N",
+                       help="maximum dump rows (sqlmap --stop)")
+    group.add_argument("--follow-start", type=int, default=0, metavar="N",
+                       help="first dump row (sqlmap --start)")
+    group.add_argument("--sqlmap-technique", default="", metavar="BEU",
+                       help="sqlmap techniques (default: BEU)")
+    group.add_argument("--sqlmap-level", type=int, default=0,
+                       help="sqlmap --level 1-5 (default: 2)")
+    group.add_argument("--sqlmap-risk", type=int, default=0,
+                       help="sqlmap --risk 1-3 (default: 2)")
     group.add_argument("--poc-html", metavar="FILE", help="write an HTML PoC report")
     group.add_argument("--poc-sarif", metavar="FILE", help="write a SARIF 2.1.0 PoC report")
     group.add_argument("--poc-har", metavar="FILE", help="write the raw traffic as HAR")
@@ -230,6 +251,185 @@ def _build_options(PocOptions, values: dict):
     return PocOptions(**{k: v for k, v in values.items() if k in known}), unknown
 
 
+def _pick_follow(candidates, arg: str):
+    """Find the follow-up target by number, fingerprint or URL."""
+    text = str(arg or "").strip()
+    if not text:
+        return None
+    if text.isdigit():
+        index = int(text)
+        if 1 <= index <= len(candidates):
+            return candidates[index - 1]
+    for finding in candidates:
+        if finding.fingerprint() == text:
+            return finding
+    for finding in candidates:
+        if finding.fingerprint().startswith(text):
+            return finding
+    for finding in candidates:
+        if finding.url == text:
+            return finding
+    for finding in candidates:
+        if text in finding.url:
+            return finding
+    return None
+
+
+def _follow_folder(args):
+    """Artifact folder holding poc-report.json for a CLI follow-up."""
+    if args.poc_out:
+        return Path(args.poc_out)
+    if args.poc:
+        host = urlsplit(args.poc).netloc.replace(":", "_") or "target"
+        plain = Path("poc_out") / host
+        if (plain / "poc-report.json").is_file():
+            return plain
+        matches = []
+        root = Path("poc_out")
+        if root.is_dir():
+            for folder in root.glob(host + "-*"):
+                report_path = folder / "poc-report.json"
+                if report_path.is_file():
+                    try:
+                        stamp = report_path.stat().st_mtime
+                    except OSError:
+                        stamp = 0.0
+                    matches.append((stamp, str(folder), folder))
+        if matches:
+            matches.sort(key=lambda item: item[0], reverse=True)
+            return matches[0][2]
+    return None
+
+
+def _poc_follow(args) -> int:
+    """Run one sqlmap follow-up from the CLI and sync the report files."""
+    try:
+        from core import baseline
+        from . import report as report_writer
+        from . import retest as retest_mod
+        from . import session_store
+        from .plugins import sqlmap as sqlmap_plugin
+    except Exception as exc:
+        print(f"poc import failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+
+    folder = _follow_folder(args)
+    if folder is None:
+        print("follow-up needs --poc-out DIR, or --poc URL with an existing "
+              "report", file=sys.stderr)
+        return 2
+    report_path = folder / "poc-report.json"
+    if not report_path.is_file():
+        print(f"report not found: {report_path}", file=sys.stderr)
+        return 2
+    try:
+        report = report_writer.load_json(report_path)
+    except Exception as exc:
+        print(f"report error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+
+    candidates = [finding for finding in report.findings
+                  if sqlmap_plugin.is_followable(finding)]
+    wanted = str(args.poc_follow or "").strip()
+    if wanted.lower() in ("list", "ls"):
+        for index, finding in enumerate(candidates, 1):
+            print(f"{index:>3}  {finding.fingerprint()}  "
+                  f"{finding.title}  {finding.url}")
+        if not candidates:
+            print("no followable sqlmap finding in " + str(report_path))
+        return 0
+
+    target = _pick_follow(candidates, wanted)
+    if target is None:
+        print(f"finding not found: {wanted}", file=sys.stderr)
+        if candidates:
+            print("use --poc-follow list to see the followable findings",
+                  file=sys.stderr)
+        return 2
+
+    action = args.follow_action or "dbs"
+    value = args.follow_value or ""
+    if action == "query" and not value.strip():
+        print("follow-up error: --follow-value SQL is needed for action query",
+              file=sys.stderr)
+        return 2
+
+    extra = target.extra if isinstance(target.extra, dict) else {}
+    url = str(extra.get("sqlmap_url") or target.url)
+    outdir = str(extra.get("sqlmap_out") or (folder / "sqlmap"))
+    session = session_store.load(folder)
+    cookie = args.cookie or session.get("cookie", "")
+    headers = _headers(args.header)
+    session_ua = session.get("user_agent", "")
+    if session_ua and not any(str(key).lower() == "user-agent"
+                              for key in headers):
+        headers["User-Agent"] = session_ua
+
+    result = sqlmap_plugin.follow_up(
+        url, action, value, cookie=cookie, headers=headers, outdir=outdir,
+        where=args.follow_where or "", rows=args.follow_rows or 0,
+        start=args.follow_start or 0,
+        log=lambda message: print("  " + message, flush=True))
+    try:
+        sqlmap_plugin.append_history(outdir, target.fingerprint(), action,
+                                     value, result)
+    except Exception as exc:
+        print(f"history write failed: {exc}", file=sys.stderr)
+
+    label = result.get("label") or action
+    rows = result.get("rows") or []
+    lists = result.get("lists") or []
+    if result.get("cancelled"):
+        print(f"\n{label}: dibatalkan")
+    elif result.get("timed_out"):
+        print(f"\n{label}: timeout")
+    elif not result.get("ok"):
+        print(f"\n{label}: gagal: {result.get('error') or 'tidak diketahui'}")
+    else:
+        print(f"\n{label}: selesai")
+    if rows:
+        print(f"rows ({len(rows)}):")
+        for row in rows[:40]:
+            print("  " + row)
+        if len(rows) > 40:
+            print(f"  ... {len(rows) - 40} more in "
+                  f"{result.get('file') or 'the artifact file'}")
+    elif lists:
+        print(f"daftar ({len(lists)}):")
+        for name in lists[:120]:
+            print("  " + name)
+    elif not result.get("ok") and (result.get("output") or "").strip():
+        for line in (result.get("output") or "").strip().splitlines()[-20:]:
+            print("  " + line)
+    if result.get("file"):
+        print("file      -> " + str(result["file"]))
+    if not result.get("ok"):
+        return 1
+
+    new_finding = sqlmap_plugin.record_follow(report, target, action, result)
+    snapshot = folder / "poc-retest.json"
+    if snapshot.is_file():
+        try:
+            known = baseline.load(snapshot)
+            items = baseline.load_items(snapshot)
+            retest_mod.apply(report, known, items)
+            fresh = {finding.fingerprint(): baseline.item_from_finding(finding)
+                     for finding in report.findings}
+            baseline.save(snapshot, set(fresh), report.target, details=fresh)
+        except Exception as exc:
+            print(f"retest sync failed: {exc}", file=sys.stderr)
+    elif new_finding is not None and not new_finding.retest:
+        new_finding.retest = retest_mod.RETEST_NEW
+    try:
+        report_writer.sync_reports(report, folder)
+    except Exception as exc:
+        print(f"report sync failed: {exc}", file=sys.stderr)
+    if new_finding is not None:
+        print(f"finding   -> {new_finding.fingerprint()} {new_finding.title}")
+        print(f"reports   -> {folder}")
+    return 0
+
+
 def cmd_poc(args) -> int:
     try:
         from core import baseline
@@ -258,7 +458,10 @@ def cmd_poc(args) -> int:
         print("no PoC modules loaded", file=sys.stderr)
         return 2
 
-    if target_mod.looks_bare(args.poc):
+    if getattr(args, "poc_follow", None):
+        return _poc_follow(args)
+
+    if args.poc and target_mod.looks_bare(args.poc):
         try:
             args.poc, how = target_mod.normalize(
                 args.poc, timeout=args.http_timeout or 8.0,
@@ -331,6 +534,12 @@ def cmd_poc(args) -> int:
 
     os.environ["XHG_SHELL_DIR"] = args.shell_dir or ""
     os.environ["XHG_SHELL_URL"] = args.shell_url or ""
+    if getattr(args, "sqlmap_technique", ""):
+        os.environ["XHG_SQLMAP_TECHNIQUE"] = args.sqlmap_technique
+    if getattr(args, "sqlmap_level", 0):
+        os.environ["XHG_SQLMAP_LEVEL"] = str(args.sqlmap_level)
+    if getattr(args, "sqlmap_risk", 0):
+        os.environ["XHG_SQLMAP_RISK"] = str(args.sqlmap_risk)
 
     values = dict(
         url=args.poc,
@@ -459,6 +668,11 @@ def cmd_poc(args) -> int:
 
     folder.mkdir(parents=True, exist_ok=True)
     report_writer.write_markdown(report, folder / "poc-report.md")
+    try:
+        report_writer.write_json(report, folder / "poc-report.json")
+        report_writer.write_index(report, folder)
+    except OSError as exc:
+        print(f"report write failed: {exc}", file=sys.stderr)
     if args.poc_json:
         report_writer.write_json(report, Path(args.poc_json))
         print(f"JSON      -> {args.poc_json}")

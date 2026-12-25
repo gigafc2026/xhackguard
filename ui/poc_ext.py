@@ -20,14 +20,15 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from poc import auth, crawler
-from poc.plugins.sqlmap import FOLLOW_ACTIONS
+from poc import auth, crawler, session_store
+from poc.plugins.sqlmap import (FOLLOW_ACTIONS, add_follow_finding,
+                                append_history, history_for, is_followable,
+                                make_follow_finding)
 
 LT = chr(60)
 GT = chr(62)
 
 FOLLOW_KEYS = {label: key for key, label in FOLLOW_ACTIONS.items()}
-_SQLMAP_SKIP = ("not found", "no injection", "timed out", "could not be started")
 
 
 def _ev(name: str) -> str:
@@ -36,18 +37,10 @@ def _ev(name: str) -> str:
 
 def _followable(finding) -> bool:
     """True when a finding came from sqlmap and has a URL to continue on."""
-    if finding is None:
+    try:
+        return is_followable(finding)
+    except Exception:
         return False
-    if getattr(finding, "plugin_id", "") != "poc.sqlmap":
-        return False
-    url = str(getattr(finding, "url", "") or "")
-    if not url.startswith(("http://", "https://")):
-        return False
-    title = str(getattr(finding, "title", "") or "").lower()
-    if any(part in title for part in _SQLMAP_SKIP):
-        return False
-    return "sqlmap" in title and any(
-        part in title for part in ("confirmed", "extracted", "follow", "dump"))
 
 
 class PocExt:
@@ -60,6 +53,10 @@ class PocExt:
         self._captcha_event = threading.Event()
         self._follow_finding = None
         self._follow_busy = False
+        self._follow_cancel = None
+        self._follow_pick_action = ""
+        self._follow_pick_base = ""
+        self._follow_db = ""
         self._last_options = None
         super().__init__(*args, **kwargs)
         self.after_idle(self._build_ext)
@@ -103,6 +100,7 @@ class PocExt:
         self._on_done = self._on_done_ext
         self._work = self._work_ext
         self._bootstrap = self._bootstrap_ext
+        self.stop = self._stop_ext
         try:
             self.btn_run.config(command=self._start_ext)
         except Exception as exc:
@@ -154,12 +152,24 @@ class PocExt:
         ttk.Entry(sqlmaprow, textvariable=self.var_sqlmap_timeout, width=6).pack(
             side="left")
 
+        tunerow = self._row(self)
+        ttk.Label(tunerow, text="Teknik sqlmap").pack(side="left")
+        self.var_sqlmap_technique = tk.StringVar(value="BEU")
+        ttk.Entry(tunerow, textvariable=self.var_sqlmap_technique,
+                  width=8).pack(side="left", padx=(2, 10))
+        ttk.Label(tunerow, text="Level").pack(side="left")
+        self.var_sqlmap_level = tk.StringVar(value="2")
+        ttk.Entry(tunerow, textvariable=self.var_sqlmap_level, width=3).pack(
+            side="left", padx=(2, 10))
+        ttk.Label(tunerow, text="Risk").pack(side="left")
+        self.var_sqlmap_risk = tk.StringVar(value="2")
+        ttk.Entry(tunerow, textvariable=self.var_sqlmap_risk, width=3).pack(
+            side="left", padx=(2, 10))
+        ttk.Label(tunerow, text="B E U S T Q / level 1-5 / risk 1-3").pack(
+            side="left")
+
         # Semua baris ekstensi harus berada sebelum panel yang melebar,
         # kalau tidak baris terakhir akan terpotong di bawah panel.
-        self._place_pin_row(pinrow)
-        self._place_row(shellrow, pinrow)
-        self._place_row(sqlmaprow, shellrow)
-
         followrow = self._row(self)
         ttk.Label(followrow, text="Tindak lanjut sqlmap").pack(side="left")
         self.var_follow = tk.StringVar(value=FOLLOW_ACTIONS["dump"])
@@ -174,11 +184,41 @@ class PocExt:
         self.btn_follow = ttk.Button(followrow, text="Jalankan", width=10,
                                      command=self.run_follow, state="disabled")
         self.btn_follow.pack(side="left")
+        self.btn_follow_stop = ttk.Button(followrow, text="Stop", width=6,
+                                          command=self.stop_follow,
+                                          state="disabled")
+        self.btn_follow_stop.pack(side="left", padx=(4, 0))
+
+        followoptrow = self._row(self)
+        ttk.Label(followoptrow, text="Where").pack(side="left")
+        self.var_follow_where = tk.StringVar()
+        ttk.Entry(followoptrow, textvariable=self.var_follow_where,
+                  width=24).pack(side="left", padx=(2, 8))
+        ttk.Label(followoptrow, text="Mulai").pack(side="left")
+        self.var_follow_start = tk.StringVar()
+        ttk.Entry(followoptrow, textvariable=self.var_follow_start,
+                  width=5).pack(side="left", padx=(2, 8))
+        ttk.Label(followoptrow, text="Baris").pack(side="left")
+        self.var_follow_rows = tk.StringVar()
+        ttk.Entry(followoptrow, textvariable=self.var_follow_rows,
+                  width=5).pack(side="left", padx=(2, 10))
+        ttk.Label(followoptrow, text="Pilih dari hasil").pack(side="left")
+        self.var_follow_pick = tk.StringVar()
+        self.cmb_follow_pick = ttk.Combobox(
+            followoptrow, textvariable=self.var_follow_pick,
+            state="readonly", width=20, values=[])
+        self.cmb_follow_pick.pack(side="left", padx=(2, 0))
+        self.cmb_follow_pick.bind(_ev("ComboboxSelected"), self._follow_pick)
+
+        self._place_pin_row(pinrow)
         anchor = self._expanding_anchor()
+        rows = (shellrow, sqlmaprow, tunerow, followrow, followoptrow)
         if anchor is not None:
-            self._place_row(followrow, anchor)
+            for row in rows:
+                self._place_row(row, anchor)
         else:
-            followrow.pack(fill="x", pady=(0, 2))
+            for row in rows:
+                row.pack(fill="x", pady=(0, 2))
         self._dbg("BUILD done")
 
     def _expanding_anchor(self):
@@ -352,6 +392,46 @@ class PocExt:
 
     # -- jalankan -------------------------------------------------------- #
 
+    def _sqlmap_tuning(self):
+        """Validasi teknik, level dan risk sqlmap lalu pasang ke environment."""
+        try:
+            tech = self.var_sqlmap_technique.get().strip().upper() or "BEU"
+        except Exception:
+            tech = "BEU"
+        tech = "".join(ch for ch in tech if ch in "BEUSTQ") or "BEU"
+        try:
+            level_raw = self.var_sqlmap_level.get().strip()
+        except Exception:
+            level_raw = "2"
+        try:
+            risk_raw = self.var_sqlmap_risk.get().strip()
+        except Exception:
+            risk_raw = "2"
+        level = (int(level_raw) if level_raw.isdigit()
+                 and 1 <= int(level_raw) <= 5 else 2)
+        risk = (int(risk_raw) if risk_raw.isdigit()
+                and 1 <= int(risk_raw) <= 3 else 2)
+        os.environ["XHG_SQLMAP_TECHNIQUE"] = tech
+        os.environ["XHG_SQLMAP_LEVEL"] = str(level)
+        os.environ["XHG_SQLMAP_RISK"] = str(risk)
+        return tech, level, risk
+
+    def _save_session(self, options) -> None:
+        try:
+            folder = (getattr(options, "artifacts_dir", None)
+                      or getattr(self, "artifacts_dir", None))
+            if not folder:
+                return
+            headers = dict(getattr(options, "headers", {}) or {})
+            agent = ""
+            for key, value in headers.items():
+                if str(key).lower() == "user-agent":
+                    agent = str(value)
+            session_store.save(folder, getattr(options, "cookie", "") or "",
+                               agent)
+        except Exception as exc:
+            self._dbg("SESSION save " + repr(exc))
+
     def _start_ext(self):
         """Baca kolom shell dan sqlmap di thread utama, lalu jalankan start asli."""
         try:
@@ -365,6 +445,7 @@ class PocExt:
             os.environ["XHG_SHELL_URL"] = self._shell_env[1]
             os.environ["XHG_SQLMAP"] = self._shell_env[2]
             os.environ["XHG_SQLMAP_TIMEOUT"] = self._shell_env[3]
+            self._sqlmap_tuning()
         except Exception as exc:
             self._dbg("START env " + repr(exc))
         self._call_original("start")
@@ -383,6 +464,7 @@ class PocExt:
             os.environ["XHG_SHELL_URL"] = shell_env[1]
             os.environ["XHG_SQLMAP"] = shell_env[2]
             os.environ["XHG_SQLMAP_TIMEOUT"] = shell_env[3]
+            self._sqlmap_tuning()
 
             pin = self.var_pin.get().strip()
             if pin and not pin.isdigit():
@@ -399,6 +481,7 @@ class PocExt:
         except Exception as exc:
             self._dbg("WORK prepare " + repr(exc))
         self._call_original("_work", options)
+        self._save_session(options)
         self._dbg("WORK end")
 
     def _bootstrap_ext(self, options):
@@ -425,6 +508,7 @@ class PocExt:
         if session.cookie:
             options.cookie = session.cookie
             self.queue.put(("log", "cookie siap: " + str(session.count)))
+        self._save_session(options)
         if session.logged_in:
             options.auto_login = False
             options.require_login = False
@@ -445,14 +529,14 @@ class PocExt:
         if folder:
             try:
                 from poc import report as report_writer
-                report_writer.write_json(report, folder / "poc-report.json")
+                report_writer.sync_reports(report, Path(folder), exports=True)
             except Exception as exc:
-                self._dbg("REPORT json " + repr(exc))
+                self._dbg("REPORT sync " + repr(exc))
         coverage = getattr(self, "var_coverage", None)
         if coverage is not None and coverage.get():
             self._show_coverage()
 
-    def _apply_retest(self, report) -> None:
+    def _apply_retest(self, report, show_missing=True) -> None:
         from core import baseline
         from poc import retest
         known = set()
@@ -467,7 +551,7 @@ class PocExt:
                 self._dbg("RETEST load " + repr(exc))
         retest.apply(report, known, details)
         resolved = getattr(report, "resolved", [])
-        if resolved:
+        if resolved and show_missing:
             try:
                 self.detail.insert("end", "=== hilang sejak run sebelumnya ===\n")
                 for item in resolved:
@@ -516,6 +600,11 @@ class PocExt:
 
     # -- tindak lanjut sqlmap -------------------------------------------- #
 
+    def _follow_folder(self, finding):
+        extra = getattr(finding, "extra", None) or {}
+        base = getattr(self, "artifacts_dir", None) or Path("poc_out")
+        return Path(extra.get("sqlmap_out") or (Path(base) / "sqlmap"))
+
     def _show_finding_ext(self, _event=None):
         self._call_original("_show_finding", _event)
         try:
@@ -526,14 +615,40 @@ class PocExt:
             finding = None
         self._follow_finding = finding if _followable(finding) else None
         self._set_follow_state()
-        if self._follow_finding is not None and not self._follow_busy:
-            try:
-                self.detail.insert(
-                    "end",
-                    "Tindak lanjut: pilih aksi, isi DB/tabel/SQL bila perlu, "
-                    "lalu klik Jalankan. Tidak perlu scan ulang.\n")
-            except Exception as exc:
-                self._dbg("FINDING hint " + repr(exc))
+        if self._follow_finding is None or self._follow_busy:
+            return
+        try:
+            self.detail.insert(
+                "end",
+                "Tindak lanjut: pilih aksi, isi DB/tabel/SQL bila perlu, "
+                "lalu klik Jalankan. Tidak perlu scan ulang.\n")
+            self._show_history(self._follow_finding)
+        except Exception as exc:
+            self._dbg("FINDING hint " + repr(exc))
+
+    def _show_history(self, finding) -> None:
+        try:
+            entries = history_for(self._follow_folder(finding),
+                                  finding.fingerprint())
+        except Exception as exc:
+            self._dbg("FOLLOW history " + repr(exc))
+            return
+        if not entries:
+            return
+        self.detail.insert("end", "\nRiwayat tindak lanjut:\n")
+        for entry in entries[-10:]:
+            state = "ok" if entry.get("ok") else "gagal"
+            if entry.get("error"):
+                state += ": " + str(entry["error"])
+            line = (f"- {entry.get('time', '')} {entry.get('label', '')}"
+                    f" [{state}]")
+            if entry.get("value"):
+                line += " nilai=" + str(entry["value"])
+            if entry.get("rows"):
+                line += " baris=" + str(entry["rows"])
+            if entry.get("file"):
+                line += " file=" + str(entry["file"])
+            self.detail.insert("end", line + "\n")
 
     def _set_follow_state(self) -> None:
         button = getattr(self, "btn_follow", None)
@@ -542,8 +657,39 @@ class PocExt:
         try:
             ready = self._follow_finding is not None and not self._follow_busy
             button.config(state="normal" if ready else "disabled")
+            stop_button = getattr(self, "btn_follow_stop", None)
+            if stop_button is not None:
+                stop_button.config(
+                    state="normal" if self._follow_busy else "disabled")
+            main_stop = getattr(self, "btn_stop", None)
+            if main_stop is not None:
+                if self._follow_busy:
+                    main_stop.config(state="normal")
+                elif str(self.btn_run.cget("state")) == "normal":
+                    main_stop.config(state="disabled")
         except Exception as exc:
             self._dbg("FOLLOW state " + repr(exc))
+
+    def _stop_ext(self):
+        if self._follow_busy:
+            self.stop_follow()
+            return
+        self._call_original("stop")
+
+    def stop_follow(self):
+        if not self._follow_busy:
+            return
+        cancel = getattr(self, "_follow_cancel", None)
+        if cancel is not None:
+            cancel.set()
+        try:
+            self.var_status.set("menghentikan tindak lanjut sqlmap...")
+        except Exception:
+            pass
+
+    def _follow_int(self, raw) -> int:
+        text = str(raw or "").strip()
+        return int(text) if text.isdigit() else 0
 
     def run_follow(self):
         finding = self._follow_finding
@@ -554,19 +700,35 @@ class PocExt:
         if action == "query" and not value:
             messagebox.showinfo("sqlmap", "Isi SQL query dulu.")
             return
+        where = self.var_follow_where.get().strip()
+        rows = self._follow_int(self.var_follow_rows.get())
+        start = self._follow_int(self.var_follow_start.get())
         try:
             os.environ["XHG_SQLMAP"] = self.var_sqlmap.get().strip()
             os.environ["XHG_SQLMAP_TIMEOUT"] = self.var_sqlmap_timeout.get().strip()
+            self._sqlmap_tuning()
         except Exception as exc:
             self._dbg("FOLLOW env " + repr(exc))
         extra = getattr(finding, "extra", None) or {}
         url = str(extra.get("sqlmap_url") or finding.url)
-        outdir = str(extra.get("sqlmap_out") or
-                     ((self.artifacts_dir or Path("poc_out")) / "sqlmap"))
+        base = getattr(self, "artifacts_dir", None) or Path("poc_out")
+        outdir = str(extra.get("sqlmap_out") or (Path(base) / "sqlmap"))
         options = self._last_options
-        cookie = getattr(options, "cookie", "") or self.var_cookie.get().strip()
-        headers = dict(getattr(options, "headers", {}) or {})
+        session = {}
+        try:
+            session = session_store.load(getattr(self, "artifacts_dir", None)
+                                         or Path("poc_out"))
+        except Exception as exc:
+            self._dbg("FOLLOW session " + repr(exc))
+        cookie = (getattr(options, "cookie", "") or session.get("cookie", "")
+                  or self.var_cookie.get().strip())
+        headers = {}
+        session_ua = session.get("user_agent", "")
+        if session_ua:
+            headers["User-Agent"] = session_ua
+        headers.update(dict(getattr(options, "headers", {}) or {}))
         self._follow_busy = True
+        self._follow_cancel = threading.Event()
         self._set_follow_state()
         label = FOLLOW_ACTIONS[action]
         try:
@@ -579,123 +741,177 @@ class PocExt:
             self._dbg("FOLLOW view " + repr(exc))
         threading.Thread(
             target=self._follow_work,
-            args=(finding, action, value, url, outdir, cookie, headers),
+            args=(finding, action, value, url, outdir, cookie, headers,
+                  where, rows, start),
             name="sqlmap-follow", daemon=True).start()
 
     def _follow_work(self, finding, action, value, url, outdir, cookie,
-                     headers):
+                     headers, where="", rows=0, start=0):
         try:
             from poc.plugins import sqlmap as sqlmap_plugin
             result = sqlmap_plugin.follow_up(
                 url, action, value, cookie=cookie, headers=headers,
-                outdir=outdir,
+                outdir=outdir, where=where, rows=rows, start=start,
+                cancel=getattr(self, "_follow_cancel", None),
                 log=lambda m: self.queue.put(("follow_log", m)))
         except Exception as exc:
             self._dbg("FOLLOW error " + repr(exc))
-            result = {"ok": False, "timed_out": False, "error": repr(exc),
-                      "command": [], "output": "", "rows": [], "file": ""}
+            result = {"ok": False, "timed_out": False, "cancelled": False,
+                      "error": repr(exc), "command": [], "output": "",
+                      "rows": [], "lists": [], "file": "", "label": "",
+                      "value": value}
         self.queue.put(("follow_done", (finding, action, result)))
 
     def _follow_done(self, payload):
         finding, action, result = payload
+        value = result.get("value", "")
         self._follow_busy = False
+        self._follow_cancel = None
         self._set_follow_state()
         label = FOLLOW_ACTIONS.get(action, action)
         rows = result.get("rows") or []
+        lists = result.get("lists") or []
         output = result.get("output") or ""
         lines = ["", "=== hasil tindak lanjut: " + label + " ==="]
-        if result.get("timed_out"):
+        if result.get("cancelled"):
+            lines.append("status: dibatalkan, proses dihentikan")
+        elif result.get("timed_out"):
             lines.append("status: timeout, proses dihentikan")
         elif not result.get("ok"):
             lines.append("status: gagal: "
                          + str(result.get("error") or "tidak diketahui"))
-        else:
+        elif rows:
             lines.append("status: selesai, " + str(len(rows)) + " baris tabel")
+        elif lists:
+            lines.append("status: selesai, " + str(len(lists)) + " nama")
+        else:
+            lines.append("status: selesai")
         if result.get("file"):
             lines.append("file: " + str(result["file"]))
         if rows:
             lines.append("")
             lines.append("=== rows ===")
             lines.extend(rows[:120])
+        elif lists:
+            lines.append("")
+            lines.append("=== daftar ===")
+            lines.extend(lists[:120])
         elif output.strip():
             lines.append("")
             lines.extend(output.strip().splitlines()[-40:])
+        entry = None
+        try:
+            entry = append_history(self._follow_folder(finding),
+                                   finding.fingerprint(), action, value,
+                                   result)
+        except Exception as exc:
+            self._dbg("FOLLOW history " + repr(exc))
+        if entry is not None:
+            lines.append("")
+            lines.append("riwayat: " + entry["time"] + " " + entry["label"]
+                         + (" [ok]" if entry["ok"] else " [gagal]"))
         try:
             self.detail.insert("end", "\n".join(lines) + "\n\n")
             self.detail.see("end")
         except Exception as exc:
             self._dbg("FOLLOW view " + repr(exc))
         try:
-            state = "timeout" if result.get("timed_out") else (
-                "gagal" if not result.get("ok") else "selesai")
+            state = "dibatalkan" if result.get("cancelled") else (
+                "timeout" if result.get("timed_out") else (
+                    "gagal" if not result.get("ok") else "selesai"))
             self.var_status.set("tindak lanjut " + label + ": " + state)
         except Exception as exc:
             self._dbg("FOLLOW status " + repr(exc))
+        if result.get("ok") and action in ("dbs", "tables", "columns"):
+            self._set_pick(action, value, lists)
         if result.get("ok"):
             self._record_follow_finding(finding, action, label, result)
 
+    def _set_pick(self, action, value, names) -> None:
+        self._follow_pick_action = action
+        self._follow_pick_base = value
+        if action == "tables":
+            db = ""
+            if "." in value:
+                db = value.split(".")[0].strip()
+            elif value and ":" not in value:
+                db = value.strip()
+            if db:
+                self._follow_db = db
+        elif action == "columns" and not getattr(self, "_follow_db", ""):
+            if "." in value:
+                db = value.split(".")[0].strip()
+                if db:
+                    self._follow_db = db
+        try:
+            self.cmb_follow_pick.config(values=list(names or []))
+            self.var_follow_pick.set("")
+        except Exception as exc:
+            self._dbg("FOLLOW pick " + repr(exc))
+
+    def _follow_pick(self, _event=None):
+        try:
+            name = self.var_follow_pick.get().strip()
+        except Exception:
+            return
+        if not name:
+            return
+        action = getattr(self, "_follow_pick_action", "")
+        current = self.var_follow_value.get().strip()
+        base = getattr(self, "_follow_pick_base", "")
+        try:
+            if action == "dbs":
+                self._follow_db = name
+                self.var_follow_value.set(name)
+            elif action == "tables":
+                db = getattr(self, "_follow_db", "")
+                if not db and "." in current:
+                    db = current.split(".")[0].strip()
+                self.var_follow_value.set((db + "." if db else "") + name)
+            elif action == "columns":
+                target = current or base
+                if not target:
+                    return
+                if ":" in target:
+                    head, _, cols = target.partition(":")
+                    existing = [c.strip() for c in cols.split(",") if c.strip()]
+                    if name not in existing:
+                        existing.append(name)
+                    self.var_follow_value.set(head + ":" + ",".join(existing))
+                else:
+                    self.var_follow_value.set(target + ":" + name)
+            else:
+                return
+            self.var_status.set("nilai diisi: " + self.var_follow_value.get())
+        except Exception as exc:
+            self._dbg("FOLLOW pick " + repr(exc))
+
     def _record_follow_finding(self, finding, action, label, result):
         try:
-            from core.poc_api import PocFinding, PocResult, Status
-            from core.plugin_api import Severity
             from poc import report as report_writer
         except Exception as exc:
             self._dbg("FOLLOW import " + repr(exc))
             return
-        rows = result.get("rows") or []
-        output = result.get("output") or ""
-        artifacts = []
-        path = result.get("file") or ""
-        if path:
-            try:
-                base = self.artifacts_dir.parent
-                artifacts = [Path(path).resolve().relative_to(
-                    base.resolve()).as_posix()]
-            except Exception:
-                artifacts = [str(path).replace("\\", "/")]
-        extra = dict(getattr(finding, "extra", None) or {})
-        url = str(extra.get("sqlmap_url") or finding.url)
-        common = dict(
-            status=Status.CONFIRMED, confidence="high", category="poc.sqli",
-            url=url, param=finding.param, method=finding.method or "GET",
-            description="Follow-up from the selected sqlmap finding; sqlmap "
-                        "reused its saved session instead of a new scan.",
-            remediation="Prepared statements for every parameter.",
-            cwe="CWE-89", owasp="A03:2021", plugin_id="poc.sqlmap",
-            artifacts=artifacts, extra=extra)
-        if rows:
-            new_finding = PocFinding(
-                title="sqlmap follow-up: dumped rows (" + label.lower() + ")",
-                severity=Severity.CRITICAL,
-                evidence="\n".join(rows[:120])[:4000],
-                impact="Data behind the endpoint is readable.",
-                tags=["sqli", "sqlmap", "dump", "follow-up"], **common)
-        else:
-            tail = output.strip()[-2000:]
-            if not tail:
-                return
-            new_finding = PocFinding(
-                title="sqlmap follow-up: " + label.lower(),
-                severity=Severity.HIGH, evidence=tail,
-                impact="The parameter reaches the query.",
-                tags=["sqli", "sqlmap", "follow-up"], **common)
-        self._add_finding(new_finding)
+        new_finding = make_follow_finding(finding, action, result)
+        if new_finding is None:
+            return
         report = getattr(self, "report", None)
+        if report is not None:
+            add_follow_finding(report, new_finding)
+            try:
+                self._apply_retest(report, show_missing=False)
+            except Exception as exc:
+                self._dbg("FOLLOW retest " + repr(exc))
+        self._add_finding(new_finding)
         if report is None:
             return
-        target = None
-        for item in report.results:
-            if item.plugin_id == "poc.sqlmap":
-                target = item
-                break
-        if target is None:
-            target = PocResult(plugin_id="poc.sqlmap",
-                               plugin_name="sqlmap (delegated)")
-            report.results.append(target)
-        target.findings.append(new_finding)
+        try:
+            self._save_retest_snapshot(report)
+        except Exception as exc:
+            self._dbg("FOLLOW snapshot " + repr(exc))
         folder = getattr(self, "artifacts_dir", None)
         if folder:
             try:
-                report_writer.write_json(report, Path(folder) / "poc-report.json")
+                report_writer.sync_reports(report, Path(folder))
             except Exception as exc:
                 self._dbg("FOLLOW report " + repr(exc))

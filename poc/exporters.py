@@ -57,6 +57,14 @@ def export_poc_html(report: PocReport, path: Optional[str] = None) -> str:
 
     rows = []
     for finding in report.sorted_findings():
+        extra = finding.extra if isinstance(finding.extra, dict) else {}
+        parent = str(extra.get("follow_of") or "")
+        parent_title = str(extra.get("follow_of_title") or parent)
+        follow_badge = (" <span class=\"followup\">follow-up</span>"
+                        if parent else "")
+        follow_line = (f'<p><b>Follow-up dari</b> {e(parent_title)} '
+                       f'<code>{e(parent)}</code></p>'
+                       if parent else "")
         evidence = (f'<pre>{e(finding.evidence[:4000])}</pre>'
                     if finding.evidence else "")
         curl = (f'<p><b>Curl</b></p><pre>{e(finding.curl[:3000])}</pre>'
@@ -70,7 +78,7 @@ def export_poc_html(report: PocReport, path: Optional[str] = None) -> str:
   <summary>
     <span class="badge" style="background:{finding.severity.color}">
       {e(finding.severity.value)}</span>
-    <span class="status">{e(finding.status.value)}</span>
+    <span class="status">{e(finding.status.value)}</span>{follow_badge}
     <span class="title">{e(finding.title)}</span>
     <code class="loc">{e(finding.location())}</code>
   </summary>
@@ -80,6 +88,7 @@ def export_poc_html(report: PocReport, path: Optional[str] = None) -> str:
        <b>CWE</b> {e(finding.cwe or '-')} &middot;
        <b>OWASP</b> {e(finding.owasp or '-')} &middot;
        <b>Module</b> <code>{e(finding.plugin_id)}</code></p>
+    {follow_line}
     <p>{e(finding.description)}</p>
     <p><b>Impact</b> {e(finding.impact)}</p>
     {curl}
@@ -120,6 +129,9 @@ def export_poc_html(report: PocReport, path: Optional[str] = None) -> str:
  .badge {{ color: #fff; font-size: 11px; font-weight: 700; padding: 2px 7px;
            border-radius: 3px; text-transform: uppercase; }}
  .status {{ font-size: 11px; text-transform: uppercase; color: #5a6b7b; }}
+ .followup {{ font-size: 10px; font-weight: 700; text-transform: uppercase;
+              color: #8a5a00; background: #ffe2a8; padding: 2px 6px;
+              border-radius: 3px; }}
  .title {{ font-weight: 600; flex: 1 1 280px; }}
  .loc {{ font-size: 12px; color: #5a6b7b; }}
  .body {{ padding: 0 16px 14px; }}
@@ -149,6 +161,26 @@ def export_poc_html(report: PocReport, path: Optional[str] = None) -> str:
 # --------------------------------------------------------------------------- #
 # SARIF 2.1.0
 # --------------------------------------------------------------------------- #
+def _sarif_properties(finding: PocFinding) -> dict:
+    props = {
+        "severity": finding.severity.value,
+        "status": finding.status.value,
+        "retest": finding.retest,
+        "confidence": finding.confidence,
+        "cwe": finding.cwe,
+        "owasp": finding.owasp,
+        "param": finding.param,
+    }
+    extra = finding.extra if isinstance(finding.extra, dict) else {}
+    parent = str(extra.get("follow_of") or "")
+    if parent:
+        props["followUp"] = True
+        props["followUpOf"] = parent
+        props["followUpOfTitle"] = str(extra.get("follow_of_title") or "")
+        props["followAction"] = str(extra.get("follow_action") or "")
+    return props
+
+
 def export_poc_sarif(report: PocReport, path: Optional[str] = None) -> str:
     rules: Dict[str, dict] = {}
     results: List[dict] = []
@@ -176,15 +208,7 @@ def export_poc_sarif(report: PocReport, path: Optional[str] = None) -> str:
                 }
             }],
             "partialFingerprints": {"xhackguard-poc/v1": finding.fingerprint()},
-            "properties": {
-                "severity": finding.severity.value,
-                "status": finding.status.value,
-                "retest": finding.retest,
-                "confidence": finding.confidence,
-                "cwe": finding.cwe,
-                "owasp": finding.owasp,
-                "param": finding.param,
-            },
+            "properties": _sarif_properties(finding),
         })
 
     sarif = {
