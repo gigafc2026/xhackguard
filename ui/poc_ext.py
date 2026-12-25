@@ -960,7 +960,7 @@ class PocExt:
                 self._apply_retest(report, show_missing=False)
             except Exception as exc:
                 self._dbg("FOLLOW retest " + repr(exc))
-        self._add_finding(new_finding)
+        self._replace_tree_finding(new_finding)
         if report is None:
             return
         try:
@@ -973,3 +973,30 @@ class PocExt:
                 report_writer.sync_reports(report, Path(folder))
             except Exception as exc:
                 self._dbg("FOLLOW report " + repr(exc))
+
+    def _replace_tree_finding(self, new_finding):
+        """Drop an old row with the same fingerprint, then add the finding."""
+        try:
+            key = new_finding.fingerprint()
+        except Exception:
+            key = ""
+        if key:
+            try:
+                items = getattr(self, "_items", {})
+                for iid, item in list(items.items()):
+                    if item is new_finding:
+                        continue
+                    try:
+                        same = item.fingerprint() == key
+                    except Exception:
+                        same = False
+                    if not same:
+                        continue
+                    try:
+                        self.tree.delete(iid)
+                    except Exception as exc:
+                        self._dbg("FOLLOW tree " + repr(exc))
+                    items.pop(iid, None)
+            except Exception as exc:
+                self._dbg("FOLLOW tree " + repr(exc))
+        self._add_finding(new_finding)

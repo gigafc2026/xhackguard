@@ -720,9 +720,19 @@ def make_follow_finding(finding, action: str, result: dict):
 
 
 def add_follow_finding(report, new_finding) -> None:
-    """Append a follow-up finding to the report's sqlmap result."""
+    """Attach a follow-up finding, replacing an earlier one with the same key.
+
+    A rerun with the same action and target value has the same fingerprint,
+    so it replaces the old finding in place instead of adding a duplicate.
+    """
     from core.poc_api import PocResult
 
+    key = new_finding.fingerprint()
+    for result in report.results:
+        for index, finding in enumerate(result.findings):
+            if finding.fingerprint() == key:
+                result.findings[index] = new_finding
+                return
     target = None
     for item in report.results:
         if item.plugin_id == "poc.sqlmap":

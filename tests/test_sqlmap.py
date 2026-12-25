@@ -536,6 +536,34 @@ class FollowFindingTests(unittest.TestCase):
         self.assertIsNone(sqlmap.make_follow_finding(
             self.parent, "dbs", self._result(output="  ")))
 
+    def test_follow_up_fingerprint_includes_action_and_value(self):
+        users = sqlmap.make_follow_finding(
+            self.parent, "dump", self._result(
+                rows=["users.csv :: 1 | admin"], label="Dump data",
+                value="app.users"))
+        posts = sqlmap.make_follow_finding(
+            self.parent, "dump", self._result(
+                rows=["posts.csv :: 1 | hello"], label="Dump data",
+                value="app.posts"))
+        columns = sqlmap.make_follow_finding(
+            self.parent, "columns", self._result(
+                lists=["id", "name"], label="Daftar kolom",
+                value="app.users"))
+        dbs = sqlmap.make_follow_finding(
+            self.parent, "dbs", self._result(lists=["app"], value=""))
+        tables = sqlmap.make_follow_finding(
+            self.parent, "tables", self._result(
+                lists=["users", "posts"], label="Daftar tabel", value="app"))
+        rows = [users, posts, columns, dbs, tables]
+        prints = [item.fingerprint() for item in rows]
+        self.assertEqual(len(set(prints)), len(rows), prints)
+        self.assertNotIn(self.parent.fingerprint(), prints)
+        again = sqlmap.make_follow_finding(
+            self.parent, "dump", self._result(
+                rows=["users.csv :: 1 | admin"], label="Dump data",
+                value="app.users"))
+        self.assertEqual(users.fingerprint(), again.fingerprint())
+
     def test_record_follow_adds_to_existing_sqlmap_result(self):
         child = sqlmap.record_follow(self.report, self.parent, "dbs",
                                      self._result(lists=["app"]))
@@ -553,6 +581,35 @@ class FollowFindingTests(unittest.TestCase):
         self.assertIsNotNone(child)
         self.assertEqual([r.plugin_id for r in report.results], ["poc.sqlmap"])
         self.assertEqual(report.results[0].findings, [child])
+
+    def test_record_follow_replaces_same_fingerprint(self):
+        first = sqlmap.record_follow(
+            self.report, self.parent, "dump",
+            self._result(rows=["users.csv :: 1 | admin"], label="Dump data",
+                         value="app.users"))
+        posts = sqlmap.record_follow(
+            self.report, self.parent, "dump",
+            self._result(rows=["posts.csv :: 1 | hello"], label="Dump data",
+                         value="app.posts"))
+        again = sqlmap.record_follow(
+            self.report, self.parent, "dump",
+            self._result(rows=["users.csv :: 1 | fresh"], label="Dump data",
+                         value="app.users"))
+        findings = self.report.results[0].findings
+        self.assertEqual(len(findings), 3)
+        self.assertIs(findings[0], self.parent)
+        self.assertIs(findings[1], again)
+        self.assertIs(findings[2], posts)
+        self.assertIsNot(findings[1], first)
+        self.assertNotIn("admin", findings[1].evidence)
+        self.assertIn("fresh", findings[1].evidence)
+        self.assertEqual(len({f.fingerprint() for f in findings}), 3)
+        columns = sqlmap.record_follow(
+            self.report, self.parent, "columns",
+            self._result(lists=["id", "name"], label="Daftar kolom",
+                         value="app.users"))
+        self.assertEqual(len(self.report.results[0].findings), 4)
+        self.assertIs(self.report.results[0].findings[3], columns)
 
 
 class MainRunTests(FakeSqlmapCase):
@@ -673,6 +730,7 @@ class ReportSyncTests(unittest.TestCase):
         self.assertEqual(saved_child.extra["follow_of_title"],
                          self.parent.title)
         self.assertEqual(saved_child.extra["follow_action"], "dbs")
+        self.assertEqual(saved_child.fingerprint(), child.fingerprint())
         self.assertTrue(saved_child.artifacts)
         self.assertEqual(saved.findings[0].extra.get("sqlmap_url"), self.URL)
 
@@ -897,6 +955,15 @@ class AutoFollowCliTests(FakeSqlmapCase):
         self.assertTrue(all(finding.extra["follow_of"]
                             == self.parent.fingerprint()
                             for finding in follow_ups))
+        self.assertEqual(len({finding.fingerprint()
+                              for finding in follow_ups}), 8)
+        dumps = [finding for finding in follow_ups
+                 if finding.title == "sqlmap follow-up: dumped rows "
+                                      "(dump data)"]
+        self.assertEqual(
+            sorted(finding.extra["follow_value"] for finding in dumps),
+            ["app.audit:id,msg", "app.posts:id,title",
+             "app.users:id,name"])
         titles = [finding.title for finding in follow_ups]
         self.assertIn("sqlmap follow-up: daftar database", titles)
         self.assertIn("sqlmap follow-up: daftar tabel", titles)
@@ -953,6 +1020,44 @@ class AutoFollowCliTests(FakeSqlmapCase):
     def test_single_follow_query_still_requires_value(self):
         code, _output = self._run("dbs", follow_auto=False)
         self.assertEqual(code, 2)
+
+    def test_follow_auto_rerun_replaces_same_findings(self):
+        code, _output = self._run("auto")
+        self.assertEqual(code, 0)
+        first = report_writer.load_json(self.folder / "poc-report.json")
+        self.assertEqual(len(first.findings), 9)
+        code, _output = self._run("auto", follow_rows=2)
+        self.assertEqual(code, 0)
+        loaded = report_writer.load_json(self.folder / "poc-report.json")
+        self.assertEqual(len(loaded.findings), 9)
+        follow_ups = [finding for finding in loaded.findings
+                      if finding.extra.get("follow_of")]
+        self.assertEqual(len(follow_ups), 8)
+        self.assertEqual(len({finding.fingerprint()
+                              for finding in follow_ups}), 8)
+        self.assertEqual(
+            (self.folder / "poc-report.md").read_text("utf-8").count(
+                "[follow-up]"), 8)
+        html = (self.folder / "poc-report.html").read_text("utf-8")
+        self.assertEqual(html.count('class="followup"'), 8)
+        self.assertIn("--stop 2",
+                      (self.outdir / "follow-dump.txt").read_text("utf-8"))
+        history = sqlmap.history_for(self.outdir, self.parent.fingerprint())
+        self.assertEqual(len(history), 16)
+
+    def test_single_follow_rerun_replaces_finding(self):
+        code, _output = self._run("dbs", follow_auto=False,
+                                  follow_action="dbs")
+        self.assertEqual(code, 0)
+        code, _output = self._run("dbs", follow_auto=False,
+                                  follow_action="dbs")
+        self.assertEqual(code, 0)
+        loaded = report_writer.load_json(self.folder / "poc-report.json")
+        follow_ups = [finding for finding in loaded.findings
+                      if finding.extra.get("follow_of")]
+        self.assertEqual(len(follow_ups), 1)
+        history = sqlmap.history_for(self.outdir, self.parent.fingerprint())
+        self.assertEqual(len(history), 2)
 
 
 if __name__ == "__main__":

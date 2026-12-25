@@ -79,6 +79,10 @@ class PocFinding:
 
     def fingerprint(self) -> str:
         base = f"{self.plugin_id}|{self.title}|{self.url}|{self.param}"
+        extra = self.extra if isinstance(self.extra, dict) else {}
+        if extra.get("follow_of"):
+            base += (f"|follow|{extra.get('follow_action') or ''}"
+                     f"|{extra.get('follow_value') or ''}")
         return hashlib.sha1(base.encode()).hexdigest()[:16]
 
     def location(self) -> str:
