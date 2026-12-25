@@ -31,9 +31,12 @@ which is meant to be committed and reviewed.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import os
+import signal
 import sys
+import threading
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -71,6 +74,12 @@ def add_arguments(parser) -> None:
     group.add_argument("--follow-pick", action="store_true",
                        help="with --poc-follow: pick database, table and "
                             "columns interactively, then dump (bounded)")
+    group.add_argument("--follow-session", action="store_true",
+                       help="with --poc-follow: run several actions in one "
+                            "interactive session on the same finding")
+    group.add_argument("--follow-all", action="store_true",
+                       help="queue every followable sqlmap finding; one Ctrl+C "
+                            "stops the whole queue")
     group.add_argument("--sqlmap-technique", default="", metavar="BEU",
                        help="sqlmap techniques (default: BEU)")
     group.add_argument("--sqlmap-level", type=int, default=0,
@@ -362,7 +371,7 @@ def _pick_columns(names, raw) -> list:
 
 
 def _follow_picker(sqlmap_plugin, url, outdir, cookie, headers, args, say,
-                   ask=None) -> dict:
+                   ask=None, cancel=None) -> dict:
     """Interactive dbs -> tables -> columns -> dump picker for the CLI."""
     ask = ask or _ask
     steps = []
@@ -380,7 +389,7 @@ def _follow_picker(sqlmap_plugin, url, outdir, cookie, headers, args, say,
         result = sqlmap_plugin.follow_up(
             url, action, value, cookie=cookie, headers=headers, outdir=outdir,
             where=args.follow_where or "", rows=dump_rows,
-            start=args.follow_start or 0, log=say)
+            start=args.follow_start or 0, log=say, cancel=cancel)
         steps.append({"action": action, "value": value, "result": result})
         return result
 
@@ -430,6 +439,201 @@ def _follow_picker(sqlmap_plugin, url, outdir, cookie, headers, args, say,
     return result_dict(True)
 
 
+def _make_stop_handler(cancel):
+    """SIGINT handler that signals one shared cancel event."""
+    def handle(_signum, _frame):
+        if not cancel.is_set():
+            cancel.set()
+            print("\nfollow-up: menghentikan proses...", file=sys.stderr,
+                  flush=True)
+    return handle
+
+
+@contextlib.contextmanager
+def _stop_on_sigint(cancel):
+    """Turn Ctrl+C into a shared cancel event until the block exits."""
+    previous = None
+    try:
+        if threading.current_thread() is threading.main_thread():
+            previous = signal.getsignal(signal.SIGINT)
+            signal.signal(signal.SIGINT, _make_stop_handler(cancel))
+    except (ValueError, OSError, AttributeError):
+        previous = None
+    try:
+        yield cancel
+    finally:
+        if previous is not None:
+            try:
+                signal.signal(signal.SIGINT, previous)
+            except (ValueError, OSError):
+                pass
+
+
+def _follow_target_context(target, folder, args, session) -> dict:
+    """URL, sqlmap folder, cookie and headers for one follow-up target."""
+    extra = target.extra if isinstance(target.extra, dict) else {}
+    url = str(extra.get("sqlmap_url") or target.url)
+    outdir = str(extra.get("sqlmap_out") or (folder / "sqlmap"))
+    cookie = args.cookie or session.get("cookie", "")
+    headers = _headers(args.header)
+    session_ua = session.get("user_agent", "")
+    if session_ua and not any(str(key).lower() == "user-agent"
+                              for key in headers):
+        headers["User-Agent"] = session_ua
+    return {"url": url, "outdir": outdir, "cookie": cookie,
+            "headers": headers}
+
+
+def _print_chain_status(chain, title) -> None:
+    if chain.get("cancelled"):
+        print(f"\n{title}: dibatalkan")
+    elif chain.get("timed_out"):
+        print(f"\n{title}: timeout")
+    elif not chain.get("ok"):
+        print(f"\n{title}: gagal: "
+              + str(chain.get("error") or "tidak diketahui"))
+    else:
+        print(f"\n{title}: selesai")
+
+
+def _print_chain(chain, title, sqlmap_plugin) -> None:
+    _print_chain_status(chain, title)
+    for step in chain.get("steps") or []:
+        step_result = step.get("result") or {}
+        step_label = (step_result.get("label")
+                      or sqlmap_plugin.FOLLOW_ACTIONS.get(
+                          step.get("action", ""), step.get("action", "")))
+        count = len(step_result.get("rows") or step_result.get("lists") or [])
+        state = ("selesai" if step_result.get("ok")
+                 else str(step_result.get("error") or "gagal"))
+        print(f"  {step_label}: {state} ({count})")
+        if step_result.get("file"):
+            print("    file -> " + str(step_result["file"]))
+        if step.get("action") == "dump" and step_result.get("ok"):
+            for row in (step_result.get("rows") or [])[:20]:
+                print("    " + row)
+
+
+def _print_session_step(action, result) -> None:
+    label = result.get("label") or action
+    rows = result.get("rows") or []
+    lists = result.get("lists") or []
+    if result.get("cancelled"):
+        print(f"  {label}: dibatalkan")
+    elif result.get("timed_out"):
+        print(f"  {label}: timeout")
+    elif not result.get("ok"):
+        print(f"  {label}: gagal: {result.get('error') or 'tidak diketahui'}")
+    else:
+        print(f"  {label}: selesai")
+    if rows:
+        print(f"  rows ({len(rows)}):")
+        for row in rows[:20]:
+            print("    " + row)
+    elif lists:
+        print(f"  daftar ({len(lists)}):")
+        for name in lists[:40]:
+            print("    " + name)
+    elif not result.get("ok") and (result.get("output") or "").strip():
+        for line in (result.get("output") or "").strip().splitlines()[-10:]:
+            print("    " + line)
+    if result.get("file"):
+        print("    file -> " + str(result["file"]))
+
+
+def _follow_session(sqlmap_plugin, url, outdir, cookie, headers, args, say,
+                    ask=None, cancel=None) -> dict:
+    """Run several sqlmap follow-up actions interactively on one finding."""
+    ask = ask or _ask
+    steps = []
+
+    def finish(ok, error="", cancelled=False, timed_out=False):
+        return {"ok": ok, "error": error, "cancelled": cancelled,
+                "timed_out": timed_out, "steps": steps, "url": url}
+
+    if cancel is not None and cancel.is_set():
+        return finish(False, "dibatalkan", cancelled=True)
+    print(f"\nSesi follow-up: {url}")
+    print("Aksi: dbs, tables, columns, dump, query, auto, pick. "
+          "Kosong = selesai.")
+
+    def save_chain(chain):
+        for step in chain.get("steps") or []:
+            entry = {"action": step.get("action", ""),
+                     "value": step.get("value", ""),
+                     "result": step.get("result") or {}}
+            steps.append(entry)
+            _print_session_step(entry["action"], entry["result"])
+        if not chain.get("ok"):
+            return finish(False, str(chain.get("error") or "gagal"),
+                          bool(chain.get("cancelled")),
+                          bool(chain.get("timed_out")))
+        return None
+
+    while True:
+        if cancel is not None and cancel.is_set():
+            return finish(False, "dibatalkan", cancelled=True)
+        raw = ask("aksi> ")
+        name = str(raw or "").strip().lower()
+        if not name or name in ("q", "quit", "exit", "selesai"):
+            return finish(True)
+        if name in ("db", "database", "daftar database"):
+            name = "dbs"
+        elif name in ("table", "tabel", "daftar tabel"):
+            name = "tables"
+        elif name in ("column", "kolom", "daftar kolom"):
+            name = "columns"
+        elif name == "sql":
+            name = "query"
+        elif name == "otomatis":
+            name = "auto"
+        if name == "auto":
+            chain = sqlmap_plugin.auto_follow(
+                url, cookie=cookie, headers=headers, outdir=outdir,
+                where=args.follow_where or "", rows=args.follow_rows or 0,
+                start=args.follow_start or 0, cancel=cancel, log=say)
+            stopped = save_chain(chain)
+            if stopped is not None:
+                return stopped
+            continue
+        if name in ("pick", "picker", "pilih"):
+            chain = _follow_picker(sqlmap_plugin, url, outdir, cookie,
+                                   headers, args, say, ask=ask, cancel=cancel)
+            stopped = save_chain(chain)
+            if stopped is not None:
+                return stopped
+            continue
+        if name not in sqlmap_plugin.FOLLOW_ACTIONS:
+            print("aksi tidak dikenal: " + str(raw)
+                  + " (coba: dbs, tables, columns, dump, query, auto, pick)")
+            continue
+        value = ""
+        if name == "tables":
+            value = ask("database (kosong=semua)> ")
+        elif name == "columns":
+            value = ask("database.tabel> ")
+            if not value:
+                print("database.tabel wajib diisi")
+                continue
+        elif name == "dump":
+            value = ask("db.tabel[:kolom] (kosong=semua)> ")
+        elif name == "query":
+            value = ask("SQL> ")
+            if not value:
+                print("SQL wajib diisi")
+                continue
+        result = sqlmap_plugin.follow_up(
+            url, name, value, cookie=cookie, headers=headers, outdir=outdir,
+            where=args.follow_where or "", rows=args.follow_rows or 0,
+            start=args.follow_start or 0, log=say, cancel=cancel)
+        steps.append({"action": name, "value": value, "result": result})
+        _print_session_step(name, result)
+        if not result.get("ok"):
+            return finish(False, str(result.get("error") or "gagal"),
+                          bool(result.get("cancelled")),
+                          bool(result.get("timed_out")))
+
+
 def _poc_follow(args) -> int:
     """Run one sqlmap follow-up from the CLI and sync the report files."""
     _apply_report_env(args)
@@ -475,130 +679,233 @@ def _poc_follow(args) -> int:
             print("no followable sqlmap finding in " + str(report_path))
         return 0
 
-    target = _pick_follow(candidates, wanted)
-    if target is None:
-        print(f"finding not found: {wanted}", file=sys.stderr)
-        if candidates:
-            print("use --poc-follow list to see the followable findings",
-                  file=sys.stderr)
-        return 2
-
     auto = bool(getattr(args, "follow_auto", False))
     pick = bool(getattr(args, "follow_pick", False))
+    session_mode = bool(getattr(args, "follow_session", False))
+    follow_all = bool(getattr(args, "follow_all", False))
     if auto and pick:
         print("follow-up error: --follow-auto and --follow-pick cannot be "
               "combined", file=sys.stderr)
         return 2
+    if session_mode and (auto or pick):
+        print("follow-up error: --follow-session cannot be combined with "
+              "--follow-auto or --follow-pick", file=sys.stderr)
+        return 2
+    if session_mode and follow_all:
+        print("follow-up error: --follow-session cannot be combined with "
+              "--follow-all", file=sys.stderr)
+        return 2
     action = args.follow_action or "dbs"
     value = args.follow_value or ""
-    if not auto and not pick and action == "query" and not value.strip():
+    if not auto and not pick and not session_mode and action == "query" \
+            and not value.strip():
         print("follow-up error: --follow-value SQL is needed for action query",
               file=sys.stderr)
         return 2
 
-    extra = target.extra if isinstance(target.extra, dict) else {}
-    url = str(extra.get("sqlmap_url") or target.url)
-    outdir = str(extra.get("sqlmap_out") or (folder / "sqlmap"))
-    session = session_store.load(folder)
-    cookie = args.cookie or session.get("cookie", "")
-    headers = _headers(args.header)
-    session_ua = session.get("user_agent", "")
-    if session_ua and not any(str(key).lower() == "user-agent"
-                              for key in headers):
-        headers["User-Agent"] = session_ua
+    if follow_all:
+        targets = list(candidates)
+        if not targets:
+            print("antrean kosong: tidak ada temuan sqlmap di "
+                  + str(report_path))
+            return 0
+    else:
+        if not wanted:
+            print("follow-up error: --poc-follow FINDING or --follow-all "
+                  "is required", file=sys.stderr)
+            return 2
+        target = _pick_follow(candidates, wanted)
+        if target is None:
+            print(f"finding not found: {wanted}", file=sys.stderr)
+            if candidates:
+                print("use --poc-follow list to see the followable findings",
+                      file=sys.stderr)
+            return 2
+        targets = [target]
 
+    session = session_store.load(folder)
     new_findings = []
 
-    def save_step(step_action, step_value, step_result):
+    def save_step(target_finding, target_outdir, step_action, step_value,
+                  step_result):
         try:
-            sqlmap_plugin.append_history(outdir, target.fingerprint(),
+            sqlmap_plugin.append_history(target_outdir,
+                                         target_finding.fingerprint(),
                                          step_action, step_value, step_result)
         except Exception as exc:
             print(f"history write failed: {exc}", file=sys.stderr)
         if not step_result.get("ok"):
             return
-        fresh = sqlmap_plugin.record_follow(report, target, step_action,
-                                            step_result)
+        fresh = sqlmap_plugin.record_follow(report, target_finding,
+                                            step_action, step_result)
         if fresh is not None:
             new_findings.append(fresh)
 
     say = lambda message: print("  " + message, flush=True)
-    if auto or pick:
-        if auto:
-            chain = sqlmap_plugin.auto_follow(
-                url, cookie=cookie, headers=headers, outdir=outdir,
-                where=args.follow_where or "", rows=args.follow_rows or 0,
-                start=args.follow_start or 0, log=say)
-            chain_title = "tindak lanjut otomatis"
-        else:
-            chain = _follow_picker(sqlmap_plugin, url, outdir, cookie,
-                                   headers, args, say)
-            chain_title = "picker tindak lanjut"
-        steps = chain.get("steps") or []
-        for step in steps:
-            save_step(step.get("action", ""), step.get("value", ""),
-                      step.get("result") or {})
-        if chain.get("cancelled"):
-            print(f"\n{chain_title}: dibatalkan")
-        elif chain.get("timed_out"):
-            print(f"\n{chain_title}: timeout")
-        elif not chain.get("ok"):
-            print(f"\n{chain_title}: gagal: "
-                  + str(chain.get("error") or "tidak diketahui"))
-        else:
-            print(f"\n{chain_title}: selesai")
-        for step in steps:
-            step_result = step.get("result") or {}
-            step_label = (step_result.get("label")
-                          or sqlmap_plugin.FOLLOW_ACTIONS.get(
-                              step.get("action", ""), step.get("action", "")))
-            count = len(step_result.get("rows")
-                        or step_result.get("lists") or [])
-            state = ("selesai" if step_result.get("ok")
-                     else str(step_result.get("error") or "gagal"))
-            print(f"  {step_label}: {state} ({count})")
-            if step_result.get("file"):
-                print("    file -> " + str(step_result["file"]))
-            if step.get("action") == "dump" and step_result.get("ok"):
-                for row in (step_result.get("rows") or [])[:20]:
-                    print("    " + row)
-        ok = bool(chain.get("ok"))
-    else:
-        result = sqlmap_plugin.follow_up(
-            url, action, value, cookie=cookie, headers=headers, outdir=outdir,
-            where=args.follow_where or "", rows=args.follow_rows or 0,
-            start=args.follow_start or 0, log=say)
-        save_step(action, value, result)
-        label = result.get("label") or action
-        rows = result.get("rows") or []
-        lists = result.get("lists") or []
-        if result.get("cancelled"):
-            print(f"\n{label}: dibatalkan")
-        elif result.get("timed_out"):
-            print(f"\n{label}: timeout")
-        elif not result.get("ok"):
-            print(f"\n{label}: gagal: {result.get('error') or 'tidak diketahui'}")
-        else:
-            print(f"\n{label}: selesai")
-        if rows:
-            print(f"rows ({len(rows)}):")
-            for row in rows[:40]:
-                print("  " + row)
-            if len(rows) > 40:
-                print(f"  ... {len(rows) - 40} more in "
-                      f"{result.get('file') or 'the artifact file'}")
-        elif lists:
-            print(f"daftar ({len(lists)}):")
-            for name in lists[:120]:
-                print("  " + name)
-        elif not result.get("ok") and (result.get("output") or "").strip():
-            for line in (result.get("output") or "").strip().splitlines()[-20:]:
-                print("  " + line)
-        if result.get("file"):
-            print("file      -> " + str(result["file"]))
-        ok = bool(result.get("ok"))
+    cancel = threading.Event()
+    touched = False
 
-    touched = bool(new_findings) or auto or pick
+    with _stop_on_sigint(cancel):
+        if follow_all:
+            done = 0
+            failed = 0
+            stopped = ""
+            total = len(targets)
+            for index, item in enumerate(targets, 1):
+                if cancel.is_set():
+                    stopped = "cancelled"
+                    break
+                ctx = _follow_target_context(item, folder, args, session)
+                print(f"\n=== antrean {index}/{total}: {item.fingerprint()} "
+                      f"{ctx['url']} ===")
+                item_steps = []
+
+                def save_item_step(step_action, step_value, step_result,
+                                   item=item, outdir=ctx["outdir"],
+                                   item_steps=item_steps):
+                    save_step(item, outdir, step_action, step_value,
+                              step_result)
+                    item_steps.append(step_result)
+
+                if auto:
+                    chain = sqlmap_plugin.auto_follow(
+                        ctx["url"], cookie=ctx["cookie"],
+                        headers=ctx["headers"], outdir=ctx["outdir"],
+                        where=args.follow_where or "",
+                        rows=args.follow_rows or 0,
+                        start=args.follow_start or 0, cancel=cancel, log=say)
+                    for step in chain.get("steps") or []:
+                        save_item_step(step.get("action", ""),
+                                       step.get("value", ""),
+                                       step.get("result") or {})
+                    _print_chain(chain, "tindak lanjut otomatis",
+                                 sqlmap_plugin)
+                    item_ok = bool(chain.get("ok"))
+                    item_cancelled = bool(chain.get("cancelled"))
+                    item_timed_out = bool(chain.get("timed_out"))
+                elif pick:
+                    chain = _follow_picker(
+                        sqlmap_plugin, ctx["url"], ctx["outdir"],
+                        ctx["cookie"], ctx["headers"], args, say,
+                        cancel=cancel)
+                    for step in chain.get("steps") or []:
+                        save_item_step(step.get("action", ""),
+                                       step.get("value", ""),
+                                       step.get("result") or {})
+                    _print_chain(chain, "picker tindak lanjut", sqlmap_plugin)
+                    item_ok = bool(chain.get("ok"))
+                    item_cancelled = bool(chain.get("cancelled"))
+                    item_timed_out = bool(chain.get("timed_out"))
+                else:
+                    result = sqlmap_plugin.follow_up(
+                        ctx["url"], action, value, cookie=ctx["cookie"],
+                        headers=ctx["headers"], outdir=ctx["outdir"],
+                        where=args.follow_where or "",
+                        rows=args.follow_rows or 0,
+                        start=args.follow_start or 0, cancel=cancel, log=say)
+                    save_item_step(action, value, result)
+                    _print_session_step(action, result)
+                    item_ok = bool(result.get("ok"))
+                    item_cancelled = bool(result.get("cancelled"))
+                    item_timed_out = bool(result.get("timed_out"))
+                if item_cancelled or item_timed_out:
+                    stopped = "cancelled" if item_cancelled else "timeout"
+                    break
+                done += 1
+                if not item_ok:
+                    failed += 1
+            if cancel.is_set() and not stopped:
+                stopped = "cancelled"
+            skipped = total - done
+            if stopped == "cancelled":
+                print(f"\nantrean: dibatalkan ({done}/{total} endpoint)")
+            elif stopped == "timeout":
+                print(f"\nantrean: timeout ({done}/{total} endpoint)")
+            elif failed:
+                print(f"\nantrean: selesai, {failed} gagal "
+                      f"({done}/{total} endpoint)")
+            else:
+                print(f"\nantrean: selesai ({done}/{total} endpoint)")
+            if skipped > 0:
+                print(f"  {skipped} endpoint tidak dijalankan")
+            ok = not stopped and failed == 0
+            touched = True
+        else:
+            target = targets[0]
+            ctx = _follow_target_context(target, folder, args, session)
+            url = ctx["url"]
+            outdir = ctx["outdir"]
+            cookie = ctx["cookie"]
+            headers = ctx["headers"]
+            if session_mode:
+                chain = _follow_session(
+                    sqlmap_plugin, url, outdir, cookie, headers, args, say,
+                    cancel=cancel)
+                for step in chain.get("steps") or []:
+                    save_step(target, outdir, step.get("action", ""),
+                              step.get("value", ""),
+                              step.get("result") or {})
+                _print_chain_status(chain, "sesi tindak lanjut")
+                ok = bool(chain.get("ok"))
+                touched = True
+            elif auto or pick:
+                if auto:
+                    chain = sqlmap_plugin.auto_follow(
+                        url, cookie=cookie, headers=headers, outdir=outdir,
+                        where=args.follow_where or "",
+                        rows=args.follow_rows or 0,
+                        start=args.follow_start or 0, cancel=cancel, log=say)
+                    chain_title = "tindak lanjut otomatis"
+                else:
+                    chain = _follow_picker(
+                        sqlmap_plugin, url, outdir, cookie, headers, args, say,
+                        cancel=cancel)
+                    chain_title = "picker tindak lanjut"
+                for step in chain.get("steps") or []:
+                    save_step(target, outdir, step.get("action", ""),
+                              step.get("value", ""),
+                              step.get("result") or {})
+                _print_chain(chain, chain_title, sqlmap_plugin)
+                ok = bool(chain.get("ok"))
+                touched = True
+            else:
+                result = sqlmap_plugin.follow_up(
+                    url, action, value, cookie=cookie, headers=headers,
+                    outdir=outdir, where=args.follow_where or "",
+                    rows=args.follow_rows or 0, start=args.follow_start or 0,
+                    cancel=cancel, log=say)
+                save_step(target, outdir, action, value, result)
+                label = result.get("label") or action
+                rows = result.get("rows") or []
+                lists = result.get("lists") or []
+                if result.get("cancelled"):
+                    print(f"\n{label}: dibatalkan")
+                elif result.get("timed_out"):
+                    print(f"\n{label}: timeout")
+                elif not result.get("ok"):
+                    print(f"\n{label}: gagal: "
+                          f"{result.get('error') or 'tidak diketahui'}")
+                else:
+                    print(f"\n{label}: selesai")
+                if rows:
+                    print(f"rows ({len(rows)}):")
+                    for row in rows[:40]:
+                        print("  " + row)
+                    if len(rows) > 40:
+                        print(f"  ... {len(rows) - 40} more in "
+                              f"{result.get('file') or 'the artifact file'}")
+                elif lists:
+                    print(f"daftar ({len(lists)}):")
+                    for name in lists[:120]:
+                        print("  " + name)
+                elif not result.get("ok") and (result.get("output") or "").strip():
+                    for line in (result.get("output") or "").strip().splitlines()[-20:]:
+                        print("  " + line)
+                if result.get("file"):
+                    print("file      -> " + str(result["file"]))
+                ok = bool(result.get("ok"))
+
+    touched = touched or bool(new_findings)
     snapshot = folder / "poc-retest.json"
     if touched and snapshot.is_file():
         try:
@@ -683,7 +990,7 @@ def cmd_poc(args) -> int:
         print("no PoC modules loaded", file=sys.stderr)
         return 2
 
-    if getattr(args, "poc_follow", None):
+    if getattr(args, "poc_follow", None) or getattr(args, "follow_all", False):
         return _poc_follow(args)
 
     if args.poc and target_mod.looks_bare(args.poc):

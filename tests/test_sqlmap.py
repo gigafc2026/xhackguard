@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import sys
 import tempfile
 import threading
@@ -81,6 +82,7 @@ if mode in ("auto", "auto_system", "auto_fail_dump", "auto_sleep_tables"):
     is_tables = "--tables" in args
     is_columns = "--columns" in args
     is_dump = "--dump" in args
+    is_query = "--sql-query" in args
     if mode == "auto_system":
         if is_dbs:
             print("[12:00:00] [INFO] fetching database names", flush=True)
@@ -131,6 +133,9 @@ if mode in ("auto", "auto_system", "auto_fail_dump", "auto_sleep_tables"):
             stop = args[args.index("--stop") + 1] if "--stop" in args else "0"
             print("[12:00:00] [INFO] dumped " + table + " stop=" + stop,
                   flush=True)
+        elif is_query:
+            print("| id | name |", flush=True)
+            print("| 1 | admin |", flush=True)
 '''
 
 
@@ -1744,6 +1749,286 @@ class PickerCliTests(FakeSqlmapCase):
         self.assertIn("cannot be combined", output)
         self.assertEqual(self._history(), [])
         self.assertEqual(self._follow_ups(), [])
+
+
+class FollowSessionCliTests(FakeSqlmapCase):
+    URL = "http://target/item?id=1"
+
+    def setUp(self):
+        super().setUp()
+        self.folder = self.root / "poc_out" / "target"
+        self.outdir = self.folder / "sqlmap"
+        self.outdir.mkdir(parents=True)
+        self.parent = make_finding(extra={"sqlmap_url": self.URL,
+                                          "sqlmap_out": str(self.outdir)})
+        report = PocReport(target="http://target/",
+                           artifacts_dir=str(self.folder))
+        report.results.append(PocResult(
+            plugin_id="poc.sqlmap", plugin_name="sqlmap (delegated)",
+            findings=[self.parent]))
+        report_writer.sync_reports(report, self.folder, exports=True)
+
+    def _args(self, **kw):
+        base = dict(poc=None, poc_out=str(self.folder), poc_follow="1",
+                    follow_action="dbs", follow_value="", follow_where="",
+                    follow_rows=4, follow_start=0, cookie="", header=[],
+                    follow_auto=False, follow_pick=False, follow_all=False,
+                    follow_session=True, poc_redact_sensitive=False)
+        base.update(kw)
+        return SimpleNamespace(**base)
+
+    def _run(self, mode, answers, **kw):
+        from poc import cli
+        buffer = StringIO()
+        with self.env(mode):
+            with mock.patch("builtins.input", side_effect=list(answers)):
+                with redirect_stdout(buffer), redirect_stderr(buffer):
+                    code = cli._poc_follow(self._args(**kw))
+        return code, buffer.getvalue()
+
+    def _history(self):
+        return sqlmap.history_for(self.outdir, self.parent.fingerprint())
+
+    def _follow_ups(self):
+        loaded = report_writer.load_json(self.folder / "poc-report.json")
+        return [finding for finding in loaded.findings
+                if finding.extra.get("follow_of")]
+
+    def test_session_runs_several_actions_and_saves_each_step(self):
+        answers = ["dbs", "tables", "app", "columns", "app.users",
+                   "dump", "app.users:id,name", "query", "",
+                   "bogus", "query", "SELECT 1", ""]
+        code, output = self._run("auto", answers, cookie="sid=topsecret")
+        self.assertEqual(code, 0, output)
+        self.assertIn("Sesi follow-up:", output)
+        self.assertIn("SQL wajib diisi", output)
+        self.assertIn("aksi tidak dikenal: bogus", output)
+        self.assertIn("Daftar database: selesai", output)
+        self.assertIn("Daftar tabel: selesai", output)
+        self.assertIn("Daftar kolom: selesai", output)
+        self.assertIn("Dump data: selesai", output)
+        self.assertIn("SQL query: selesai", output)
+        self.assertIn("sesi tindak lanjut: selesai", output)
+        history = self._history()
+        self.assertEqual([item["action"] for item in history],
+                         ["dbs", "tables", "columns", "dump", "query"])
+        self.assertEqual([item["value"] for item in history],
+                         ["", "app", "app.users", "app.users:id,name",
+                          "SELECT 1"])
+        self.assertTrue(all(item["ok"] for item in history))
+        titles = [finding.title for finding in self._follow_ups()]
+        self.assertEqual(len(titles), 5)
+        self.assertIn("sqlmap follow-up: dumped rows (dump data)", titles)
+        self.assertIn("sqlmap follow-up: dumped rows (sql query)", titles)
+        history_text = (self.outdir / sqlmap.HISTORY_FILE).read_text("utf-8")
+        self.assertNotIn("topsecret", history_text)
+        self.assertIn("--cookie ***", history_text)
+        dump_log = (self.outdir / "follow-dump.txt").read_text("utf-8")
+        self.assertIn("-C id,name", dump_log)
+
+    def test_session_keeps_running_after_empty_required_value(self):
+        code, output = self._run(
+            "dump", ["query", "", "columns", "", "dump", "", "q"],
+            follow_rows=2)
+        self.assertEqual(code, 0, output)
+        self.assertIn("SQL wajib diisi", output)
+        self.assertIn("database.tabel wajib diisi", output)
+        self.assertIn("Dump data: selesai", output)
+        history = self._history()
+        self.assertEqual([item["action"] for item in history], ["dump"])
+        self.assertEqual(history[0]["value"], "")
+
+    def test_session_stops_when_stop_event_is_set(self):
+        from poc import cli
+        cancel = threading.Event()
+        cancel.set()
+        result = cli._follow_session(
+            sqlmap, self.URL, str(self.outdir), "", {}, self._args(),
+            lambda message: None, ask=lambda prompt: "dbs", cancel=cancel)
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["cancelled"])
+        self.assertEqual(result["steps"], [])
+
+    def test_session_and_auto_cannot_be_combined(self):
+        code, output = self._run("auto", [], follow_auto=True)
+        self.assertEqual(code, 2)
+        self.assertIn("cannot be combined", output)
+        self.assertEqual(self._history(), [])
+
+    def test_session_and_pick_cannot_be_combined(self):
+        code, output = self._run("auto", [], follow_pick=True)
+        self.assertEqual(code, 2)
+        self.assertIn("cannot be combined", output)
+
+
+class FollowBatchCliTests(FakeSqlmapCase):
+    URL = "http://target/item?id=1"
+
+    def setUp(self):
+        super().setUp()
+        self.folder = self.root / "poc_out" / "target"
+        self.outdir = self.folder / "sqlmap"
+        self.outdir.mkdir(parents=True)
+        self.parents = []
+        for url in ("http://target/item?id=1",
+                    "http://target/search?q=hello",
+                    "http://target/user?name=alice"):
+            self.parents.append(make_finding(
+                url=url,
+                extra={"sqlmap_url": url, "sqlmap_out": str(self.outdir)}))
+        report = PocReport(target="http://target/",
+                           artifacts_dir=str(self.folder))
+        report.results.append(PocResult(
+            plugin_id="poc.sqlmap", plugin_name="sqlmap (delegated)",
+            findings=list(self.parents)))
+        report_writer.sync_reports(report, self.folder, exports=True)
+
+    def _args(self, **kw):
+        base = dict(poc=None, poc_out=str(self.folder), poc_follow=None,
+                    follow_action="dbs", follow_value="", follow_where="",
+                    follow_rows=4, follow_start=0, cookie="", header=[],
+                    follow_auto=False, follow_pick=False, follow_all=True,
+                    follow_session=False, poc_redact_sensitive=False)
+        base.update(kw)
+        return SimpleNamespace(**base)
+
+    def _run(self, mode, **kw):
+        from poc import cli
+        buffer = StringIO()
+        with self.env(mode):
+            with redirect_stdout(buffer), redirect_stderr(buffer):
+                code = cli._poc_follow(self._args(**kw))
+        return code, buffer.getvalue()
+
+    def _follow_ups(self):
+        loaded = report_writer.load_json(self.folder / "poc-report.json")
+        return [finding for finding in loaded.findings
+                if finding.extra.get("follow_of")]
+
+    def test_follow_all_runs_every_followable_endpoint(self):
+        code, output = self._run("dbs")
+        self.assertEqual(code, 0, output)
+        self.assertIn("antrean: selesai (3/3 endpoint)", output)
+        self.assertEqual(output.count("=== antrean "), 3)
+        for index, parent in enumerate(self.parents, 1):
+            self.assertIn(f"antrean {index}/3: {parent.fingerprint()} "
+                          f"{parent.url}", output)
+            history = sqlmap.history_for(self.outdir, parent.fingerprint())
+            self.assertEqual([item["action"] for item in history], ["dbs"])
+        follow_ups = self._follow_ups()
+        self.assertEqual(len(follow_ups), 3)
+        self.assertEqual({item.extra["follow_of"] for item in follow_ups},
+                         {parent.fingerprint() for parent in self.parents})
+        self.assertTrue((self.folder / "poc-report.md").is_file())
+
+    def test_follow_all_with_auto_runs_chain_per_endpoint(self):
+        code, output = self._run("auto", follow_auto=True, follow_rows=2)
+        self.assertEqual(code, 0, output)
+        self.assertIn("antrean: selesai (3/3 endpoint)", output)
+        follow_ups = self._follow_ups()
+        self.assertEqual(len(follow_ups), 24)
+        self.assertEqual({item.extra["follow_of"] for item in follow_ups},
+                         {parent.fingerprint() for parent in self.parents})
+        for parent in self.parents:
+            history = sqlmap.history_for(self.outdir, parent.fingerprint())
+            self.assertEqual(len(history), 8)
+            self.assertEqual(history[0]["action"], "dbs")
+            self.assertEqual(history[-1]["action"], "dump")
+
+    def test_follow_all_shared_cancel_stops_queue(self):
+        from poc import cli
+        calls = []
+        events = []
+
+        def fake_follow(url, action, value="", **kw):
+            cancel = kw.get("cancel")
+            calls.append(url)
+            events.append(cancel)
+            if len(calls) == 2:
+                cancel.set()
+                return {"ok": False, "error": "dibatalkan",
+                        "cancelled": True, "timed_out": False, "rows": [],
+                        "lists": [], "file": "", "command": [],
+                        "output": "",
+                        "label": sqlmap.FOLLOW_ACTIONS.get(action, action),
+                        "value": value}
+            return {"ok": True, "error": "", "cancelled": False,
+                    "timed_out": False, "rows": [], "lists": ["app"],
+                    "file": "", "command": [], "output": "",
+                    "label": sqlmap.FOLLOW_ACTIONS.get(action, action),
+                    "value": value}
+
+        buffer = StringIO()
+        with mock.patch.object(sqlmap, "follow_up", side_effect=fake_follow):
+            with redirect_stdout(buffer), redirect_stderr(buffer):
+                code = cli._poc_follow(self._args())
+        output = buffer.getvalue()
+        self.assertEqual(code, 1, output)
+        self.assertEqual(calls, [self.parents[0].url, self.parents[1].url])
+        self.assertEqual(len({id(event) for event in events}), 1)
+        self.assertIn("antrean: dibatalkan (1/3 endpoint)", output)
+        self.assertIn("2 endpoint tidak dijalankan", output)
+        self.assertEqual(len(self._follow_ups()), 1)
+
+    def test_follow_all_empty_queue_is_ok(self):
+        from poc import cli
+        empty = self.root / "poc_out" / "empty"
+        empty.mkdir(parents=True)
+        report_writer.sync_reports(PocReport(target="http://target/"), empty)
+        buffer = StringIO()
+        with redirect_stdout(buffer), redirect_stderr(buffer):
+            code = cli._poc_follow(self._args(poc_out=str(empty)))
+        self.assertEqual(code, 0)
+        self.assertIn("antrean kosong", buffer.getvalue())
+
+    def test_follow_all_and_session_cannot_be_combined(self):
+        code, output = self._run("dbs", follow_session=True)
+        self.assertEqual(code, 2)
+        self.assertIn("cannot be combined", output)
+
+
+class FollowStopTests(unittest.TestCase):
+    def test_stop_handler_sets_shared_event(self):
+        from poc import cli
+        cancel = threading.Event()
+        handler = cli._make_stop_handler(cancel)
+        with redirect_stderr(StringIO()):
+            handler(signal.SIGINT, None)
+        self.assertTrue(cancel.is_set())
+
+    def test_stop_context_installs_and_restores_sigint(self):
+        from poc import cli
+        cancel = threading.Event()
+        previous = signal.getsignal(signal.SIGINT)
+        with cli._stop_on_sigint(cancel):
+            current = signal.getsignal(signal.SIGINT)
+            self.assertIsNot(current, previous)
+            with redirect_stderr(StringIO()):
+                current(signal.SIGINT, None)
+            self.assertTrue(cancel.is_set())
+        self.assertIs(signal.getsignal(signal.SIGINT), previous)
+
+
+class FollowCliFlagTests(unittest.TestCase):
+    def test_parser_recognizes_session_and_all_flags(self):
+        import argparse
+        from poc import cli
+        parser = argparse.ArgumentParser()
+        cli.add_arguments(parser)
+        parsed = parser.parse_args(["--poc-out", "out", "--follow-all"])
+        self.assertTrue(parsed.follow_all)
+        self.assertFalse(parsed.follow_session)
+        parsed = parser.parse_args(["--poc-follow", "1", "--follow-session"])
+        self.assertTrue(parsed.follow_session)
+        self.assertFalse(parsed.follow_all)
+
+    def test_follow_all_dispatches_without_poc_follow(self):
+        from poc import cli
+        args = SimpleNamespace(list_poc=False, poc_follow=None, follow_all=True)
+        with mock.patch.object(cli, "_poc_follow", return_value=0) as called:
+            code = cli.cmd_poc(args)
+        self.assertEqual(code, 0)
+        called.assert_called_once_with(args)
 
 
 class _FakeVar:
