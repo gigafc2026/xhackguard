@@ -22,6 +22,7 @@ Dumped rows are read from the CSV files sqlmap writes under the output folder.
 Follow-up actions (databases, tables, columns, dump, SQL query) run on one
 finding through ``follow_up``. They skip ``--flush-session`` so sqlmap reuses
 the session saved by the first run and does not test the parameter again.
+``auto_follow`` chains dbs, tables, columns and a bounded dump on one finding.
 Follow-up history is kept in ``follow-history.json`` next to the sqlmap
 artifacts, and every saved command has the cookie value redacted.
 """
@@ -64,6 +65,12 @@ FOLLOW_ACTIONS = {
     "dump": "Dump data",
     "query": "SQL query",
 }
+AUTO_SKIP_DBS = ("information_schema", "mysql", "performance_schema", "sys",
+                 "postgres", "template0", "template1")
+AUTO_MAX_DBS = 2
+AUTO_MAX_TABLES = 3
+AUTO_MAX_ROWS = 25
+AUTO_MAX_COLUMNS = 30
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 STAMP_RE = re.compile(r"^\[\d{1,2}:\d{2}:\d{2}\]")
@@ -496,6 +503,83 @@ def follow_up(url: str, action: str, value: str = "", *, cookie: str = "",
             "file": str(target) if target else "",
             "label": label,
             "value": value or ""}
+
+
+def auto_follow(url: str, *, cookie: str = "", headers=None, outdir=None,
+                limit: int = None, log=None, where: str = "", rows: int = 0,
+                start: int = 0, cancel=None, max_dbs: int = AUTO_MAX_DBS,
+                max_tables: int = AUTO_MAX_TABLES,
+                max_rows: int = AUTO_MAX_ROWS,
+                max_columns: int = AUTO_MAX_COLUMNS) -> dict:
+    """Chain dbs, tables, columns and a bounded dump on one finding.
+
+    System databases are skipped. At most ``max_dbs`` databases and
+    ``max_tables`` tables are visited; each dump stops after ``rows`` rows
+    (``max_rows`` when zero). The chain stops on cancel, timeout or error,
+    but ``steps`` keeps every attempt made so far.
+    """
+    steps = []
+
+    def finish(ok: bool, error: str = "", cancelled: bool = False,
+               timed_out: bool = False) -> dict:
+        return {"ok": ok, "error": error, "cancelled": cancelled,
+                "timed_out": timed_out, "steps": steps, "url": url}
+
+    if cancel is not None and cancel.is_set():
+        return finish(False, "dibatalkan", cancelled=True)
+
+    def run(action: str, value: str, dump_rows: int = 0) -> dict:
+        result = follow_up(url, action, value, cookie=cookie, headers=headers,
+                           outdir=outdir, limit=limit, log=log, where=where,
+                           rows=dump_rows, start=start, cancel=cancel)
+        steps.append({"action": action, "value": value, "result": result})
+        return result
+
+    def stop(result: dict) -> dict:
+        return finish(False, str(result.get("error") or "gagal"),
+                      bool(result.get("cancelled")),
+                      bool(result.get("timed_out")))
+
+    first = run("dbs", "")
+    if not first.get("ok"):
+        return stop(first)
+    try:
+        db_cap = max(1, int(max_dbs))
+        table_cap = max(1, int(max_tables))
+        col_cap = max(1, int(max_columns))
+        row_cap = int(rows or 0) or int(max_rows or 0) or AUTO_MAX_ROWS
+        row_cap = max(1, row_cap)
+    except (TypeError, ValueError):
+        db_cap, table_cap, col_cap = (AUTO_MAX_DBS, AUTO_MAX_TABLES,
+                                      AUTO_MAX_COLUMNS)
+        row_cap = AUTO_MAX_ROWS
+
+    databases = [name for name in (first.get("lists") or [])
+                 if str(name).lower() not in AUTO_SKIP_DBS][:db_cap]
+    tables_left = table_cap
+    for database in databases:
+        if tables_left <= 0:
+            break
+        table_result = run("tables", str(database))
+        if not table_result.get("ok"):
+            return stop(table_result)
+        names = [name for name in (table_result.get("lists") or [])
+                 if name][:tables_left]
+        for table in names:
+            if tables_left <= 0:
+                break
+            target = str(database) + "." + str(table)
+            column_result = run("columns", target)
+            if not column_result.get("ok"):
+                return stop(column_result)
+            columns = [name for name in (column_result.get("lists") or [])
+                       if name][:col_cap]
+            dump_value = target + (":" + ",".join(columns) if columns else "")
+            dump_result = run("dump", dump_value, row_cap)
+            if not dump_result.get("ok"):
+                return stop(dump_result)
+            tables_left -= 1
+    return finish(True)
 
 
 def _rows_from(folder: Path, before: dict = None) -> list:

@@ -29,6 +29,7 @@ LT = chr(60)
 GT = chr(62)
 
 FOLLOW_KEYS = {label: key for key, label in FOLLOW_ACTIONS.items()}
+AUTO_FOLLOW_LABEL = "Otomatis (dbs -> tabel -> kolom -> dump)"
 
 
 def _ev(name: str) -> str:
@@ -209,6 +210,10 @@ class PocExt:
             state="readonly", width=20, values=[])
         self.cmb_follow_pick.pack(side="left", padx=(2, 0))
         self.cmb_follow_pick.bind(_ev("ComboboxSelected"), self._follow_pick)
+        self.var_follow_auto = tk.BooleanVar(value=False)
+        ttk.Checkbutton(followoptrow, text="Otomatis",
+                        variable=self.var_follow_auto).pack(
+            side="left", padx=(10, 0))
 
         self._place_pin_row(pinrow)
         anchor = self._expanding_anchor()
@@ -695,11 +700,19 @@ class PocExt:
         finding = self._follow_finding
         if finding is None or self._follow_busy:
             return
-        action = FOLLOW_KEYS.get(self.var_follow.get().strip(), "dump")
-        value = self.var_follow_value.get().strip()
-        if action == "query" and not value:
-            messagebox.showinfo("sqlmap", "Isi SQL query dulu.")
-            return
+        try:
+            auto = bool(self.var_follow_auto.get())
+        except Exception:
+            auto = False
+        if auto:
+            action = "auto"
+            value = ""
+        else:
+            action = FOLLOW_KEYS.get(self.var_follow.get().strip(), "dump")
+            value = self.var_follow_value.get().strip()
+            if action == "query" and not value:
+                messagebox.showinfo("sqlmap", "Isi SQL query dulu.")
+                return
         where = self.var_follow_where.get().strip()
         rows = self._follow_int(self.var_follow_rows.get())
         start = self._follow_int(self.var_follow_start.get())
@@ -730,7 +743,7 @@ class PocExt:
         self._follow_busy = True
         self._follow_cancel = threading.Event()
         self._set_follow_state()
-        label = FOLLOW_ACTIONS[action]
+        label = AUTO_FOLLOW_LABEL if auto else FOLLOW_ACTIONS[action]
         try:
             self.var_status.set("sqlmap tindak lanjut: " + label)
             self.detail.insert(
@@ -742,33 +755,89 @@ class PocExt:
         threading.Thread(
             target=self._follow_work,
             args=(finding, action, value, url, outdir, cookie, headers,
-                  where, rows, start),
+                  where, rows, start, auto),
             name="sqlmap-follow", daemon=True).start()
 
     def _follow_work(self, finding, action, value, url, outdir, cookie,
-                     headers, where="", rows=0, start=0):
+                     headers, where="", rows=0, start=0, auto=False):
         try:
             from poc.plugins import sqlmap as sqlmap_plugin
-            result = sqlmap_plugin.follow_up(
-                url, action, value, cookie=cookie, headers=headers,
-                outdir=outdir, where=where, rows=rows, start=start,
-                cancel=getattr(self, "_follow_cancel", None),
-                log=lambda m: self.queue.put(("follow_log", m)))
+            if auto:
+                result = sqlmap_plugin.auto_follow(
+                    url, cookie=cookie, headers=headers, outdir=outdir,
+                    where=where, rows=rows, start=start,
+                    cancel=getattr(self, "_follow_cancel", None),
+                    log=lambda m: self.queue.put(("follow_log", m)))
+            else:
+                result = sqlmap_plugin.follow_up(
+                    url, action, value, cookie=cookie, headers=headers,
+                    outdir=outdir, where=where, rows=rows, start=start,
+                    cancel=getattr(self, "_follow_cancel", None),
+                    log=lambda m: self.queue.put(("follow_log", m)))
         except Exception as exc:
             self._dbg("FOLLOW error " + repr(exc))
             result = {"ok": False, "timed_out": False, "cancelled": False,
                       "error": repr(exc), "command": [], "output": "",
                       "rows": [], "lists": [], "file": "", "label": "",
-                      "value": value}
+                      "value": value, "steps": []}
         self.queue.put(("follow_done", (finding, action, result)))
+
+    def _follow_auto_done(self, finding, result):
+        steps = result.get("steps") or []
+        lines = ["", "=== tindak lanjut otomatis: dbs -> tabel -> kolom -> "
+                 "dump ==="]
+        if result.get("cancelled"):
+            lines.append("status: dibatalkan, proses dihentikan")
+        elif result.get("timed_out"):
+            lines.append("status: timeout, proses dihentikan")
+        elif not result.get("ok"):
+            lines.append("status: gagal: "
+                         + str(result.get("error") or "tidak diketahui"))
+        else:
+            lines.append("status: selesai, " + str(len(steps)) + " langkah")
+        for step in steps:
+            step_action = step.get("action", "")
+            label = FOLLOW_ACTIONS.get(step_action, step_action)
+            lines.extend(self._finish_follow_step(
+                finding, step_action, label, step.get("result") or {}))
+        try:
+            self.detail.insert("end", "\n".join(lines) + "\n\n")
+            self.detail.see("end")
+        except Exception as exc:
+            self._dbg("FOLLOW view " + repr(exc))
+        try:
+            state = "dibatalkan" if result.get("cancelled") else (
+                "timeout" if result.get("timed_out") else (
+                    "gagal" if not result.get("ok") else "selesai"))
+            self.var_status.set("tindak lanjut otomatis: " + state)
+        except Exception as exc:
+            self._dbg("FOLLOW status " + repr(exc))
 
     def _follow_done(self, payload):
         finding, action, result = payload
-        value = result.get("value", "")
         self._follow_busy = False
         self._follow_cancel = None
         self._set_follow_state()
+        if action == "auto":
+            self._follow_auto_done(finding, result)
+            return
         label = FOLLOW_ACTIONS.get(action, action)
+        lines = self._finish_follow_step(finding, action, label, result)
+        try:
+            self.detail.insert("end", "\n".join(lines) + "\n\n")
+            self.detail.see("end")
+        except Exception as exc:
+            self._dbg("FOLLOW view " + repr(exc))
+        try:
+            state = "dibatalkan" if result.get("cancelled") else (
+                "timeout" if result.get("timed_out") else (
+                    "gagal" if not result.get("ok") else "selesai"))
+            self.var_status.set("tindak lanjut " + label + ": " + state)
+        except Exception as exc:
+            self._dbg("FOLLOW status " + repr(exc))
+
+    def _finish_follow_step(self, finding, action, label, result):
+        value = result.get("value", "")
         rows = result.get("rows") or []
         lists = result.get("lists") or []
         output = result.get("output") or ""
@@ -810,22 +879,11 @@ class PocExt:
             lines.append("")
             lines.append("riwayat: " + entry["time"] + " " + entry["label"]
                          + (" [ok]" if entry["ok"] else " [gagal]"))
-        try:
-            self.detail.insert("end", "\n".join(lines) + "\n\n")
-            self.detail.see("end")
-        except Exception as exc:
-            self._dbg("FOLLOW view " + repr(exc))
-        try:
-            state = "dibatalkan" if result.get("cancelled") else (
-                "timeout" if result.get("timed_out") else (
-                    "gagal" if not result.get("ok") else "selesai"))
-            self.var_status.set("tindak lanjut " + label + ": " + state)
-        except Exception as exc:
-            self._dbg("FOLLOW status " + repr(exc))
         if result.get("ok") and action in ("dbs", "tables", "columns"):
             self._set_pick(action, value, lists)
         if result.get("ok"):
             self._record_follow_finding(finding, action, label, result)
+        return lines
 
     def _set_pick(self, action, value, names) -> None:
         self._follow_pick_action = action

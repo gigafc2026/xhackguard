@@ -9,7 +9,10 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 BASE = Path(__file__).resolve().parents[1]
@@ -66,6 +69,61 @@ elif mode == "injectable":
     print("[12:00:00] [INFO] GET parameter 'id' is vulnerable", flush=True)
 elif mode == "clean":
     print("[12:00:00] [INFO] no injection found", flush=True)
+if mode in ("auto", "auto_system", "auto_fail_dump", "auto_sleep_tables"):
+    is_dbs = "--dbs" in args
+    is_tables = "--tables" in args
+    is_columns = "--columns" in args
+    is_dump = "--dump" in args
+    if mode == "auto_system":
+        if is_dbs:
+            print("[12:00:00] [INFO] fetching database names", flush=True)
+            print("available databases [2]:", flush=True)
+            print("[*] information_schema", flush=True)
+            print("[*] mysql", flush=True)
+    elif mode == "auto_sleep_tables":
+        if is_dbs:
+            print("[12:00:00] [INFO] fetching database names", flush=True)
+            print("available databases [1]:", flush=True)
+            print("[*] app", flush=True)
+        elif is_tables:
+            print("[12:00:00] [INFO] start tables", flush=True)
+            time.sleep(30)
+    else:
+        if is_dbs:
+            print("[12:00:00] [INFO] fetching database names", flush=True)
+            print("available databases [2]:", flush=True)
+            print("[*] app", flush=True)
+            print("[*] mysql", flush=True)
+        elif is_tables:
+            db = args[args.index("-D") + 1] if "-D" in args else ""
+            print("Database: " + db, flush=True)
+            if db == "app":
+                for name in ("users", "posts", "audit"):
+                    print("| %s |" % name, flush=True)
+            else:
+                print("| logs |", flush=True)
+        elif is_columns:
+            table = args[args.index("-T") + 1] if "-T" in args else ""
+            names = {"users": ("id", "name"), "posts": ("id", "title"),
+                     "audit": ("id", "msg"),
+                     "logs": ("id", "msg")}.get(table, ("id",))
+            print("Table: " + table, flush=True)
+            print("| Column | Type |", flush=True)
+            for name in names:
+                print("| %s | text |" % name, flush=True)
+        elif is_dump:
+            if mode == "auto_fail_dump":
+                print("[12:00:00] [ERROR] dump failed", flush=True)
+                sys.exit(2)
+            outdir = Path(args[args.index("--output-dir") + 1])
+            table = args[args.index("-T") + 1] if "-T" in args else "tbl"
+            target = outdir / "app"
+            target.mkdir(parents=True, exist_ok=True)
+            (target / (table + ".csv")).write_text(
+                "id,name\\n1," + table + "\\n", encoding="utf-8")
+            stop = args[args.index("--stop") + 1] if "--stop" in args else "0"
+            print("[12:00:00] [INFO] dumped " + table + " stop=" + stop,
+                  flush=True)
 '''
 
 
@@ -674,6 +732,227 @@ class ReportSyncTests(unittest.TestCase):
         self.assertEqual(len(loaded.findings), 2)
         child = loaded.sorted_findings()[1]
         self.assertTrue(child.title.startswith("sqlmap follow-up:"))
+
+
+class AutoFollowTests(FakeSqlmapCase):
+    URL = "http://target/item?id=1"
+
+    def test_chain_runs_dbs_tables_columns_and_bounded_dump(self):
+        with self.env("auto"):
+            result = sqlmap.auto_follow(self.URL, cookie="sid=topsecret",
+                                        outdir=self.outdir, rows=5)
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertFalse(result["cancelled"])
+        actions = [step["action"] for step in result["steps"]]
+        self.assertEqual(actions, ["dbs", "tables", "columns", "dump",
+                                   "columns", "dump", "columns", "dump"])
+        self.assertEqual(result["steps"][0]["result"]["lists"],
+                         ["app", "mysql"])
+        self.assertEqual(result["steps"][1]["value"], "app")
+        self.assertEqual(result["steps"][1]["result"]["lists"],
+                         ["users", "posts", "audit"])
+        dump_steps = [step for step in result["steps"]
+                      if step["action"] == "dump"]
+        self.assertEqual([step["value"] for step in dump_steps],
+                         ["app.users:id,name", "app.posts:id,title",
+                          "app.audit:id,msg"])
+        for table, step in zip(("users", "posts", "audit"), dump_steps):
+            dump_result = step["result"]
+            command = dump_result["command"]
+            self.assertEqual(command[command.index("--stop") + 1], "5")
+            self.assertTrue(dump_result["rows"], table)
+            self.assertTrue(all(row.startswith(table + ".csv")
+                                for row in dump_result["rows"]),
+                            dump_result["rows"])
+        saved = (self.outdir / "follow-dump.txt").read_text("utf-8")
+        self.assertIn("--cookie ***", saved)
+        self.assertNotIn("topsecret", saved)
+
+    def test_bounds_databases_tables_columns_and_rows(self):
+        with self.env("auto"):
+            result = sqlmap.auto_follow(self.URL, outdir=self.outdir, rows=2,
+                                        max_dbs=1, max_tables=1,
+                                        max_columns=1)
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertEqual([step["action"] for step in result["steps"]],
+                         ["dbs", "tables", "columns", "dump"])
+        self.assertEqual([step["value"] for step in result["steps"]],
+                         ["", "app", "app.users", "app.users:id"])
+        command = result["steps"][3]["result"]["command"]
+        self.assertEqual(command[command.index("--stop") + 1], "2")
+
+    def test_default_row_limit_is_twenty_five(self):
+        with self.env("auto"):
+            result = sqlmap.auto_follow(self.URL, outdir=self.outdir,
+                                        max_tables=1)
+        dump = [step for step in result["steps"]
+                if step["action"] == "dump"][0]
+        command = dump["result"]["command"]
+        self.assertEqual(command[command.index("--stop") + 1], "25")
+        self.assertEqual(sqlmap.AUTO_MAX_ROWS, 25)
+
+    def test_system_databases_are_skipped(self):
+        with self.env("auto_system"):
+            result = sqlmap.auto_follow(self.URL, outdir=self.outdir)
+        self.assertTrue(result["ok"])
+        self.assertEqual([step["action"] for step in result["steps"]],
+                         ["dbs"])
+
+    def test_stops_when_a_step_fails(self):
+        with self.env("auto_fail_dump"):
+            result = sqlmap.auto_follow(self.URL, outdir=self.outdir)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "sqlmap keluar dengan kode 2")
+        self.assertFalse(result["timed_out"])
+        self.assertFalse(result["cancelled"])
+        self.assertEqual([step["action"] for step in result["steps"]],
+                         ["dbs", "tables", "columns", "dump"])
+        self.assertTrue(result["steps"][2]["result"]["ok"])
+        self.assertFalse(result["steps"][3]["result"]["ok"])
+
+    def test_cancel_before_start_runs_nothing(self):
+        cancel = threading.Event()
+        cancel.set()
+        with self.env("auto"):
+            result = sqlmap.auto_follow(self.URL, outdir=self.outdir,
+                                        cancel=cancel)
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["cancelled"])
+        self.assertEqual(result["error"], "dibatalkan")
+        self.assertEqual(result["steps"], [])
+
+    def test_cancel_mid_chain_keeps_finished_steps(self):
+        cancel = threading.Event()
+        timer = threading.Timer(0.3, cancel.set)
+        timer.start()
+        started = time.monotonic()
+        try:
+            with self.env("auto_sleep_tables"):
+                result = sqlmap.auto_follow(self.URL, outdir=self.outdir,
+                                            limit=20, cancel=cancel)
+        finally:
+            timer.cancel()
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["cancelled"])
+        self.assertEqual(result["error"], "dibatalkan")
+        self.assertEqual([step["action"] for step in result["steps"]],
+                         ["dbs", "tables"])
+        self.assertTrue(result["steps"][0]["result"]["ok"])
+        self.assertTrue(result["steps"][1]["result"]["cancelled"])
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_missing_tool_reports_one_failed_step(self):
+        with mock.patch.dict(os.environ, {
+                "XHG_SQLMAP": "/nonexistent/fake_sqlmap.py", "PATH": ""}):
+            result = sqlmap.auto_follow(self.URL, outdir=self.outdir)
+        self.assertFalse(result["ok"])
+        self.assertIn("tidak ditemukan", result["error"])
+        self.assertEqual([step["action"] for step in result["steps"]],
+                         ["dbs"])
+        self.assertFalse(result["steps"][0]["result"]["ok"])
+
+
+class AutoFollowCliTests(FakeSqlmapCase):
+    URL = "http://target/item?id=1"
+
+    def setUp(self):
+        super().setUp()
+        self.folder = self.root / "poc_out" / "target"
+        self.outdir = self.folder / "sqlmap"
+        self.outdir.mkdir(parents=True)
+        self.parent = make_finding(extra={"sqlmap_url": self.URL,
+                                          "sqlmap_out": str(self.outdir)})
+        report = PocReport(target="http://target/",
+                           artifacts_dir=str(self.folder))
+        report.results.append(PocResult(
+            plugin_id="poc.sqlmap", plugin_name="sqlmap (delegated)",
+            findings=[self.parent]))
+        report_writer.sync_reports(report, self.folder, exports=True)
+
+    def _args(self, **kw):
+        base = dict(poc=None, poc_out=str(self.folder), poc_follow="1",
+                    follow_action="query", follow_value="", follow_where="",
+                    follow_rows=4, follow_start=0, cookie="", header=[],
+                    follow_auto=True)
+        base.update(kw)
+        return SimpleNamespace(**base)
+
+    def _run(self, mode, **kw):
+        from poc import cli
+        buffer = StringIO()
+        with self.env(mode):
+            with redirect_stdout(buffer), redirect_stderr(buffer):
+                code = cli._poc_follow(self._args(**kw))
+        return code, buffer.getvalue()
+
+    def test_follow_auto_records_steps_history_and_reports(self):
+        code, output = self._run("auto", cookie="sid=topsecret")
+        self.assertEqual(code, 0, output)
+        self.assertIn("tindak lanjut otomatis: selesai", output)
+        self.assertIn("reports   ->", output)
+        loaded = report_writer.load_json(self.folder / "poc-report.json")
+        follow_ups = [finding for finding in loaded.findings
+                      if finding.extra.get("follow_of")]
+        self.assertEqual(len(follow_ups), 8)
+        self.assertTrue(all(finding.extra["follow_of"]
+                            == self.parent.fingerprint()
+                            for finding in follow_ups))
+        titles = [finding.title for finding in follow_ups]
+        self.assertIn("sqlmap follow-up: daftar database", titles)
+        self.assertIn("sqlmap follow-up: daftar tabel", titles)
+        self.assertIn("sqlmap follow-up: daftar kolom", titles)
+        self.assertEqual(
+            titles.count("sqlmap follow-up: dumped rows (dump data)"), 3)
+        history = sqlmap.history_for(self.outdir, self.parent.fingerprint())
+        self.assertEqual([item["action"] for item in history],
+                         ["dbs", "tables", "columns", "dump",
+                          "columns", "dump", "columns", "dump"])
+        self.assertTrue(all(item["ok"] for item in history))
+        raw_history = (self.outdir / sqlmap.HISTORY_FILE).read_text("utf-8")
+        self.assertNotIn("topsecret", raw_history)
+        self.assertIn("--cookie ***", raw_history)
+        dump_log = (self.outdir / "follow-dump.txt").read_text("utf-8")
+        self.assertNotIn("topsecret", dump_log)
+        self.assertIn("--stop 4", dump_log)
+        html = (self.folder / "poc-report.html").read_text("utf-8")
+        self.assertEqual(html.count('class="followup"'), 8)
+        self.assertIn("dumped rows", html)
+        self.assertIn("[follow-up]",
+                      (self.folder / "poc-report.md").read_text("utf-8"))
+
+    def test_follow_auto_keeps_partial_steps_on_failure(self):
+        code, output = self._run("auto_fail_dump")
+        self.assertEqual(code, 1)
+        self.assertIn("tindak lanjut otomatis: gagal: sqlmap keluar dengan "
+                      "kode 2", output)
+        loaded = report_writer.load_json(self.folder / "poc-report.json")
+        follow_ups = [finding for finding in loaded.findings
+                      if finding.extra.get("follow_of")]
+        self.assertEqual(len(follow_ups), 3)
+        history = sqlmap.history_for(self.outdir, self.parent.fingerprint())
+        self.assertEqual([item["action"] for item in history],
+                         ["dbs", "tables", "columns", "dump"])
+        self.assertTrue(history[-1]["error"])
+        self.assertFalse(history[-1]["ok"])
+        self.assertIn("reports   ->", output)
+
+    def test_single_follow_still_works_without_auto(self):
+        code, output = self._run("dbs", follow_auto=False,
+                                 follow_action="dbs")
+        self.assertEqual(code, 0, output)
+        self.assertIn("Daftar database: selesai", output)
+        loaded = report_writer.load_json(self.folder / "poc-report.json")
+        follow_ups = [finding for finding in loaded.findings
+                      if finding.extra.get("follow_of")]
+        self.assertEqual(len(follow_ups), 1)
+        self.assertEqual([item["action"] for item in
+                          sqlmap.history_for(self.outdir,
+                                             self.parent.fingerprint())],
+                         ["dbs"])
+
+    def test_single_follow_query_still_requires_value(self):
+        code, _output = self._run("dbs", follow_auto=False)
+        self.assertEqual(code, 2)
 
 
 if __name__ == "__main__":

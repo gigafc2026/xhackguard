@@ -62,9 +62,12 @@ def add_arguments(parser) -> None:
     group.add_argument("--follow-where", default="", metavar="SQL",
                        help="WHERE condition for a dump follow-up")
     group.add_argument("--follow-rows", type=int, default=0, metavar="N",
-                       help="maximum dump rows (sqlmap --stop)")
+                       help="maximum dump rows (sqlmap --stop; auto default 25)")
     group.add_argument("--follow-start", type=int, default=0, metavar="N",
                        help="first dump row (sqlmap --start)")
+    group.add_argument("--follow-auto", action="store_true",
+                       help="with --poc-follow: run dbs, tables, columns and a "
+                            "bounded dump automatically")
     group.add_argument("--sqlmap-technique", default="", metavar="BEU",
                        help="sqlmap techniques (default: BEU)")
     group.add_argument("--sqlmap-level", type=int, default=0,
@@ -347,9 +350,10 @@ def _poc_follow(args) -> int:
                   file=sys.stderr)
         return 2
 
+    auto = bool(getattr(args, "follow_auto", False))
     action = args.follow_action or "dbs"
     value = args.follow_value or ""
-    if action == "query" and not value.strip():
+    if not auto and action == "query" and not value.strip():
         print("follow-up error: --follow-value SQL is needed for action query",
               file=sys.stderr)
         return 2
@@ -365,50 +369,91 @@ def _poc_follow(args) -> int:
                               for key in headers):
         headers["User-Agent"] = session_ua
 
-    result = sqlmap_plugin.follow_up(
-        url, action, value, cookie=cookie, headers=headers, outdir=outdir,
-        where=args.follow_where or "", rows=args.follow_rows or 0,
-        start=args.follow_start or 0,
-        log=lambda message: print("  " + message, flush=True))
-    try:
-        sqlmap_plugin.append_history(outdir, target.fingerprint(), action,
-                                     value, result)
-    except Exception as exc:
-        print(f"history write failed: {exc}", file=sys.stderr)
+    new_findings = []
 
-    label = result.get("label") or action
-    rows = result.get("rows") or []
-    lists = result.get("lists") or []
-    if result.get("cancelled"):
-        print(f"\n{label}: dibatalkan")
-    elif result.get("timed_out"):
-        print(f"\n{label}: timeout")
-    elif not result.get("ok"):
-        print(f"\n{label}: gagal: {result.get('error') or 'tidak diketahui'}")
+    def save_step(step_action, step_value, step_result):
+        try:
+            sqlmap_plugin.append_history(outdir, target.fingerprint(),
+                                         step_action, step_value, step_result)
+        except Exception as exc:
+            print(f"history write failed: {exc}", file=sys.stderr)
+        if not step_result.get("ok"):
+            return
+        fresh = sqlmap_plugin.record_follow(report, target, step_action,
+                                            step_result)
+        if fresh is not None:
+            new_findings.append(fresh)
+
+    say = lambda message: print("  " + message, flush=True)
+    if auto:
+        chain = sqlmap_plugin.auto_follow(
+            url, cookie=cookie, headers=headers, outdir=outdir,
+            where=args.follow_where or "", rows=args.follow_rows or 0,
+            start=args.follow_start or 0, log=say)
+        steps = chain.get("steps") or []
+        for step in steps:
+            save_step(step.get("action", ""), step.get("value", ""),
+                      step.get("result") or {})
+        if chain.get("cancelled"):
+            print("\ntindak lanjut otomatis: dibatalkan")
+        elif chain.get("timed_out"):
+            print("\ntindak lanjut otomatis: timeout")
+        elif not chain.get("ok"):
+            print("\ntindak lanjut otomatis: gagal: "
+                  + str(chain.get("error") or "tidak diketahui"))
+        else:
+            print("\ntindak lanjut otomatis: selesai")
+        for step in steps:
+            step_result = step.get("result") or {}
+            step_label = (step_result.get("label")
+                          or sqlmap_plugin.FOLLOW_ACTIONS.get(
+                              step.get("action", ""), step.get("action", "")))
+            count = len(step_result.get("rows")
+                        or step_result.get("lists") or [])
+            state = ("selesai" if step_result.get("ok")
+                     else str(step_result.get("error") or "gagal"))
+            print(f"  {step_label}: {state} ({count})")
+            if step_result.get("file"):
+                print("    file -> " + str(step_result["file"]))
+        ok = bool(chain.get("ok"))
     else:
-        print(f"\n{label}: selesai")
-    if rows:
-        print(f"rows ({len(rows)}):")
-        for row in rows[:40]:
-            print("  " + row)
-        if len(rows) > 40:
-            print(f"  ... {len(rows) - 40} more in "
-                  f"{result.get('file') or 'the artifact file'}")
-    elif lists:
-        print(f"daftar ({len(lists)}):")
-        for name in lists[:120]:
-            print("  " + name)
-    elif not result.get("ok") and (result.get("output") or "").strip():
-        for line in (result.get("output") or "").strip().splitlines()[-20:]:
-            print("  " + line)
-    if result.get("file"):
-        print("file      -> " + str(result["file"]))
-    if not result.get("ok"):
-        return 1
+        result = sqlmap_plugin.follow_up(
+            url, action, value, cookie=cookie, headers=headers, outdir=outdir,
+            where=args.follow_where or "", rows=args.follow_rows or 0,
+            start=args.follow_start or 0, log=say)
+        save_step(action, value, result)
+        label = result.get("label") or action
+        rows = result.get("rows") or []
+        lists = result.get("lists") or []
+        if result.get("cancelled"):
+            print(f"\n{label}: dibatalkan")
+        elif result.get("timed_out"):
+            print(f"\n{label}: timeout")
+        elif not result.get("ok"):
+            print(f"\n{label}: gagal: {result.get('error') or 'tidak diketahui'}")
+        else:
+            print(f"\n{label}: selesai")
+        if rows:
+            print(f"rows ({len(rows)}):")
+            for row in rows[:40]:
+                print("  " + row)
+            if len(rows) > 40:
+                print(f"  ... {len(rows) - 40} more in "
+                      f"{result.get('file') or 'the artifact file'}")
+        elif lists:
+            print(f"daftar ({len(lists)}):")
+            for name in lists[:120]:
+                print("  " + name)
+        elif not result.get("ok") and (result.get("output") or "").strip():
+            for line in (result.get("output") or "").strip().splitlines()[-20:]:
+                print("  " + line)
+        if result.get("file"):
+            print("file      -> " + str(result["file"]))
+        ok = bool(result.get("ok"))
 
-    new_finding = sqlmap_plugin.record_follow(report, target, action, result)
+    touched = bool(new_findings) or auto
     snapshot = folder / "poc-retest.json"
-    if snapshot.is_file():
+    if touched and snapshot.is_file():
         try:
             known = baseline.load(snapshot)
             items = baseline.load_items(snapshot)
@@ -418,16 +463,20 @@ def _poc_follow(args) -> int:
             baseline.save(snapshot, set(fresh), report.target, details=fresh)
         except Exception as exc:
             print(f"retest sync failed: {exc}", file=sys.stderr)
-    elif new_finding is not None and not new_finding.retest:
-        new_finding.retest = retest_mod.RETEST_NEW
-    try:
-        report_writer.sync_reports(report, folder)
-    except Exception as exc:
-        print(f"report sync failed: {exc}", file=sys.stderr)
-    if new_finding is not None:
-        print(f"finding   -> {new_finding.fingerprint()} {new_finding.title}")
+    elif touched:
+        for fresh in new_findings:
+            if not fresh.retest:
+                fresh.retest = retest_mod.RETEST_NEW
+    if touched:
+        try:
+            report_writer.sync_reports(report, folder)
+        except Exception as exc:
+            print(f"report sync failed: {exc}", file=sys.stderr)
+    for fresh in new_findings:
+        print(f"finding   -> {fresh.fingerprint()} {fresh.title}")
+    if touched:
         print(f"reports   -> {folder}")
-    return 0
+    return 0 if ok else 1
 
 
 def cmd_poc(args) -> int:
