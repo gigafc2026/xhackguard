@@ -9,7 +9,7 @@ Environment:
   XHG_SQLMAP         path to sqlmap.py or the sqlmap binary
   XHG_SQLMAP_QUERY   run this SQL with --sql-query instead of dumping
   XHG_SQLMAP_EXTRA   extra arguments, split on spaces
-  XHG_SQLMAP_TIMEOUT seconds, default 600
+  XHG_SQLMAP_TIMEOUT seconds per endpoint, default 240
   XHG_SQLI_TABLE     schema.table:col,col to dump
   XHG_SQLI_WHERE     condition for the dump
   XHG_SQLI_ROWS      not used; sqlmap dumps fully
@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import csv
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -32,16 +33,32 @@ from core.plugin_api import Severity
 
 MAX_ENDPOINTS = 3
 DETECT_TIMEOUT = 240
+INJECTABLE_MARKERS = ("is vulnerable", "appears to be", "injection point")
 
 
 def _env(name: str, default: str = "") -> str:
     return (os.environ.get(name) or default).strip()
 
 
+def _timeout_limit() -> int:
+    raw = _env("XHG_SQLMAP_TIMEOUT")
+    if raw.isdigit():
+        return max(30, int(raw))
+    return DETECT_TIMEOUT
+
+
+def _injectable(output: str) -> bool:
+    low = output.lower()
+    return any(marker in low for marker in INJECTABLE_MARKERS)
+
+
 def _tool() -> list:
     explicit = _env("XHG_SQLMAP")
     if explicit:
-        return explicit.split()
+        parts = [item.strip('"') for item in shlex.split(explicit, posix=False)]
+        if parts and parts[0].lower().endswith(".py"):
+            return [sys.executable] + parts
+        return parts
     found = shutil.which("sqlmap")
     if found:
         return [found]
@@ -52,9 +69,11 @@ def _tool() -> list:
 
 
 def _artifact_dir(ctx: PocContext) -> Path:
-    base = ctx.config.get("artifacts_dir")
-    folder = Path(base) if base else Path("poc_out")
-    folder = folder / "sqlmap"
+    base = ctx.artifacts_dir
+    if not base:
+        raw = ctx.config.get("artifacts_dir")
+        base = Path(raw) if raw else None
+    folder = (Path(base) if base else Path("poc_out")) / "sqlmap"
     try:
         folder.mkdir(parents=True, exist_ok=True)
     except OSError:
@@ -62,9 +81,27 @@ def _artifact_dir(ctx: PocContext) -> Path:
     return folder
 
 
-def _rows_from(folder: Path) -> list:
+def _csv_snapshot(folder: Path) -> dict:
+    stamp = {}
+    for path in folder.rglob("*.csv"):
+        try:
+            info = path.stat()
+        except OSError:
+            continue
+        stamp[path] = (info.st_mtime_ns, info.st_size)
+    return stamp
+
+
+def _rows_from(folder: Path, before: dict = None) -> list:
     lines = []
     for path in sorted(folder.rglob("*.csv")):
+        if before is not None:
+            try:
+                info = path.stat()
+            except OSError:
+                continue
+            if before.get(path) == (info.st_mtime_ns, info.st_size):
+                continue
         try:
             with path.open("r", encoding="utf-8", errors="replace",
                            newline="") as handle:
@@ -86,13 +123,19 @@ class SqlmapRun(PocPlugin):
     order = 44
     needs = ("crawl",)
 
+    @property
+    def timeout_seconds(self) -> float:
+        """The engine must wait for every endpoint sqlmap may try."""
+        return _timeout_limit() * MAX_ENDPOINTS + 60.0
+
     def run(self, ctx: PocContext) -> None:
         base = _tool()
+        own = ctx.config.get("url") or ctx.target
         if not base:
             ctx.emit(
                 title="sqlmap not found",
                 severity=Severity.INFO, status=Status.OBSERVED, confidence="high",
-                category="poc.sqli", url=str(ctx.config.get("url") or ""),
+                category="poc.sqli", url=str(own or ""),
                 method="GET",
                 description="Neither sqlmap on PATH nor sqlmap.py in the working "
                             "directory could be found.",
@@ -102,7 +145,6 @@ class SqlmapRun(PocPlugin):
             return
 
         targets = [item.url for item in ctx.endpoints() if item.params]
-        own = ctx.config.get("url")
         if isinstance(own, str) and own and own not in targets:
             targets.insert(0, own)
 
@@ -174,9 +216,9 @@ class SqlmapRun(PocPlugin):
 
     def _run_one(self, ctx: PocContext, base: list, url: str) -> bool:
         outdir = _artifact_dir(ctx)
-        timeout = _env("XHG_SQLMAP_TIMEOUT")
-        limit = int(timeout) if timeout.isdigit() else DETECT_TIMEOUT
+        limit = _timeout_limit()
         command = self._command(ctx, base, url, outdir)
+        before = _csv_snapshot(outdir)
 
         try:
             done = subprocess.run(
@@ -208,12 +250,12 @@ class SqlmapRun(PocPlugin):
         text = " ".join(command) + "\n\n" + output
         (outdir / "sqlmap.txt").write_text(text, "utf-8")
 
-        if "is vulnerable" not in output.lower():
+        if not _injectable(output):
             return False
 
         payloads = [line.strip() for line in output.splitlines()
                     if "Payload:" in line][:6]
-        rows = _rows_from(outdir)
+        rows = _rows_from(outdir, before)
         body = "\n".join(rows[:120])
 
         if rows:

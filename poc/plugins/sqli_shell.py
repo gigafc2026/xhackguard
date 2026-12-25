@@ -117,7 +117,7 @@ class SqliShell(PocPlugin):
 
     def run(self, ctx: PocContext) -> None:
         targets = [item.url for item in ctx.endpoints() if item.params]
-        own = ctx.config.get("url")
+        own = ctx.config.get("url") or ctx.target
         if isinstance(own, str) and own and own not in targets:
             targets.insert(0, own)
 

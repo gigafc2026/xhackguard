@@ -431,6 +431,10 @@ class PocEngine:
         config: Dict[str, object] = {
             "_endpoints": [],
             "_soft404": None,
+            "url": options.url,
+            "cookie": options.cookie,
+            "headers": dict(options.headers or {}),
+            "artifacts_dir": str(options.artifacts_dir) if options.artifacts_dir else "",
             "base": options.url,
             "collab": options.collab,
             "jwt": options.jwt,
@@ -662,6 +666,13 @@ class PocEngine:
 
         thread = threading.Thread(target=worker, name=f"poc-{plugin.id}", daemon=True)
         limit = (options.timeout or 10.0) * MODULE_TIMEOUT_FACTOR + MODULE_TIMEOUT_FLOOR
+        extra = getattr(plugin, "timeout_seconds", 0) or 0
+        try:
+            extra = float(extra)
+        except (TypeError, ValueError):
+            extra = 0.0
+        if extra > limit:
+            limit = extra
         thread.start()
         try:
             status, elapsed, note = box.get(timeout=limit)

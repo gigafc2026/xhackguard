@@ -18,7 +18,7 @@ import os
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import ttk
+from tkinter import filedialog, ttk
 
 from poc import auth, crawler
 
@@ -31,6 +31,8 @@ def _ev(name: str) -> str:
 
 
 class PocExt:
+    _shell_env = None
+
     def __init__(self, *args, **kwargs):
         self._pending_captcha = None
         self._captcha_open = False
@@ -78,6 +80,10 @@ class PocExt:
         self._on_done = self._on_done_ext
         self._work = self._work_ext
         self._bootstrap = self._bootstrap_ext
+        try:
+            self.btn_run.config(command=self._start_ext)
+        except Exception as exc:
+            self._dbg("START bind " + repr(exc))
         self._dbg("BUILD bound")
 
         pinrow = self._row(self)
@@ -108,8 +114,25 @@ class PocExt:
             side="left", padx=(2, 0))
         self._place_row(shellrow, pinrow)
 
+        sqlmaprow = self._row(self)
+        ttk.Label(sqlmaprow, text="Path sqlmap").pack(side="left")
+        self.var_sqlmap = tk.StringVar()
+        ttk.Entry(sqlmaprow, textvariable=self.var_sqlmap, width=50).pack(
+            side="left", padx=(2, 4))
+        ttk.Button(sqlmaprow, text="Browse", width=8,
+                   command=self.pick_sqlmap).pack(side="left")
+        self._place_row(sqlmaprow, shellrow)
+
         self._place_pin_row(pinrow)
         self._dbg("BUILD done")
+
+    def pick_sqlmap(self):
+        path = filedialog.askopenfilename(
+            title="Choose sqlmap.py",
+            filetypes=[("Python", "*.py"), ("sqlmap", "sqlmap*"),
+                       ("All files", "*.*")])
+        if path:
+            self.var_sqlmap.set(path)
 
     def _place_pin_row(self, pinrow) -> None:
         """Sisipkan sebelum panel yang melebar, bukan sesudahnya."""
@@ -251,9 +274,33 @@ class PocExt:
 
     # -- jalankan -------------------------------------------------------- #
 
+    def _start_ext(self):
+        """Baca kolom shell dan sqlmap di thread utama, lalu jalankan start asli."""
+        try:
+            self._shell_env = (
+                self.var_shell_dir.get().strip(),
+                self.var_shell_url.get().strip(),
+                self.var_sqlmap.get().strip(),
+            )
+            os.environ["XHG_SHELL_DIR"] = self._shell_env[0]
+            os.environ["XHG_SHELL_URL"] = self._shell_env[1]
+            os.environ["XHG_SQLMAP"] = self._shell_env[2]
+        except Exception as exc:
+            self._dbg("START env " + repr(exc))
+        self._call_original("start")
+
     def _work_ext(self, options):
         self._dbg("WORK start")
         try:
+            shell_env = self._shell_env
+            if shell_env is None:
+                shell_env = (self.var_shell_dir.get().strip(),
+                             self.var_shell_url.get().strip(),
+                             self.var_sqlmap.get().strip())
+            os.environ["XHG_SHELL_DIR"] = shell_env[0]
+            os.environ["XHG_SHELL_URL"] = shell_env[1]
+            os.environ["XHG_SQLMAP"] = shell_env[2]
+
             pin = self.var_pin.get().strip()
             if pin and not pin.isdigit():
                 self.queue.put(("log", "PIN A bukan angka, dikosongkan"))
@@ -266,10 +313,6 @@ class PocExt:
             auth.configure(pin=pin, pin_b=pin_b, ask=self._ask_captcha,
                            headed=self.var_headed.get())
             crawler.LEDGER.clear()
-
-        os.environ["XHG_SHELL_DIR"] = self.var_shell_dir.get().strip()
-        os.environ["XHG_SHELL_URL"] = self.var_shell_url.get().strip()
-        
         except Exception as exc:
             self._dbg("WORK prepare " + repr(exc))
         self._call_original("_work", options)
