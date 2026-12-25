@@ -191,6 +191,18 @@ Every run writes into `poc_out/<host>-<epoch>/`:
 for code scanning. `--poc-har` is the raw traffic in HAR 1.2, for a browser
 devtools import or a diff between runs.
 
+## Evidence and retest status
+
+Every finding carries a reproducible `curl` command, the raw request and the
+raw response taken from the recorded exchange. With `--baseline FILE` each live
+finding is marked `baru` (not in the baseline) or `masih ada` (already there),
+and baseline entries that no longer appear are listed as `hilang`. The same
+three statuses appear in the CLI summary, Markdown, HTML, JSON and SARIF output.
+`--write-baseline` also stores compact metadata for each fingerprint, so a
+resolved finding still renders a readable title and location. In the GUI,
+`poc-retest.json` is kept in the artifact folder, so the next run for that host
+compares against the previous run automatically.
+
 ## Baseline
 
 A gate that fires on findings you already accepted gets switched off within a
@@ -214,8 +226,11 @@ failure, honouring `Retry-After` up to 30 s. POST is never repeated. Retries are
 not charged to the request budget.
 
 Each module runs inside its own slice of the budget, a share of the total by
-default. A module that exceeds it ends with a budget note and the run carries
-on. Pin the slice with `--module-budget N` when one module needs more room.
+default, with a floor of 30 requests. Heavy SQL injection modules declare a
+higher minimum (`poc.sqli_dump` 400, `poc.sqli_shell` 300, `poc.sqli_error` 200,
+`poc.sqli` 120). A module that exceeds its slice ends with a budget note and the
+run carries on. Pin the slice for every module with `--module-budget N` (also
+available as the **Module budget** field in the PoC tab).
 
 `--workers N` runs modules in parallel. Each worker carries its own slice, so
 the isolation survives; findings are appended under a lock. Parallelism buys

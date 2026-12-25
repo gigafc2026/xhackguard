@@ -125,11 +125,15 @@ class PocTab(PocExt, ttk.Frame):
 
         self.var_rate = tk.StringVar()
         self.var_max = tk.StringVar()
+        self.var_module_budget = tk.StringVar()
         ttk.Label(opts, text="Rate/s").pack(side="left")
         ttk.Entry(opts, textvariable=self.var_rate, width=5).pack(
             side="left", padx=(2, 10))
         ttk.Label(opts, text="Max req").pack(side="left")
         ttk.Entry(opts, textvariable=self.var_max, width=6).pack(
+            side="left", padx=(2, 10))
+        ttk.Label(opts, text="Module budget").pack(side="left")
+        ttk.Entry(opts, textvariable=self.var_module_budget, width=6).pack(
             side="left", padx=(2, 10))
 
         self.var_cookie = tk.StringVar()
@@ -370,6 +374,7 @@ class PocTab(PocExt, ttk.Frame):
         try:
             rate = self._int_or_none(self.var_rate.get())
             max_requests = self._int_or_none(self.var_max.get())
+            module_budget = self._int_or_none(self.var_module_budget.get())
             map_limit = self._int_or_none(self.var_map_limit.get())
             spec_limit = self._int_or_none(self.var_spec_limit.get())
         except ValueError as exc:
@@ -398,6 +403,7 @@ class PocTab(PocExt, ttk.Frame):
             map_limit=map_limit or 200,
             rate=float(rate) if rate is not None else None,
             max_requests=max_requests,
+            module_budget=module_budget,
             verify_tls=not self.var_insecure.get(),
             allow_state_changing=True if self.var_state_changing.get() else None,
             cookie=self.var_cookie.get(),
@@ -508,10 +514,13 @@ class PocTab(PocExt, ttk.Frame):
                 pass
 
     def _add_finding(self, finding):
+        title = finding.title
+        if getattr(finding, "retest", ""):
+            title = f"[{finding.retest}] {title}"
         iid = self.tree.insert(
             "", "end", tags=(finding.severity.value,),
             values=(finding.status.value, finding.severity.value,
-                    finding.title, finding.location()))
+                    title, finding.location()))
         self._items[iid] = finding
 
     def _show_finding(self, _event=None):
@@ -524,10 +533,15 @@ class PocTab(PocExt, ttk.Frame):
         self.detail.delete("1.0", "end")
         self.detail.insert("end", finding.title + "\n")
         self.detail.insert("end", finding.location() + "\n\n")
+        if getattr(finding, "retest", ""):
+            self.detail.insert("end", "Retest: " + finding.retest + "\n\n")
         pairs = (
             ("Description", finding.description),
             ("Impact", finding.impact),
             ("Remediation", finding.remediation),
+            ("Curl", getattr(finding, "curl", "")),
+            ("Request", finding.request),
+            ("Response", finding.response),
             ("Evidence", finding.evidence),
         )
         for label, value in pairs:

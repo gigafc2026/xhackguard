@@ -301,9 +301,11 @@ def cmd_poc(args) -> int:
         return 2
 
     known = set()
+    details = {}
     if args.baseline:
         try:
             known = baseline.load(args.baseline)
+            details = baseline.load_items(args.baseline)
         except BaselineError as exc:
             print(f"baseline error: {exc}", file=sys.stderr)
             return 2
@@ -397,6 +399,9 @@ def cmd_poc(args) -> int:
         print(f"state error: {exc}", file=sys.stderr)
         return 2
 
+    from . import retest as retest_mod
+    retest_mod.apply(report, known, details)
+
     counts = report.counts()
     print(f"\nProfile: {report.profile}  Requests: {report.requests}  "
           f"Endpoints: {report.endpoints}")
@@ -417,6 +422,10 @@ def cmd_poc(args) -> int:
     if report.skipped:
         print(f"Skipped (already done): {', '.join(report.skipped)}")
     print("Severity: " + "  ".join(f"{k}={v}" for k, v in counts.items() if v))
+    retest_counts = report.retest_counts()
+    print(f"Retest: baru={retest_counts['baru']}  "
+          f"masih ada={retest_counts['masih ada']}  "
+          f"hilang={retest_counts['hilang']}")
 
     coverage = list(crawler.LEDGER)
     if coverage:
@@ -437,13 +446,20 @@ def cmd_poc(args) -> int:
             print("  (--show-coverage untuk daftarnya)")
 
     for finding in report.sorted_findings():
-        print(f"\n[{finding.status.value.upper():<9}] "
-              f"[{finding.severity.value.upper():<8}] {finding.title}")
+        head = (f"\n[{finding.status.value.upper():<9}] "
+                f"[{finding.severity.value.upper():<8}] {finding.title}")
+        if finding.retest:
+            head += f"  [{finding.retest}]"
+        print(head)
         print(f"            {finding.location()}")
         if finding.evidence:
             print("            " + finding.evidence.splitlines()[0][:160])
         for art in finding.artifacts:
             print(f"            artifact: {art}")
+    for finding in report.resolved:
+        print(f"\n[HILANG   ] "
+              f"[{finding.severity.value.upper():<8}] {finding.title}")
+        print(f"            {finding.location()}")
 
     folder.mkdir(parents=True, exist_ok=True)
     report_writer.write_markdown(report, folder / "poc-report.md")
@@ -468,9 +484,13 @@ def cmd_poc(args) -> int:
         print(f"module error {result.plugin_id}: {first}")
 
     if args.write_baseline:
+        merged_details = dict(details)
+        for finding in report.findings:
+            merged_details[finding.fingerprint()] = baseline.item_from_finding(finding)
         try:
             baseline.save(args.write_baseline,
-                          baseline.merge(known, report.findings), args.poc)
+                          baseline.merge(known, report.findings), args.poc,
+                          details=merged_details)
         except OSError as exc:
             print(f"baseline write failed: {exc}", file=sys.stderr)
         else:

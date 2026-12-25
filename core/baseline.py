@@ -16,6 +16,9 @@ from typing import Iterable, List, Sequence, Set
 
 VERSION = 1
 KEY = "fingerprints"
+ITEMS = "items"
+ITEM_FIELDS = ("title", "severity", "status", "confidence", "plugin_id",
+               "url", "method", "param", "cwe", "owasp", "description")
 
 
 class BaselineError(Exception):
@@ -44,12 +47,52 @@ def load(path: str | Path) -> Set[str]:
     return {str(item) for item in prints if item}
 
 
-def save(path: str | Path, prints: Iterable[str], target: str = "") -> None:
+def load_items(path: str | Path) -> dict:
+    """Metadata stored beside the fingerprints, keyed by fingerprint."""
+    file = Path(path)
+    if not file.exists():
+        return {}
+    try:
+        data = json.loads(file.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise BaselineError(f"cannot read baseline: {exc}") from None
+    except ValueError as exc:
+        raise BaselineError(f"baseline is not valid JSON: {exc}") from None
+    if not isinstance(data, dict):
+        raise BaselineError("baseline is not a JSON object")
+    if data.get("version") != VERSION:
+        raise BaselineError(f"unsupported baseline version: {data.get('version')}")
+    items = data.get(ITEMS)
+    out = {}
+    if isinstance(items, list):
+        for item in items:
+            if isinstance(item, dict) and item.get("fingerprint"):
+                out[str(item["fingerprint"])] = item
+    return out
+
+
+def item_from_finding(finding) -> dict:
+    """Compact metadata kept in the baseline for a resolved finding."""
+    out = {"fingerprint": finding.fingerprint()}
+    for name in ITEM_FIELDS:
+        value = getattr(finding, name, "")
+        if hasattr(value, "value"):
+            value = value.value
+        out[name] = value or ""
+    return out
+
+
+def save(path: str | Path, prints: Iterable[str], target: str = "",
+         details: dict | None = None) -> None:
     payload = {
         "version": VERSION,
         "target": target,
         "fingerprints": sorted(set(prints)),
     }
+    if details:
+        payload[ITEMS] = sorted(
+            (dict(item) for item in details.values()),
+            key=lambda item: str(item.get("fingerprint", "")))
     text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
     Path(path).write_text(text, encoding="utf-8")
 

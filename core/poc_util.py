@@ -5,6 +5,7 @@ from __future__ import annotations
 import difflib
 import html
 import re
+import shlex
 from dataclasses import dataclass, field
 from typing import Dict, List, Sequence, Tuple
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
@@ -132,3 +133,72 @@ def same_origin(a: str, b: str) -> bool:
 
 def slug(text: str, limit: int = 48) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:limit] or "poc"
+
+
+CURL_SKIP = {"accept-encoding", "connection", "content-length"}
+
+
+def _sent_cookie(result, cookie: str) -> str:
+    headers = getattr(result, "request_headers", None) or {}
+    for key, value in headers.items():
+        if key.lower() == "cookie" and value:
+            return value
+    return cookie or ""
+
+
+def curl_command(result, cookie: str = "") -> str:
+    """Reproducible curl command for one recorded exchange."""
+    parts = ["curl -sk -i", f"-X {result.method}"]
+    headers = getattr(result, "request_headers", None) or {}
+    for key, value in headers.items():
+        low = key.lower()
+        if low in CURL_SKIP or low == "cookie":
+            continue
+        parts.append("-H " + shlex.quote(f"{key}: {value}"))
+    cookie_value = _sent_cookie(result, cookie)
+    if cookie_value:
+        parts.append("-H " + shlex.quote("Cookie: " + cookie_value))
+    body = getattr(result, "request_body", b"") or b""
+    if body:
+        parts.append("--data " + shlex.quote(body.decode("utf-8", "replace")))
+    parts.append(shlex.quote(result.url))
+    return " ".join(parts)
+
+
+def simple_curl(method: str, url: str, cookie: str = "") -> str:
+    parts = ["curl -sk -i", f"-X {(method or 'GET').upper()}"]
+    if cookie:
+        parts.append("-H " + shlex.quote("Cookie: " + cookie))
+    parts.append(shlex.quote(url))
+    return " ".join(parts)
+
+
+def raw_request(result, cookie: str = "") -> str:
+    parts = urlsplit(result.url)
+    target = parts.path or "/"
+    if parts.query:
+        target += "?" + parts.query
+    lines = [f"{result.method} {target} HTTP/1.1", f"Host: {parts.netloc}"]
+    headers = getattr(result, "request_headers", None) or {}
+    seen = set()
+    for key, value in headers.items():
+        low = key.lower()
+        if low in ("host", "accept-encoding", "connection", "content-length"):
+            continue
+        lines.append(f"{key}: {value}")
+        seen.add(low)
+    cookie_value = _sent_cookie(result, cookie)
+    if cookie_value and "cookie" not in seen:
+        lines.append("Cookie: " + cookie_value)
+    body = getattr(result, "request_body", b"") or b""
+    if body:
+        lines += ["", body.decode("utf-8", "replace")[:2000]]
+    return "\n".join(lines)
+
+
+def raw_response(result, limit: int = 4000) -> str:
+    lines = [f"HTTP/1.1 {result.status} {result.reason}".rstrip()]
+    for key, value in (result.headers or {}).items():
+        lines.append(f"{key}: {value}")
+    lines += ["", (result.text or "")[:limit]]
+    return "\n".join(lines)

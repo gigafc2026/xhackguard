@@ -70,6 +70,7 @@ class SqliError(PocPlugin):
     version = "1.0.0"
     order = 41
     needs = ("crawl",)
+    min_budget = 200
 
     def run(self, ctx: PocContext) -> None:
         confirmed = 0

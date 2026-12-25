@@ -59,6 +59,12 @@ def export_poc_html(report: PocReport, path: Optional[str] = None) -> str:
     for finding in report.sorted_findings():
         evidence = (f'<pre>{e(finding.evidence[:4000])}</pre>'
                     if finding.evidence else "")
+        curl = (f'<p><b>Curl</b></p><pre>{e(finding.curl[:3000])}</pre>'
+                if finding.curl else "")
+        request = (f'<p><b>Request</b></p><pre>{e(finding.request[:3000])}</pre>'
+                   if finding.request else "")
+        response = (f'<p><b>Response</b></p><pre>{e(finding.response[:3000])}</pre>'
+                    if finding.response else "")
         rows.append(f"""
 <details class="finding">
   <summary>
@@ -69,16 +75,28 @@ def export_poc_html(report: PocReport, path: Optional[str] = None) -> str:
     <code class="loc">{e(finding.location())}</code>
   </summary>
   <div class="body">
-    <p><b>Confidence</b> {e(finding.confidence)} &middot;
+    <p><b>Retest</b> {e(finding.retest or '-')} &middot;
+       <b>Confidence</b> {e(finding.confidence)} &middot;
        <b>CWE</b> {e(finding.cwe or '-')} &middot;
        <b>OWASP</b> {e(finding.owasp or '-')} &middot;
        <b>Module</b> <code>{e(finding.plugin_id)}</code></p>
     <p>{e(finding.description)}</p>
     <p><b>Impact</b> {e(finding.impact)}</p>
+    {curl}
+    {request}
+    {response}
     {evidence}
     <p><b>Remediation</b> {e(finding.remediation)}</p>
   </div>
 </details>""")
+    resolved_rows = "".join(
+        f'<p class="resolved">[{e(f.severity.value)}] <b>{e(f.title)}</b> '
+        f'<code>{e(f.location())}</code> - retest: hilang '
+        f'(module <code>{e(f.plugin_id)}</code>)</p>'
+        for f in report.resolved)
+    resolved_html = ("<h2>Hilang (tidak muncul lagi)</h2>" + resolved_rows
+                     if resolved_rows else "")
+    retest_counts = report.retest_counts()
 
     doc = f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
@@ -115,9 +133,12 @@ def export_poc_html(report: PocReport, path: Optional[str] = None) -> str:
 <h1>XHackGuard PoC report</h1>
 <div class="sub">Target <code>{e(report.target)}</code> &middot;
  profile {e(report.profile)} &middot; {report.requests} requests &middot;
- {report.endpoints} endpoints &middot; {status_counts.get('confirmed', 0)} confirmed</div>
+ {report.endpoints} endpoints &middot; {status_counts.get('confirmed', 0)} confirmed &middot;
+ retest: baru {retest_counts['baru']}, masih ada {retest_counts['masih ada']},
+ hilang {retest_counts['hilang']}</div>
 <div class="cards">{cards}</div>
 {''.join(rows) if rows else '<p>No findings.</p>'}
+{resolved_html}
 <p class="sub">A PoC confirms behaviour, not full exploitability. Re-test after the fix.</p>
 </body></html>"""
     if path:
@@ -158,6 +179,7 @@ def export_poc_sarif(report: PocReport, path: Optional[str] = None) -> str:
             "properties": {
                 "severity": finding.severity.value,
                 "status": finding.status.value,
+                "retest": finding.retest,
                 "confidence": finding.confidence,
                 "cwe": finding.cwe,
                 "owasp": finding.owasp,
@@ -184,6 +206,7 @@ def export_poc_sarif(report: PocReport, path: Optional[str] = None) -> str:
                 "target": report.target,
                 "profile": report.profile,
                 "requests": report.requests,
+                "retest": report.retest_counts(),
             },
         }],
     }

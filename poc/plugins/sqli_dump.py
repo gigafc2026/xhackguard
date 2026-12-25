@@ -203,6 +203,7 @@ class SqliDump(PocPlugin):
     version = "2.2.0"
     order = 42
     needs = ("crawl",)
+    min_budget = 400
 
     def run(self, ctx: PocContext) -> None:
         targets = [item.url for item in ctx.endpoints() if item.params]

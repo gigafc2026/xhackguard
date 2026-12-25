@@ -62,7 +62,8 @@ from urllib.parse import urlsplit
 from core import response_sig
 from core.http_client import BudgetExceeded, HttpClient, HttpResult
 from core.poc_api import PocContext, PocFinding, PocPlugin, PocReport, PocResult
-from core.poc_util import Endpoint
+from core.poc_util import (Endpoint, curl_command, raw_request, raw_response,
+                           simple_curl)
 from core.scope import Scope
 
 from . import auth, har as har_reader, login_form, profiles, report as report_writer, routes
@@ -519,19 +520,20 @@ class PocEngine:
                 plugins = [p for p in plugins if not state.is_done(p.id)]
             log(f"Running {len(plugins)} PoC module(s)")
 
-            per_module = self._module_budget(options, http, len(plugins))
             workers = max(1, min(int(options.workers or 1), len(plugins) or 1))
             if workers > 1:
                 log(f"Workers: {workers}")
                 self._run_parallel(plugins, options, config, log, on_finding,
-                                   on_exchange, per_module, workers, report, state)
+                                   on_exchange, workers, report, state)
             else:
                 for plugin in plugins:
                     if self._cancel.is_set():
                         log("cancelled")
                         break
                     log(f"-> {plugin.name}")
-                    with http.budget_scope(per_module):
+                    budget = self._module_budget(options, http, len(plugins),
+                                                 plugin)
+                    with http.budget_scope(budget):
                         result = self._run_one(plugin, options, config, log,
                                                on_finding, on_exchange)
                     report.results.append(result)
@@ -585,7 +587,7 @@ class PocEngine:
 
     def _run_parallel(self, plugins: List[PocPlugin], options: PocOptions,
                       config: Dict[str, object], log: Callable[[str], None],
-                      on_finding, on_exchange, budget: int, workers: int,
+                      on_finding, on_exchange, workers: int,
                       report: PocReport, state: Optional[RunState]) -> None:
         lock = threading.Lock()
         batches = [plugins[index::workers] for index in range(workers)]
@@ -596,6 +598,8 @@ class PocEngine:
                 if self._cancel.is_set():
                     return
                 log(f"-> {plugin.name}")
+                budget = self._module_budget(options, client, len(plugins),
+                                             plugin)
                 client.set_thread_cap(budget)
                 try:
                     result = self._run_one(plugin, options, config, log,
@@ -627,11 +631,15 @@ class PocEngine:
 
     @staticmethod
     def _module_budget(options: PocOptions, http: HttpClient,
-                       module_count: int) -> int:
+                       module_count: int,
+                       plugin: Optional[PocPlugin] = None) -> int:
         if options.module_budget:
             return max(1, int(options.module_budget))
         share = (http.max_requests * 2) // max(1, module_count)
-        return max(MODULE_BUDGET_FLOOR, share)
+        floor = MODULE_BUDGET_FLOOR
+        if plugin is not None:
+            floor = max(floor, int(getattr(plugin, "min_budget", 0) or 0))
+        return max(floor, share)
 
     def _run_one(self, plugin: PocPlugin, options: PocOptions,
                  config: Dict[str, object], log: Callable[[str], None],
@@ -680,6 +688,8 @@ class PocEngine:
             status, elapsed, note = "error", 0.0, f"module exceeded {limit:.0f}s"
 
         findings = ctx.findings()
+        self._attach_evidence(findings, client.records[start_index:], client,
+                              options)
         self._attach_leftover_artifacts(ctx, findings)
 
         result.findings = findings
@@ -687,6 +697,7 @@ class PocEngine:
         result.duration = float(elapsed or 0.0)
         result.ok = status == "ok"
         result.error = "" if result.ok else note
+        result.note = note if result.ok else ""
         if note and result.ok:
             log(f"   note: {note}")
 
@@ -703,6 +714,45 @@ class PocEngine:
                 except Exception:
                     pass
         return result
+
+    @staticmethod
+    def _attach_evidence(findings: List[PocFinding], records, client,
+                         options: PocOptions) -> None:
+        """Fill curl, raw request and raw response from the recorded traffic."""
+        cookie = options.cookie or ""
+        if not cookie:
+            try:
+                cookie = "; ".join(
+                    f"{key}={value}"
+                    for key, value in client.export_cookies().items())
+            except Exception:
+                cookie = ""
+        for finding in findings:
+            method = (finding.method or "GET").upper()
+            match = None
+            for record in records:
+                if (record.url == finding.url
+                        and record.method.upper() == method):
+                    match = record
+            if match is None:
+                for record in records:
+                    if record.url == finding.url:
+                        match = record
+            if match is not None:
+                if not finding.curl:
+                    finding.curl = curl_command(match, cookie)
+                if not finding.request:
+                    finding.request = raw_request(match, cookie)
+                if not finding.response:
+                    finding.response = raw_response(match)
+                continue
+            if not finding.curl:
+                if (finding.request or "").startswith("curl "):
+                    finding.curl = finding.request
+                else:
+                    finding.curl = simple_curl(method, finding.url, cookie)
+            if not finding.request:
+                finding.request = f"{method} {finding.url}"
 
     @staticmethod
     def _attach_leftover_artifacts(ctx: PocContext, findings: List[PocFinding]) -> None:

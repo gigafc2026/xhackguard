@@ -24,6 +24,7 @@ class BooleanSqli(PocPlugin):
     version = "1.1.0"
     order = 50
     needs = ("params",)
+    min_budget = 120
 
     def run(self, ctx: PocContext) -> None:
         soft = ctx.soft()

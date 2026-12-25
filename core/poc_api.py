@@ -35,6 +35,10 @@ from .plugin_api import Severity
 
 MAX_EVIDENCE = 4000
 
+RETEST_NEW = "baru"
+RETEST_EXISTING = "masih ada"
+RETEST_RESOLVED = "hilang"
+
 
 class Status(str, Enum):
     CONFIRMED = "confirmed"
@@ -60,6 +64,8 @@ class PocFinding:
     evidence: str = ""
     request: str = ""
     response: str = ""
+    curl: str = ""
+    retest: str = ""
     description: str = ""
     impact: str = ""
     remediation: str = ""
@@ -217,6 +223,7 @@ class PocPlugin(abc.ABC):
     order: int = 100
     enabled_by_default: bool = True
     needs: Sequence[str] = ()
+    min_budget: int = 0
     references: Sequence[str] = ()
 
     def available(self) -> tuple:
@@ -245,6 +252,7 @@ class PocResult:
     duration: float = 0.0
     requests: int = 0
     findings: List[PocFinding] = dataclasses.field(default_factory=list)
+    note: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -252,6 +260,7 @@ class PocResult:
             "plugin_name": self.plugin_name,
             "ok": self.ok,
             "error": self.error,
+            "note": self.note,
             "duration": round(self.duration, 3),
             "requests": self.requests,
             "findings": [f.to_dict() for f in self.findings],
@@ -278,6 +287,7 @@ class PocReport:
     resumed: bool = False
     skipped: List[str] = dataclasses.field(default_factory=list)
     results: List[PocResult] = dataclasses.field(default_factory=list)
+    resolved: List[PocFinding] = dataclasses.field(default_factory=list)
     app_version: str = "1.1.0"
 
     @property
@@ -303,6 +313,15 @@ class PocReport:
         return sorted(self.findings, key=lambda f: (
             -f.status.rank, -f.severity.rank, f.url, f.param))
 
+    def retest_counts(self) -> Dict[str, int]:
+        counts = {RETEST_NEW: 0, RETEST_EXISTING: 0, RETEST_RESOLVED: 0}
+        for finding in self.findings:
+            if finding.retest in counts:
+                counts[finding.retest] += 1
+        for finding in self.resolved:
+            counts[RETEST_RESOLVED] += 1
+        return counts
+
     def to_dict(self) -> dict:
         return {
             "app": "XHackGuard",
@@ -327,5 +346,7 @@ class PocReport:
             "skipped": self.skipped,
             "counts": self.counts(),
             "status_counts": self.status_counts(),
+            "retest": self.retest_counts(),
             "results": [r.to_dict() for r in self.results],
+            "resolved": [f.to_dict() for f in self.resolved],
         }

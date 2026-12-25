@@ -355,10 +355,58 @@ class PocExt:
 
     def _on_done_ext(self, report):
         self._dbg("DONE")
+        self._apply_retest(report)
         self._call_original("_on_done", report)
+        self._save_retest_snapshot(report)
+        folder = getattr(self, "artifacts_dir", None)
+        if folder:
+            try:
+                from poc import report as report_writer
+                report_writer.write_json(report, folder / "poc-report.json")
+            except Exception as exc:
+                self._dbg("REPORT json " + repr(exc))
         coverage = getattr(self, "var_coverage", None)
         if coverage is not None and coverage.get():
             self._show_coverage()
+
+    def _apply_retest(self, report) -> None:
+        from core import baseline
+        from poc import retest
+        known = set()
+        details = {}
+        folder = getattr(self, "artifacts_dir", None)
+        if folder:
+            path = Path(folder) / "poc-retest.json"
+            try:
+                known = baseline.load(path)
+                details = baseline.load_items(path)
+            except Exception as exc:
+                self._dbg("RETEST load " + repr(exc))
+        retest.apply(report, known, details)
+        resolved = getattr(report, "resolved", [])
+        if resolved:
+            try:
+                self.detail.insert("end", "=== hilang sejak run sebelumnya ===\n")
+                for item in resolved:
+                    self.detail.insert(
+                        "end", f"- {item.title} {item.location()}\n")
+                self.detail.insert("end", "\n")
+            except Exception as exc:
+                self._dbg("RETEST view " + repr(exc))
+
+    def _save_retest_snapshot(self, report) -> None:
+        from core import baseline
+        folder = getattr(self, "artifacts_dir", None)
+        if not folder:
+            return
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            details = {finding.fingerprint(): baseline.item_from_finding(finding)
+                       for finding in report.findings}
+            baseline.save(Path(folder) / "poc-retest.json", set(details),
+                          report.target, details=details)
+        except Exception as exc:
+            self._dbg("RETEST save " + repr(exc))
 
     def _show_coverage(self) -> None:
         rows = list(crawler.LEDGER)

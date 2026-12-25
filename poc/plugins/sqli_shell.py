@@ -114,6 +114,7 @@ class SqliShell(PocPlugin):
     version = "1.1.0"
     order = 43
     needs = ("crawl",)
+    min_budget = 300
 
     def run(self, ctx: PocContext) -> None:
         targets = [item.url for item in ctx.endpoints() if item.params]

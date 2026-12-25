@@ -60,6 +60,8 @@ class HttpResult:
     cached: bool = False
     blocked: bool = False
     attempts: int = 1
+    request_headers: Dict[str, str] = field(default_factory=dict)
+    request_body: bytes = b""
 
     def header(self, name: str, default: str = "") -> str:
         return self.headers.get(name.lower(), default)
@@ -221,6 +223,8 @@ class HttpClient:
         req = urllib.request.Request(url, data=body, method=method, headers=hdrs)
         started = time.perf_counter()
         result = HttpResult(url=url, method=method)
+        result.request_headers = dict(hdrs)
+        result.request_body = body or b""
         try:
             with self._opener(follow).open(req, timeout=self.timeout) as resp:
                 result.status = resp.status
