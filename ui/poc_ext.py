@@ -225,6 +225,10 @@ class PocExt:
         ttk.Checkbutton(followoptrow, text="Otomatis",
                         variable=self.var_follow_auto).pack(
             side="left", padx=(10, 0))
+        self.btn_follow_dump = ttk.Button(
+            followoptrow, text="Dump", width=6, command=self.dump_pick,
+            state="disabled")
+        self.btn_follow_dump.pack(side="left", padx=(6, 0))
 
         self._place_pin_row(pinrow)
         anchor = self._expanding_anchor()
@@ -645,7 +649,16 @@ class PocExt:
         except Exception as exc:
             self._dbg("FINDING select " + repr(exc))
             finding = None
+        previous = getattr(self, "_follow_finding", None)
         self._follow_finding = finding if _followable(finding) else None
+        if self._follow_finding is not previous:
+            self._follow_pick_action = ""
+            self._follow_pick_base = ""
+            try:
+                self.cmb_follow_pick.config(values=[])
+                self.var_follow_pick.set("")
+            except Exception as exc:
+                self._dbg("FINDING pick " + repr(exc))
         self._set_follow_state()
         if self._follow_finding is None or self._follow_busy:
             return
@@ -693,6 +706,12 @@ class PocExt:
             if stop_button is not None:
                 stop_button.config(
                     state="normal" if self._follow_busy else "disabled")
+            dump_button = getattr(self, "btn_follow_dump", None)
+            if dump_button is not None:
+                dump_ready = (ready and getattr(self, "_follow_pick_action", "")
+                              == "columns")
+                dump_button.config(
+                    state="normal" if dump_ready else "disabled")
             main_stop = getattr(self, "btn_stop", None)
             if main_stop is not None:
                 if self._follow_busy:
@@ -740,6 +759,11 @@ class PocExt:
             if action == "query" and not value:
                 messagebox.showinfo("sqlmap", "Isi SQL query dulu.")
                 return
+        self._start_follow(finding, action, value, auto)
+
+    def _start_follow(self, finding, action, value, auto=False):
+        if finding is None or self._follow_busy:
+            return False
         where = self.var_follow_where.get().strip()
         rows = self._follow_int(self.var_follow_rows.get())
         start = self._follow_int(self.var_follow_start.get())
@@ -784,6 +808,7 @@ class PocExt:
             args=(finding, action, value, url, outdir, cookie, headers,
                   where, rows, start, auto),
             name="sqlmap-follow", daemon=True).start()
+        return True
 
     def _follow_work(self, finding, action, value, url, outdir, cookie,
                      headers, where="", rows=0, start=0, auto=False):
@@ -933,6 +958,10 @@ class PocExt:
             self.var_follow_pick.set("")
         except Exception as exc:
             self._dbg("FOLLOW pick " + repr(exc))
+        try:
+            self._set_follow_state()
+        except Exception as exc:
+            self._dbg("FOLLOW state " + repr(exc))
 
     def _follow_pick(self, _event=None):
         try:
@@ -944,15 +973,19 @@ class PocExt:
         action = getattr(self, "_follow_pick_action", "")
         current = self.var_follow_value.get().strip()
         base = getattr(self, "_follow_pick_base", "")
+        next_action, next_value = "", ""
         try:
             if action == "dbs":
                 self._follow_db = name
                 self.var_follow_value.set(name)
+                next_action, next_value = "tables", name
             elif action == "tables":
                 db = getattr(self, "_follow_db", "")
                 if not db and "." in current:
                     db = current.split(".")[0].strip()
-                self.var_follow_value.set((db + "." if db else "") + name)
+                target = (db + "." if db else "") + name
+                self.var_follow_value.set(target)
+                next_action, next_value = "columns", target
             elif action == "columns":
                 target = current or base
                 if not target:
@@ -970,6 +1003,31 @@ class PocExt:
             self.var_status.set("nilai diisi: " + self.var_follow_value.get())
         except Exception as exc:
             self._dbg("FOLLOW pick " + repr(exc))
+            return
+        finding = getattr(self, "_follow_finding", None)
+        if (next_action and finding is not None
+                and not getattr(self, "_follow_busy", False)):
+            try:
+                self.var_follow.set(FOLLOW_ACTIONS[next_action])
+            except Exception:
+                pass
+            self._start_follow(finding, next_action, next_value)
+
+    def dump_pick(self):
+        """Jalankan dump untuk tabel dari hasil daftar kolom."""
+        finding = self._follow_finding
+        if finding is None or self._follow_busy:
+            return
+        value = (self.var_follow_value.get().strip()
+                 or getattr(self, "_follow_pick_base", ""))
+        if not value:
+            messagebox.showinfo("sqlmap", "Pilih tabel dulu.")
+            return
+        try:
+            self.var_follow.set(FOLLOW_ACTIONS["dump"])
+        except Exception:
+            pass
+        self._start_follow(finding, "dump", value)
 
     def _record_follow_finding(self, finding, action, label, result):
         try:

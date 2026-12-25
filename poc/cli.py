@@ -62,12 +62,15 @@ def add_arguments(parser) -> None:
     group.add_argument("--follow-where", default="", metavar="SQL",
                        help="WHERE condition for a dump follow-up")
     group.add_argument("--follow-rows", type=int, default=0, metavar="N",
-                       help="maximum dump rows (sqlmap --stop; auto default 25)")
+                       help="maximum dump rows (sqlmap --stop; auto/pick default 25)")
     group.add_argument("--follow-start", type=int, default=0, metavar="N",
                        help="first dump row (sqlmap --start)")
     group.add_argument("--follow-auto", action="store_true",
                        help="with --poc-follow: run dbs, tables, columns and a "
                             "bounded dump automatically")
+    group.add_argument("--follow-pick", action="store_true",
+                       help="with --poc-follow: pick database, table and "
+                            "columns interactively, then dump (bounded)")
     group.add_argument("--sqlmap-technique", default="", metavar="BEU",
                        help="sqlmap techniques (default: BEU)")
     group.add_argument("--sqlmap-level", type=int, default=0,
@@ -310,6 +313,113 @@ def _follow_folder(args):
     return None
 
 
+def _ask(prompt: str) -> str:
+    try:
+        return input(prompt).strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return ""
+
+
+def _pick_choice(names, raw):
+    """Resolve one picker answer: number, name (any case) or None."""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.isdigit():
+        index = int(text)
+        if 1 <= index <= len(names):
+            return str(names[index - 1])
+        return None
+    low = text.lower()
+    for name in names:
+        if str(name).lower() == low:
+            return str(name)
+    return None
+
+
+def _pick_columns(names, raw) -> list:
+    """Resolve comma separated column answers; empty means every column."""
+    text = str(raw or "").strip()
+    if not text:
+        return [str(name) for name in names]
+    chosen = []
+    for token in text.replace(";", ",").split(","):
+        name = _pick_choice(names, token.strip())
+        if name and name not in chosen:
+            chosen.append(name)
+    return chosen
+
+
+def _follow_picker(sqlmap_plugin, url, outdir, cookie, headers, args, say,
+                   ask=None) -> dict:
+    """Interactive dbs -> tables -> columns -> dump picker for the CLI."""
+    ask = ask or _ask
+    steps = []
+
+    def result_dict(ok, error="", cancelled=False, timed_out=False):
+        return {"ok": ok, "error": error, "cancelled": cancelled,
+                "timed_out": timed_out, "steps": steps, "url": url}
+
+    def stop(result):
+        return result_dict(False, str(result.get("error") or "gagal"),
+                           bool(result.get("cancelled")),
+                           bool(result.get("timed_out")))
+
+    def run(action, value, dump_rows=0):
+        result = sqlmap_plugin.follow_up(
+            url, action, value, cookie=cookie, headers=headers, outdir=outdir,
+            where=args.follow_where or "", rows=dump_rows,
+            start=args.follow_start or 0, log=say)
+        steps.append({"action": action, "value": value, "result": result})
+        return result
+
+    def show(label, result):
+        names = result.get("lists") or []
+        print(f"\n{label} ({len(names)}):")
+        for index, name in enumerate(names, 1):
+            print(f"  {index:>3}  {name}")
+
+    first = run("dbs", "")
+    if not first.get("ok"):
+        return stop(first)
+    show("Daftar database", first)
+    databases = first.get("lists") or []
+    if not databases:
+        return result_dict(True)
+    database = _pick_choice(
+        databases, ask("pilih database (nomor/nama, kosong=batal): "))
+    if not database:
+        return result_dict(False, "dibatalkan", cancelled=True)
+    table_result = run("tables", database)
+    if not table_result.get("ok"):
+        return stop(table_result)
+    show("Daftar tabel " + database, table_result)
+    tables = table_result.get("lists") or []
+    if not tables:
+        return result_dict(True)
+    table = _pick_choice(
+        tables, ask("pilih tabel (nomor/nama, kosong=batal): "))
+    if not table:
+        return result_dict(False, "dibatalkan", cancelled=True)
+    target = database + "." + table
+    column_result = run("columns", target)
+    if not column_result.get("ok"):
+        return stop(column_result)
+    show("Daftar kolom " + target, column_result)
+    columns = column_result.get("lists") or []
+    raw = ask("pilih kolom (nomor/nama dipisah koma, kosong=semua): ")
+    chosen = _pick_columns(columns, raw)
+    value = target + (":" + ",".join(chosen) if chosen else "")
+    rows = args.follow_rows or 0
+    if rows <= 0:
+        rows = int(getattr(sqlmap_plugin, "AUTO_MAX_ROWS", 25) or 25)
+    dump_result = run("dump", value, rows)
+    if not dump_result.get("ok"):
+        return stop(dump_result)
+    return result_dict(True)
+
+
 def _poc_follow(args) -> int:
     """Run one sqlmap follow-up from the CLI and sync the report files."""
     try:
@@ -357,9 +467,14 @@ def _poc_follow(args) -> int:
         return 2
 
     auto = bool(getattr(args, "follow_auto", False))
+    pick = bool(getattr(args, "follow_pick", False))
+    if auto and pick:
+        print("follow-up error: --follow-auto and --follow-pick cannot be "
+              "combined", file=sys.stderr)
+        return 2
     action = args.follow_action or "dbs"
     value = args.follow_value or ""
-    if not auto and action == "query" and not value.strip():
+    if not auto and not pick and action == "query" and not value.strip():
         print("follow-up error: --follow-value SQL is needed for action query",
               file=sys.stderr)
         return 2
@@ -391,24 +506,30 @@ def _poc_follow(args) -> int:
             new_findings.append(fresh)
 
     say = lambda message: print("  " + message, flush=True)
-    if auto:
-        chain = sqlmap_plugin.auto_follow(
-            url, cookie=cookie, headers=headers, outdir=outdir,
-            where=args.follow_where or "", rows=args.follow_rows or 0,
-            start=args.follow_start or 0, log=say)
+    if auto or pick:
+        if auto:
+            chain = sqlmap_plugin.auto_follow(
+                url, cookie=cookie, headers=headers, outdir=outdir,
+                where=args.follow_where or "", rows=args.follow_rows or 0,
+                start=args.follow_start or 0, log=say)
+            chain_title = "tindak lanjut otomatis"
+        else:
+            chain = _follow_picker(sqlmap_plugin, url, outdir, cookie,
+                                   headers, args, say)
+            chain_title = "picker tindak lanjut"
         steps = chain.get("steps") or []
         for step in steps:
             save_step(step.get("action", ""), step.get("value", ""),
                       step.get("result") or {})
         if chain.get("cancelled"):
-            print("\ntindak lanjut otomatis: dibatalkan")
+            print(f"\n{chain_title}: dibatalkan")
         elif chain.get("timed_out"):
-            print("\ntindak lanjut otomatis: timeout")
+            print(f"\n{chain_title}: timeout")
         elif not chain.get("ok"):
-            print("\ntindak lanjut otomatis: gagal: "
+            print(f"\n{chain_title}: gagal: "
                   + str(chain.get("error") or "tidak diketahui"))
         else:
-            print("\ntindak lanjut otomatis: selesai")
+            print(f"\n{chain_title}: selesai")
         for step in steps:
             step_result = step.get("result") or {}
             step_label = (step_result.get("label")
@@ -421,6 +542,9 @@ def _poc_follow(args) -> int:
             print(f"  {step_label}: {state} ({count})")
             if step_result.get("file"):
                 print("    file -> " + str(step_result["file"]))
+            if step.get("action") == "dump" and step_result.get("ok"):
+                for row in (step_result.get("rows") or [])[:20]:
+                    print("    " + row)
         ok = bool(chain.get("ok"))
     else:
         result = sqlmap_plugin.follow_up(
@@ -457,7 +581,7 @@ def _poc_follow(args) -> int:
             print("file      -> " + str(result["file"]))
         ok = bool(result.get("ok"))
 
-    touched = bool(new_findings) or auto
+    touched = bool(new_findings) or auto or pick
     snapshot = folder / "poc-retest.json"
     if touched and snapshot.is_file():
         try:

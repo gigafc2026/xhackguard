@@ -1327,5 +1327,388 @@ class SqliErrorParamTests(unittest.TestCase):
         self.assertIn("error", findings[0].tags)
 
 
+class PickerHelperTests(unittest.TestCase):
+    def test_pick_choice(self):
+        from poc import cli
+        names = ["app", "mysql"]
+        self.assertEqual(cli._pick_choice(names, "1"), "app")
+        self.assertEqual(cli._pick_choice(names, "MYSQL"), "mysql")
+        self.assertIsNone(cli._pick_choice(names, "3"))
+        self.assertIsNone(cli._pick_choice(names, "0"))
+        self.assertIsNone(cli._pick_choice(names, ""))
+        self.assertIsNone(cli._pick_choice(names, "nope"))
+
+    def test_pick_columns(self):
+        from poc import cli
+        names = ["id", "name", "email"]
+        self.assertEqual(cli._pick_columns(names, ""), names)
+        self.assertEqual(cli._pick_columns(names, "2, 2; 3"),
+                         ["name", "email"])
+        self.assertEqual(cli._pick_columns(names, "id, bogus"), ["id"])
+        self.assertEqual(cli._pick_columns([], ""), [])
+
+
+class PickerCliTests(FakeSqlmapCase):
+    URL = "http://target/item?id=1"
+
+    def setUp(self):
+        super().setUp()
+        self.folder = self.root / "poc_out" / "target"
+        self.outdir = self.folder / "sqlmap"
+        self.outdir.mkdir(parents=True)
+        self.parent = make_finding(extra={"sqlmap_url": self.URL,
+                                          "sqlmap_out": str(self.outdir)})
+        report = PocReport(target="http://target/",
+                           artifacts_dir=str(self.folder))
+        report.results.append(PocResult(
+            plugin_id="poc.sqlmap", plugin_name="sqlmap (delegated)",
+            findings=[self.parent]))
+        report_writer.sync_reports(report, self.folder, exports=True)
+
+    def _args(self, **kw):
+        base = dict(poc=None, poc_out=str(self.folder), poc_follow="1",
+                    follow_action="dbs", follow_value="", follow_where="",
+                    follow_rows=4, follow_start=0, cookie="", header=[],
+                    follow_auto=False, follow_pick=True)
+        base.update(kw)
+        return SimpleNamespace(**base)
+
+    def _run(self, mode, answers, **kw):
+        from poc import cli
+        side = answers if isinstance(answers, BaseException) else list(answers)
+        buffer = StringIO()
+        with self.env(mode):
+            with mock.patch("builtins.input", side_effect=side):
+                with redirect_stdout(buffer), redirect_stderr(buffer):
+                    code = cli._poc_follow(self._args(**kw))
+        return code, buffer.getvalue()
+
+    def _history(self):
+        return sqlmap.history_for(self.outdir, self.parent.fingerprint())
+
+    def _follow_ups(self):
+        loaded = report_writer.load_json(self.folder / "poc-report.json")
+        return [finding for finding in loaded.findings
+                if finding.extra.get("follow_of")]
+
+    def test_picker_chains_db_table_columns_and_dump(self):
+        code, output = self._run("auto", ["1", "1", "2"],
+                                 cookie="sid=topsecret")
+        self.assertEqual(code, 0, output)
+        self.assertIn("picker tindak lanjut: selesai", output)
+        self.assertIn("Daftar database (2):", output)
+        self.assertIn("Daftar tabel app (3):", output)
+        self.assertIn("Daftar kolom app.users (2):", output)
+        history = self._history()
+        self.assertEqual([item["action"] for item in history],
+                         ["dbs", "tables", "columns", "dump"])
+        self.assertEqual([item["value"] for item in history],
+                         ["", "app", "app.users", "app.users:name"])
+        self.assertTrue(all(item["ok"] for item in history))
+        dump_log = (self.outdir / "follow-dump.txt").read_text("utf-8")
+        self.assertIn("-C name", dump_log)
+        self.assertIn("--stop 4", dump_log)
+        self.assertNotIn("topsecret", dump_log)
+        raw_history = (self.outdir / sqlmap.HISTORY_FILE).read_text("utf-8")
+        self.assertNotIn("topsecret", raw_history)
+        titles = [finding.title for finding in self._follow_ups()]
+        self.assertEqual(titles, [
+            "sqlmap follow-up: daftar database",
+            "sqlmap follow-up: daftar tabel",
+            "sqlmap follow-up: daftar kolom",
+            "sqlmap follow-up: dumped rows (dump data)"])
+        self.assertIn("reports   ->", output)
+
+    def test_picker_empty_columns_dumps_all_with_default_rows(self):
+        code, output = self._run("auto", ["app", "users", ""],
+                                 follow_rows=0)
+        self.assertEqual(code, 0, output)
+        history = self._history()
+        self.assertEqual([item["action"] for item in history],
+                         ["dbs", "tables", "columns", "dump"])
+        self.assertEqual(history[-1]["value"], "app.users:id,name")
+        dump_log = (self.outdir / "follow-dump.txt").read_text("utf-8")
+        self.assertIn("-C id,name", dump_log)
+        self.assertIn("--stop 25", dump_log)
+
+    def test_picker_columns_by_name_and_number(self):
+        code, output = self._run("auto", ["1", "Users", "name, name, 1"])
+        self.assertEqual(code, 0, output)
+        history = self._history()
+        self.assertEqual([item["value"] for item in history],
+                         ["", "app", "app.users", "app.users:name,id"])
+        dump_log = (self.outdir / "follow-dump.txt").read_text("utf-8")
+        self.assertIn("-C name,id", dump_log)
+
+    def test_picker_cancel_at_table_prompt_keeps_finished_steps(self):
+        code, output = self._run("auto", ["1", ""])
+        self.assertEqual(code, 1)
+        self.assertIn("picker tindak lanjut: dibatalkan", output)
+        history = self._history()
+        self.assertEqual([item["action"] for item in history],
+                         ["dbs", "tables"])
+        titles = [finding.title for finding in self._follow_ups()]
+        self.assertEqual(titles, ["sqlmap follow-up: daftar database",
+                                  "sqlmap follow-up: daftar tabel"])
+        self.assertFalse((self.outdir / "follow-dump.txt").exists())
+
+    def test_picker_eof_cancels_after_dbs(self):
+        code, output = self._run("auto", EOFError())
+        self.assertEqual(code, 1)
+        self.assertIn("picker tindak lanjut: dibatalkan", output)
+        self.assertEqual([item["action"] for item in self._history()],
+                         ["dbs"])
+
+    def test_picker_and_auto_cannot_be_combined(self):
+        code, output = self._run("auto", [], follow_auto=True)
+        self.assertEqual(code, 2)
+        self.assertIn("cannot be combined", output)
+        self.assertEqual(self._history(), [])
+        self.assertEqual(self._follow_ups(), [])
+
+
+class _FakeVar:
+    def __init__(self, value=""):
+        self.value = value
+
+    def get(self):
+        return self.value
+
+    def set(self, value):
+        self.value = value
+
+
+class _FakeWidget:
+    def __init__(self):
+        self.state = "disabled"
+
+    def cget(self, key):
+        return self.state
+
+    def config(self, **kw):
+        if "state" in kw:
+            self.state = kw["state"]
+
+
+class _FakeText:
+    def __init__(self):
+        self.lines = []
+
+    def insert(self, *args):
+        self.lines.append(args[-1])
+
+    def see(self, *args):
+        pass
+
+
+class _FakeCombo:
+    def __init__(self):
+        self.values = []
+
+    def config(self, **kw):
+        if "values" in kw:
+            self.values = list(kw["values"])
+
+
+class _FakeTree:
+    def selection(self):
+        return ()
+
+
+class UiPickerTests(unittest.TestCase):
+    URL = "http://target/item?id=1"
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        import types
+
+        tk = types.ModuleType("tkinter")
+        tk.StringVar = _FakeVar
+        tk.BooleanVar = _FakeVar
+        tk.Toplevel = object
+        tk.PhotoImage = object
+        ttk = types.ModuleType("tkinter.ttk")
+        filedialog = types.ModuleType("tkinter.filedialog")
+        messagebox = types.ModuleType("tkinter.messagebox")
+        messagebox.showinfo = lambda *a, **k: None
+        tk.ttk = ttk
+        tk.filedialog = filedialog
+        tk.messagebox = messagebox
+        fake = {"tkinter": tk, "tkinter.ttk": ttk,
+                "tkinter.filedialog": filedialog,
+                "tkinter.messagebox": messagebox}
+        with mock.patch.dict(sys.modules, fake):
+            spec = importlib.util.spec_from_file_location(
+                "poc_ext_under_test", BASE / "ui" / "poc_ext.py")
+            cls.module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(cls.module)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.folder = Path(self.tmp.name) / "poc_out" / "target"
+        self.outdir = self.folder / "sqlmap"
+        self.outdir.mkdir(parents=True)
+        self.parent = make_finding(extra={"sqlmap_url": self.URL,
+                                          "sqlmap_out": str(self.outdir)})
+        self.report = PocReport(target="http://target/",
+                                artifacts_dir=str(self.folder))
+        self.report.results.append(PocResult(
+            plugin_id="poc.sqlmap", plugin_name="sqlmap (delegated)",
+            findings=[self.parent]))
+        self.ext = self._ext()
+
+    def _ext(self):
+        mod = self.module
+        ext = object.__new__(mod.PocExt)
+        ext._dbg = lambda text: None
+        ext.artifacts_dir = self.folder
+        ext.report = self.report
+        ext.detail = _FakeText()
+        ext.var_status = _FakeVar("")
+        ext.var_follow_pick = _FakeVar("")
+        ext.var_follow_value = _FakeVar("")
+        ext.var_follow = _FakeVar("Dump data")
+        ext.var_follow_where = _FakeVar("")
+        ext.var_follow_rows = _FakeVar("5")
+        ext.var_follow_start = _FakeVar("")
+        ext.var_sqlmap = _FakeVar("")
+        ext.var_sqlmap_timeout = _FakeVar("600")
+        ext.var_sqlmap_technique = _FakeVar("BEU")
+        ext.var_sqlmap_level = _FakeVar("2")
+        ext.var_sqlmap_risk = _FakeVar("2")
+        ext.var_cookie = _FakeVar("")
+        ext.cmb_follow_pick = _FakeCombo()
+        ext.btn_run = _FakeWidget()
+        ext.btn_follow = _FakeWidget()
+        ext.btn_follow_stop = _FakeWidget()
+        ext.btn_follow_dump = _FakeWidget()
+        ext.btn_stop = _FakeWidget()
+        ext.tree = _FakeTree()
+        ext._items = {}
+        ext._follow_busy = False
+        ext._follow_cancel = None
+        ext._last_options = None
+        ext._follow_pick_action = ""
+        ext._follow_pick_base = ""
+        ext._follow_db = ""
+        ext._follow_finding = self.parent
+        ext._sqlmap_tuning = lambda: ("BEU", 2, 2)
+        ext._follow_folder = lambda finding: self.outdir
+        return ext
+
+    def _capture_threads(self):
+        threads = []
+
+        class FakeThread:
+            def __init__(self, target=None, args=(), name=None, daemon=None):
+                threads.append((target, args))
+
+            def start(self):
+                pass
+
+        patcher = mock.patch.object(self.module.threading, "Thread",
+                                    FakeThread)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return threads
+
+    def test_pick_db_then_table_chains_tables_and_columns(self):
+        threads = self._capture_threads()
+        ext = self.ext
+        ext._set_pick("dbs", "", ["app", "mysql"])
+        self.assertEqual(ext.cmb_follow_pick.values, ["app", "mysql"])
+        self.assertEqual(ext.btn_follow_dump.state, "disabled")
+
+        ext.var_follow_pick.set("app")
+        ext._follow_pick()
+        self.assertEqual(ext.var_follow_value.get(), "app")
+        self.assertEqual(ext.var_follow.get(), "Daftar tabel")
+        self.assertEqual(len(threads), 1)
+        target, args = threads[0]
+        self.assertEqual(target, ext._follow_work)
+        self.assertEqual(args[1], "tables")
+        self.assertEqual(args[2], "app")
+        self.assertFalse(args[-1])
+        self.assertTrue(ext._follow_busy)
+
+        ext._follow_busy = False
+        ext._set_pick("tables", "app", ["users", "posts"])
+        ext.var_follow_pick.set("users")
+        ext._follow_pick()
+        self.assertEqual(ext.var_follow_value.get(), "app.users")
+        self.assertEqual(ext.var_follow.get(), "Daftar kolom")
+        self.assertEqual(len(threads), 2)
+        _target, args = threads[1]
+        self.assertEqual(args[1], "columns")
+        self.assertEqual(args[2], "app.users")
+        self.assertFalse(args[-1])
+
+        ext._follow_busy = False
+        ext._set_pick("columns", "app.users", ["id", "name"])
+        self.assertEqual(ext.cmb_follow_pick.values, ["id", "name"])
+        self.assertEqual(ext.btn_follow_dump.state, "normal")
+        ext.var_follow_pick.set("name")
+        ext._follow_pick()
+        self.assertEqual(ext.var_follow_value.get(), "app.users:name")
+        self.assertEqual(len(threads), 2)
+
+    def test_picker_selection_does_not_chain_while_busy(self):
+        threads = self._capture_threads()
+        ext = self.ext
+        ext._set_pick("dbs", "", ["app"])
+        ext._follow_busy = True
+        ext.var_follow_pick.set("app")
+        ext._follow_pick()
+        self.assertEqual(ext.var_follow_value.get(), "app")
+        self.assertEqual(threads, [])
+
+    def test_dump_pick_uses_current_value_or_base(self):
+        threads = self._capture_threads()
+        ext = self.ext
+        ext._set_pick("columns", "app.users", ["id", "name"])
+        self.assertEqual(ext.btn_follow_dump.state, "normal")
+        ext.var_follow_value.set("app.users:id,name")
+        ext.dump_pick()
+        self.assertEqual(len(threads), 1)
+        target, args = threads[0]
+        self.assertEqual(target, ext._follow_work)
+        self.assertEqual(args[1], "dump")
+        self.assertEqual(args[2], "app.users:id,name")
+        self.assertEqual(ext.var_follow.get(), "Dump data")
+        self.assertTrue(ext._follow_busy)
+        self.assertEqual(ext.btn_follow_dump.state, "disabled")
+
+        ext._follow_busy = False
+        ext.var_follow_value.set("")
+        ext.dump_pick()
+        self.assertEqual(len(threads), 2)
+        _target, args = threads[1]
+        self.assertEqual(args[1], "dump")
+        self.assertEqual(args[2], "app.users")
+
+    def test_dump_button_disabled_for_tables_or_missing_finding(self):
+        ext = self.ext
+        ext._set_pick("tables", "app", ["users"])
+        self.assertEqual(ext.btn_follow_dump.state, "disabled")
+        ext._set_pick("columns", "app.users", ["id"])
+        self.assertEqual(ext.btn_follow_dump.state, "normal")
+        ext._follow_finding = None
+        ext._set_follow_state()
+        self.assertEqual(ext.btn_follow_dump.state, "disabled")
+
+    def test_changing_finding_resets_picker(self):
+        ext = self.ext
+        ext._set_pick("columns", "app.users", ["id", "name"])
+        ext._call_original = lambda *a: None
+        ext._show_finding_ext()
+        self.assertIsNone(ext._follow_finding)
+        self.assertEqual(ext._follow_pick_action, "")
+        self.assertEqual(ext._follow_pick_base, "")
+        self.assertEqual(ext.cmb_follow_pick.values, [])
+        self.assertEqual(ext.btn_follow_dump.state, "disabled")
+
+
 if __name__ == "__main__":
     unittest.main()
