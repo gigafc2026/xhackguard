@@ -18,6 +18,8 @@ Environment:
   XHG_SQLI_ROWS          row limit for the dump (--stop)
 
 Dumped rows are read from the CSV files sqlmap writes under the output folder.
+``SqlmapRun`` ranks endpoints by risky parameter names and by SQLi findings
+from the other PoC modules, and forwards the chosen parameters with ``-p``.
 
 Follow-up actions (databases, tables, columns, dump, SQL query) run on one
 finding through ``follow_up``. They skip ``--flush-session`` so sqlmap reuses
@@ -41,10 +43,11 @@ import sys
 import threading
 import time
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from core.poc_api import PocContext, PocPlugin, Status
 from core.plugin_api import Severity
+from core.poc_util import PARAM_HINTS
 
 MAX_ENDPOINTS = 3
 DETECT_TIMEOUT = 600
@@ -71,6 +74,13 @@ AUTO_MAX_DBS = 2
 AUTO_MAX_TABLES = 3
 AUTO_MAX_ROWS = 25
 AUTO_MAX_COLUMNS = 30
+SQLMAP_PARAM_HINTS = tuple(dict.fromkeys(
+    PARAM_HINTS.get("sqli", ()) + (
+        "q", "s", "search", "query", "keyword", "keywords", "filter",
+        "where", "name", "view", "file", "path", "cmd", "exec", "debug",
+        "type", "action", "lang", "no", "key", "token")))
+SQLI_HINT_PLUGINS = ("poc.sqli", "poc.sqli_error", "poc.sqli_dump",
+                     "poc.sqli_shell", "poc.sqli_oob")
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 STAMP_RE = re.compile(r"^\[\d{1,2}:\d{2}:\d{2}\]")
@@ -207,6 +217,134 @@ def _parse_target(raw: str) -> tuple:
     if "." in chunk:
         database, _, table = chunk.partition(".")
     return database.strip(), table.strip(), columns.strip()
+
+
+def _choices(value) -> list:
+    """Split a comma, semicolon or whitespace separated choice list."""
+    if isinstance(value, (list, tuple, set)):
+        items = [str(item) for item in value]
+    else:
+        items = re.split(r"[\s,;]+", str(value or ""))
+    out = []
+    for item in items:
+        text = str(item).strip()
+        if text and text not in out:
+            out.append(text)
+    return out
+
+
+def _url_base(url: str) -> str:
+    try:
+        parts = urlsplit(str(url or ""))
+    except Exception:
+        return str(url or "").lower()
+    path = parts.path.rstrip("/") or "/"
+    return f"{parts.scheme.lower()}://{parts.netloc.lower()}{path}"
+
+
+def _query_params(url: str) -> list:
+    try:
+        pairs = parse_qsl(urlsplit(str(url or "")).query,
+                          keep_blank_values=True)
+    except Exception:
+        return []
+    out = []
+    for key, _value in pairs:
+        if key and key not in out:
+            out.append(key)
+    return out
+
+
+def sqli_hints(findings) -> list:
+    """(url, param) pairs from SQLi findings of the other PoC modules."""
+    hints = []
+    for finding in findings or []:
+        plugin = str(getattr(finding, "plugin_id", "") or "")
+        if plugin not in SQLI_HINT_PLUGINS:
+            continue
+        param = str(getattr(finding, "param", "") or "").strip()
+        url = str(getattr(finding, "url", "") or "")
+        if not param or not url.startswith(("http://", "https://")):
+            continue
+        pair = (url, param)
+        if pair not in hints:
+            hints.append(pair)
+    return hints
+
+
+def rank_targets(endpoints, own="", findings=None, chosen_endpoints="",
+                 chosen_params="", limit: int = MAX_ENDPOINTS) -> list:
+    """Rank sqlmap targets and the parameters to pass with ``-p``.
+
+    Endpoints with a parameter named by an earlier SQLi finding come first,
+    then endpoints with user chosen parameters, then endpoints with a risky
+    parameter name, then the rest in discovery order. ``chosen_endpoints``
+    holds comma separated URLs or path parts; ``chosen_params`` holds comma
+    separated parameter names. Each result is ``{"url", "params"}`` and
+    ``params`` is empty when sqlmap should test every parameter.
+    """
+    tokens = [token.lower() for token in _choices(chosen_endpoints)]
+    wanted = [name.lower() for name in _choices(chosen_params)]
+    risky = {name.lower() for name in SQLMAP_PARAM_HINTS}
+
+    entries = []
+    seen = set()
+    for item in endpoints or []:
+        url = str(getattr(item, "url", "") or "")
+        params = [str(name) for name in (getattr(item, "params", None) or [])
+                  if str(name)]
+        if not url or not params or url in seen:
+            continue
+        seen.add(url)
+        entries.append({"url": url, "params": params})
+
+    own_url = str(own or "")
+    if own_url:
+        existing = next((entry for entry in entries
+                         if entry["url"] == own_url), None)
+        if existing is not None:
+            entries.remove(existing)
+            entries.insert(0, existing)
+        elif own_url not in seen:
+            entries.insert(0, {"url": own_url,
+                               "params": _query_params(own_url)})
+
+    if tokens:
+        matched = [entry for entry in entries
+                   if any(token == entry["url"].lower()
+                          or token in entry["url"].lower()
+                          or token in _url_base(entry["url"])
+                          for token in tokens)]
+        if matched:
+            entries = matched
+
+    hint_by_base = {}
+    for hint_url, param in sqli_hints(findings):
+        names = hint_by_base.setdefault(_url_base(hint_url), [])
+        if param not in names:
+            names.append(param)
+
+    ranked = []
+    for index, entry in enumerate(entries):
+        params = entry["params"]
+        low = {name.lower() for name in params}
+        hints = [name for name in hint_by_base.get(_url_base(entry["url"]), [])
+                 if name.lower() in low]
+        expected = [name for name in params if name.lower() in wanted]
+        selected = expected + [name for name in hints if name not in expected]
+        if hints:
+            score = 0
+        elif expected:
+            score = 1
+        elif any(name.lower() in risky for name in params):
+            score = 2
+        else:
+            score = 3
+        ranked.append((score, index, entry["url"], selected))
+    ranked.sort(key=lambda row: (row[0], row[1]))
+    cap = max(0, int(limit))
+    return [{"url": url, "params": selected}
+            for _score, _index, url, selected in ranked[:cap]]
 
 
 def _base_args(url: str, outdir: Path, cookie: str = "",
@@ -759,7 +897,7 @@ class SqlmapRun(PocPlugin):
     name = "sqlmap (delegated)"
     description = "Runs sqlmap on the crawled endpoints and reads its output back."
     version = "1.0.0"
-    order = 44
+    order = 52
     needs = ("crawl",)
 
     @property
@@ -786,17 +924,25 @@ class SqlmapRun(PocPlugin):
             return
 
         ctx.log("sqlmap: memakai " + " ".join(base))
-        targets = [item.url for item in ctx.endpoints() if item.params]
-        if isinstance(own, str) and own and own not in targets:
-            targets.insert(0, own)
-        targets = targets[:MAX_ENDPOINTS]
+        targets = rank_targets(
+            ctx.endpoints(), own if isinstance(own, str) else "",
+            findings=ctx.config.get("_findings"),
+            chosen_endpoints=_env("XHG_SQLMAP_ENDPOINTS"),
+            chosen_params=_env("XHG_SQLMAP_PARAMS"))
+        if targets:
+            ctx.log("sqlmap: target " + "; ".join(
+                target["url"] + (" -p " + ",".join(target["params"])
+                                 if target["params"] else "")
+                for target in targets))
 
         outdir = _artifact_dir(ctx)
         tested = []
         found = 0
         stopped = False
-        for url in targets:
-            outcome = self._run_one(ctx, base, url, tested)
+        for target in targets:
+            url = target["url"]
+            outcome = self._run_one(ctx, base, url, tested,
+                                    target.get("params") or [])
             if outcome == "injectable":
                 found += 1
             elif outcome == "error":
@@ -857,11 +1003,13 @@ class SqlmapRun(PocPlugin):
             finding.extra = extra
 
     def _command(self, ctx: PocContext, base: list, url: str,
-                 outdir: Path) -> list:
+                 outdir: Path, params=None) -> list:
         cookie = ctx.config.get("cookie") or ""
         headers = ctx.config.get("headers") or {}
         command = list(base) + ["--flush-session"] + _base_args(
             url, outdir, cookie, headers)
+        if params:
+            command += ["-p", ",".join(params)]
 
         query = _env("XHG_SQLMAP_QUERY")
         wanted = _env("XHG_SQLI_TABLE")
@@ -893,7 +1041,7 @@ class SqlmapRun(PocPlugin):
         return _stream(ctx.log, command, limit)
 
     def _run_one(self, ctx: PocContext, base: list, url: str,
-                 tested: list = None) -> str:
+                 tested: list = None, params=None) -> str:
         """Run one endpoint and return clean, injectable, timeout or error."""
         def mark(outcome: str) -> str:
             if tested is not None:
@@ -902,7 +1050,7 @@ class SqlmapRun(PocPlugin):
 
         outdir = _artifact_dir(ctx)
         limit = _timeout_limit()
-        command = self._command(ctx, base, url, outdir)
+        command = self._command(ctx, base, url, outdir, params)
         before = _csv_snapshot(outdir)
         ctx.log("sqlmap: menjalankan " + url)
 

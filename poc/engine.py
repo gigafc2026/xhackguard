@@ -431,6 +431,7 @@ class PocEngine:
 
         config: Dict[str, object] = {
             "_endpoints": [],
+            "_findings": [],
             "_soft404": None,
             "url": options.url,
             "cookie": options.cookie,
@@ -691,6 +692,9 @@ class PocEngine:
         self._attach_evidence(findings, client.records[start_index:], client,
                               options)
         self._attach_leftover_artifacts(ctx, findings)
+        shared = config.get("_findings")
+        if isinstance(shared, list):
+            shared.extend(findings)
 
         result.findings = findings
         result.requests = client.count - before

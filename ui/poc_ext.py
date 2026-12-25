@@ -169,6 +169,17 @@ class PocExt:
         ttk.Label(tunerow, text="B E U S T Q / level 1-5 / risk 1-3").pack(
             side="left")
 
+        pickrow = self._row(self)
+        ttk.Label(pickrow, text="Endpoint sqlmap").pack(side="left")
+        self.var_sqlmap_endpoints = tk.StringVar()
+        ttk.Entry(pickrow, textvariable=self.var_sqlmap_endpoints,
+                  width=44).pack(side="left", padx=(2, 10))
+        ttk.Label(pickrow, text="Param (-p)").pack(side="left")
+        self.var_sqlmap_params = tk.StringVar()
+        ttk.Entry(pickrow, textvariable=self.var_sqlmap_params,
+                  width=18).pack(side="left", padx=(2, 10))
+        ttk.Label(pickrow, text="kosong = otomatis").pack(side="left")
+
         # Semua baris ekstensi harus berada sebelum panel yang melebar,
         # kalau tidak baris terakhir akan terpotong di bawah panel.
         followrow = self._row(self)
@@ -217,7 +228,7 @@ class PocExt:
 
         self._place_pin_row(pinrow)
         anchor = self._expanding_anchor()
-        rows = (shellrow, sqlmaprow, tunerow, followrow, followoptrow)
+        rows = (shellrow, sqlmaprow, tunerow, pickrow, followrow, followoptrow)
         if anchor is not None:
             for row in rows:
                 self._place_row(row, anchor)
@@ -421,6 +432,20 @@ class PocExt:
         os.environ["XHG_SQLMAP_RISK"] = str(risk)
         return tech, level, risk
 
+    def _sqlmap_target_env(self):
+        """Baca pilihan endpoint dan parameter sqlmap ke environment."""
+        try:
+            endpoints = self.var_sqlmap_endpoints.get().strip()
+        except Exception:
+            endpoints = ""
+        try:
+            params = self.var_sqlmap_params.get().strip()
+        except Exception:
+            params = ""
+        os.environ["XHG_SQLMAP_ENDPOINTS"] = endpoints
+        os.environ["XHG_SQLMAP_PARAMS"] = params
+        return endpoints, params
+
     def _save_session(self, options) -> None:
         try:
             folder = (getattr(options, "artifacts_dir", None)
@@ -451,6 +476,7 @@ class PocExt:
             os.environ["XHG_SQLMAP"] = self._shell_env[2]
             os.environ["XHG_SQLMAP_TIMEOUT"] = self._shell_env[3]
             self._sqlmap_tuning()
+            self._sqlmap_target_env()
         except Exception as exc:
             self._dbg("START env " + repr(exc))
         self._call_original("start")
@@ -470,6 +496,7 @@ class PocExt:
             os.environ["XHG_SQLMAP"] = shell_env[2]
             os.environ["XHG_SQLMAP_TIMEOUT"] = shell_env[3]
             self._sqlmap_tuning()
+            self._sqlmap_target_env()
 
             pin = self.var_pin.get().strip()
             if pin and not pin.isdigit():

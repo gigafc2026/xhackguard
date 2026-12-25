@@ -19,11 +19,13 @@ BASE = Path(__file__).resolve().parents[1]
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-from core.poc_api import (PocContext, PocFinding, PocReport,  # noqa: E402
-                          PocResult, Status)
+from core.poc_api import (PocContext, PocFinding, PocPlugin,  # noqa: E402
+                          PocReport, PocResult, Status)
 from core.plugin_api import Severity  # noqa: E402
+from core.poc_util import Endpoint  # noqa: E402
 from poc import report as report_writer  # noqa: E402
 from poc import session_store  # noqa: E402
+from poc.engine import PocEngine, PocOptions  # noqa: E402
 from poc.exporters import export_poc_html, export_poc_sarif  # noqa: E402
 from poc.plugins import sqlmap  # noqa: E402
 
@@ -35,6 +37,10 @@ from pathlib import Path
 
 args = sys.argv[1:]
 mode = os.environ.get("FAKE_SQLMAP_MODE", "dbs")
+log_path = os.environ.get("FAKE_SQLMAP_LOG")
+if log_path:
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(" ".join(args) + "\\n")
 if mode == "sleep":
     print("[12:00:00] [INFO] start", flush=True)
     time.sleep(30)
@@ -1058,6 +1064,267 @@ class AutoFollowCliTests(FakeSqlmapCase):
         self.assertEqual(len(follow_ups), 1)
         history = sqlmap.history_for(self.outdir, self.parent.fingerprint())
         self.assertEqual(len(history), 2)
+
+
+class TargetRankTests(unittest.TestCase):
+    def _endpoint(self, url, params):
+        return Endpoint(url=url, params=list(params))
+
+    def test_risky_param_names_come_first(self):
+        endpoints = [
+            self._endpoint("http://target/page?foo=1", ["foo"]),
+            self._endpoint("http://target/search?q=hello", ["q"]),
+            self._endpoint("http://target/item?id=7", ["name", "id"]),
+        ]
+        ranked = sqlmap.rank_targets(endpoints, limit=3)
+        self.assertEqual([row["url"] for row in ranked], [
+            "http://target/search?q=hello",
+            "http://target/item?id=7",
+            "http://target/page?foo=1"])
+        self.assertEqual([row["params"] for row in ranked], [[], [], []])
+        self.assertEqual(sqlmap.rank_targets(endpoints, limit=2),
+                         ranked[:2])
+        self.assertEqual(sqlmap.rank_targets(endpoints, limit=0), [])
+
+    def test_prior_sqli_findings_rank_and_select_params(self):
+        endpoints = [
+            self._endpoint("http://target/page?foo=1", ["foo"]),
+            self._endpoint("http://target/search?q=hello", ["q", "page"]),
+            self._endpoint("http://target/item?id=7", ["id", "name"]),
+            self._endpoint("http://target/other?id=9", ["id"]),
+        ]
+        findings = [
+            PocFinding(title="Boolean SQL injection in 'q'",
+                       url="http://target/search?q=hello", param="q",
+                       plugin_id="poc.sqli", severity=Severity.CRITICAL,
+                       status=Status.CONFIRMED),
+            PocFinding(title="SQL error disclosed by parameter 'id'",
+                       url="http://target/item?id=7'", param="id",
+                       plugin_id="poc.sqli_error", severity=Severity.HIGH,
+                       status=Status.CONFIRMED,
+                       tags=["sqli", "error", "id"]),
+            PocFinding(title="SQL error without param",
+                       url="http://target/other?id=9",
+                       plugin_id="poc.sqli_error", severity=Severity.HIGH,
+                       status=Status.CONFIRMED,
+                       tags=["sqli", "error", "id"]),
+            PocFinding(title="Reflected XSS", url="http://target/other?id=9",
+                       param="id", plugin_id="poc.xss"),
+            PocFinding(title="SQLi no url", url="ftp://target/item?id=9",
+                       param="id", plugin_id="poc.sqli"),
+        ]
+        self.assertEqual(sqlmap.sqli_hints(findings), [
+            ("http://target/search?q=hello", "q"),
+            ("http://target/item?id=7'", "id")])
+        ranked = sqlmap.rank_targets(endpoints, findings=findings, limit=3)
+        self.assertEqual([row["url"] for row in ranked], [
+            "http://target/search?q=hello",
+            "http://target/item?id=7",
+            "http://target/other?id=9"])
+        self.assertEqual(ranked[0]["params"], ["q"])
+        self.assertEqual(ranked[1]["params"], ["id"])
+        self.assertEqual(ranked[2]["params"], [])
+
+    def test_chosen_endpoints_filter_with_fallback(self):
+        endpoints = [
+            self._endpoint("http://target/admin?id=1", ["id"]),
+            self._endpoint("http://target/item?id=1", ["id"]),
+            self._endpoint("http://target/page?foo=1", ["foo"]),
+        ]
+        ranked = sqlmap.rank_targets(endpoints,
+                                     chosen_endpoints="/admin, /page")
+        self.assertEqual([row["url"] for row in ranked], [
+            "http://target/admin?id=1", "http://target/page?foo=1"])
+        fallback = sqlmap.rank_targets(endpoints,
+                                       chosen_endpoints="/missing")
+        self.assertEqual(len(fallback), 3)
+
+    def test_chosen_params_select_and_rank(self):
+        endpoints = [
+            self._endpoint("http://target/a?foo=1", ["foo"]),
+            self._endpoint("http://target/b?q=1&id=2", ["id", "q"]),
+        ]
+        findings = [PocFinding(
+            title="Boolean SQL injection in 'id'",
+            url="http://target/b?q=1", param="id", plugin_id="poc.sqli",
+            severity=Severity.CRITICAL, status=Status.CONFIRMED)]
+        ranked = sqlmap.rank_targets(endpoints, findings=findings,
+                                     chosen_params="q, foo")
+        self.assertEqual(ranked[0], {"url": "http://target/b?q=1&id=2",
+                                     "params": ["q", "id"]})
+        self.assertEqual(ranked[1], {"url": "http://target/a?foo=1",
+                                     "params": ["foo"]})
+
+    def test_own_url_is_kept_and_ranked_by_query(self):
+        own = "http://target/search?q=1&page=2"
+        self.assertEqual(sqlmap.rank_targets([], own=own),
+                         [{"url": own, "params": []}])
+        endpoints = [self._endpoint("http://target/a?foo=1", ["foo"])]
+        ranked = sqlmap.rank_targets(endpoints, own="http://target/own?q=1")
+        self.assertEqual([row["url"] for row in ranked],
+                         ["http://target/own?q=1",
+                          "http://target/a?foo=1"])
+        limited = sqlmap.rank_targets(endpoints,
+                                      own="http://target/own?q=1", limit=1)
+        self.assertEqual(limited, [{"url": "http://target/own?q=1",
+                                    "params": []}])
+
+
+class EngineHintTests(unittest.TestCase):
+    def test_engine_publishes_findings_to_later_plugins(self):
+        seen = []
+
+        class First(PocPlugin):
+            id = "poc.xss"
+            name = "first"
+
+            def run(self, ctx):
+                ctx.emit(title="Boolean SQL injection in 'q'",
+                         url="http://target/search?q=1", param="q",
+                         plugin_id="poc.sqli", severity=Severity.CRITICAL,
+                         status=Status.CONFIRMED)
+
+        class Second(PocPlugin):
+            id = "poc.sqlmap"
+            name = "second"
+
+            def run(self, ctx):
+                seen.append(list(ctx.config.get("_findings") or []))
+
+        class Registry:
+            plugins = {"poc.xss": First(), "poc.sqlmap": Second()}
+
+        engine = PocEngine(Registry())
+        options = PocOptions(url="http://target/", rate=0, max_requests=5,
+                             soft404=False, crawl=False,
+                             plugin_ids=["poc.xss", "poc.sqlmap"])
+        report = engine.run(options)
+        self.assertEqual([result.plugin_id for result in report.results],
+                         ["poc.xss", "poc.sqlmap"])
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(len(seen[0]), 1)
+        self.assertEqual(seen[0][0].plugin_id, "poc.sqli")
+        self.assertEqual(seen[0][0].param, "q")
+
+
+class TargetSelectionRunTests(FakeSqlmapCase):
+    OWN = "http://target/search?q=hello"
+
+    def _context(self, findings=None, endpoints=None):
+        logs = []
+        artifacts = self.root / "poc_out" / "target"
+        config = {
+            "url": self.OWN, "cookie": "",
+            "headers": {"User-Agent": "TestAgent"},
+            "artifacts_dir": str(artifacts),
+            "_findings": list(findings or []),
+        }
+        if endpoints is not None:
+            config["_endpoints"] = endpoints
+        ctx = PocContext(target="http://target/", http=None, config=config,
+                         artifacts_dir=artifacts, on_log=logs.append,
+                         plugin_id="poc.sqlmap")
+        return ctx, logs, artifacts
+
+    def _run(self, ctx, mode="injectable", extra=None):
+        log = self.root / "args.log"
+        if log.exists():
+            log.unlink()
+        env = {"FAKE_SQLMAP_LOG": str(log),
+               "XHG_SQLMAP_ENDPOINTS": "", "XHG_SQLMAP_PARAMS": ""}
+        env.update(extra or {})
+        with self.env(mode, **env):
+            sqlmap.SqlmapRun().run(ctx)
+        lines = log.read_text("utf-8").splitlines() if log.exists() else []
+        return lines
+
+    def test_prior_findings_and_risky_params_choose_targets(self):
+        endpoints = [
+            Endpoint(url="http://target/page?foo=1", params=["foo"]),
+            Endpoint(url="http://target/item?id=7", params=["id", "name"]),
+        ]
+        prior = [
+            make_finding(title="Boolean SQL injection in 'q'",
+                         url="http://target/search?q=hello",
+                         plugin="poc.sqli"),
+            make_finding(title="SQL error disclosed by parameter 'id'",
+                         url="http://target/item?id=7'",
+                         plugin="poc.sqli_error"),
+        ]
+        prior[0].param = "q"
+        prior[1].param = "id"
+        ctx, logs, artifacts = self._context(prior, endpoints)
+        lines = self._run(ctx)
+        self.assertEqual(len(lines), 3, lines)
+        self.assertIn("-u " + self.OWN, lines[0])
+        self.assertIn(" -p q", lines[0])
+        self.assertIn("-u http://target/item?id=7", lines[1])
+        self.assertIn(" -p id", lines[1])
+        self.assertIn("-u http://target/page?foo=1", lines[2])
+        self.assertNotIn(" -p ", lines[2])
+        tested = (artifacts / "sqlmap" / "targets.txt").read_text("utf-8")
+        self.assertEqual([line.split()[1] for line in tested.splitlines()], [
+            self.OWN, "http://target/item?id=7",
+            "http://target/page?foo=1"])
+        self.assertTrue(any("sqlmap: target" in line and "-p q" in line
+                            for line in logs), logs)
+        self.assertEqual(len(ctx.findings()), 3)
+
+    def test_env_endpoint_and_param_choice(self):
+        endpoints = [
+            Endpoint(url="http://target/page?foo=1&bar=2",
+                     params=["foo", "bar"]),
+            Endpoint(url="http://target/item?id=7", params=["id", "name"]),
+        ]
+        ctx, logs, artifacts = self._context(None, endpoints)
+        lines = self._run(ctx, extra={
+            "XHG_SQLMAP_ENDPOINTS": "/page, /item",
+            "XHG_SQLMAP_PARAMS": "bar, name"})
+        self.assertEqual(len(lines), 2, lines)
+        self.assertIn("-u http://target/page?foo=1&bar=2", lines[0])
+        self.assertIn(" -p bar", lines[0])
+        self.assertNotIn("name", lines[0])
+        self.assertIn("-u http://target/item?id=7", lines[1])
+        self.assertIn(" -p name", lines[1])
+        tested = (artifacts / "sqlmap" / "targets.txt").read_text("utf-8")
+        self.assertNotIn(self.OWN, tested)
+
+
+class SqliErrorParamTests(unittest.TestCase):
+    def test_finding_carries_parameter_name(self):
+        from poc.plugins.sqli_error import SqliError
+
+        class Response:
+            def __init__(self, url):
+                self.url = url
+                self.method = "GET"
+                self.status = 200
+                self.reason = "OK"
+                self.headers = {}
+                self.body = b""
+                self.text = ("You have an error in your SQL syntax"
+                             if "%27" in url or "'" in url else "ok")
+                self.request_headers = {}
+                self.request_body = b""
+                self.error = ""
+                self.blocked = False
+                self.cached = False
+                self.elapsed = 0.0
+
+        class Http:
+            def get(self, url):
+                return Response(url)
+
+        ctx = PocContext(
+            target="http://target/item?id=1", http=Http(),
+            config={"_soft404": None, "_endpoints": [
+                Endpoint(url="http://target/item?id=1", params=["id"])]},
+            plugin_id="poc.sqli_error")
+        SqliError().run(ctx)
+        findings = ctx.findings()
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].param, "id")
+        self.assertIn("error", findings[0].tags)
 
 
 if __name__ == "__main__":

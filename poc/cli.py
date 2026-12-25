@@ -74,6 +74,12 @@ def add_arguments(parser) -> None:
                        help="sqlmap --level 1-5 (default: 2)")
     group.add_argument("--sqlmap-risk", type=int, default=0,
                        help="sqlmap --risk 1-3 (default: 2)")
+    group.add_argument("--sqlmap-endpoints", default="", metavar="LIST",
+                       help="comma separated URLs or path parts to give sqlmap "
+                            "(default: ranked automatically)")
+    group.add_argument("--sqlmap-params", default="", metavar="LIST",
+                       help="comma separated parameter names for sqlmap -p "
+                            "(default: risky names and earlier SQLi findings)")
     group.add_argument("--poc-html", metavar="FILE", help="write an HTML PoC report")
     group.add_argument("--poc-sarif", metavar="FILE", help="write a SARIF 2.1.0 PoC report")
     group.add_argument("--poc-har", metavar="FILE", help="write the raw traffic as HAR")
@@ -589,6 +595,10 @@ def cmd_poc(args) -> int:
         os.environ["XHG_SQLMAP_LEVEL"] = str(args.sqlmap_level)
     if getattr(args, "sqlmap_risk", 0):
         os.environ["XHG_SQLMAP_RISK"] = str(args.sqlmap_risk)
+    if getattr(args, "sqlmap_endpoints", ""):
+        os.environ["XHG_SQLMAP_ENDPOINTS"] = args.sqlmap_endpoints
+    if getattr(args, "sqlmap_params", ""):
+        os.environ["XHG_SQLMAP_PARAMS"] = args.sqlmap_params
 
     values = dict(
         url=args.poc,

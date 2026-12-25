@@ -150,6 +150,7 @@ class SqliError(PocPlugin):
                 confidence=confidence,
                 category="poc.sqli",
                 url=broken_url,
+                param=name,
                 method="GET",
                 evidence=evidence,
                 description=(
