@@ -1,0 +1,680 @@
+"""sqlmap follow-up, result parsing, history, redaction and report sync."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+BASE = Path(__file__).resolve().parents[1]
+if str(BASE) not in sys.path:
+    sys.path.insert(0, str(BASE))
+
+from core.poc_api import (PocContext, PocFinding, PocReport,  # noqa: E402
+                          PocResult, Status)
+from core.plugin_api import Severity  # noqa: E402
+from poc import report as report_writer  # noqa: E402
+from poc import session_store  # noqa: E402
+from poc.exporters import export_poc_html, export_poc_sarif  # noqa: E402
+from poc.plugins import sqlmap  # noqa: E402
+
+FAKE_SQLMAP = '''\
+import os
+import sys
+import time
+from pathlib import Path
+
+args = sys.argv[1:]
+mode = os.environ.get("FAKE_SQLMAP_MODE", "dbs")
+if mode == "sleep":
+    print("[12:00:00] [INFO] start", flush=True)
+    time.sleep(30)
+if mode == "fail":
+    print("[12:00:00] [ERROR] failed", flush=True)
+    sys.exit(2)
+if mode == "dbs":
+    print("[12:00:00] [INFO] fetching database names", flush=True)
+    print("available databases [2]:", flush=True)
+    print("[*] app", flush=True)
+    print("[*] mysql", flush=True)
+elif mode == "tables":
+    print("Database: app", flush=True)
+    print("| users |", flush=True)
+    print("| posts |", flush=True)
+elif mode == "columns":
+    print("Database: app", flush=True)
+    print("Table: users", flush=True)
+    print("| Column | Type |", flush=True)
+    print("| id | int |", flush=True)
+    print("| name | varchar(50) |", flush=True)
+elif mode == "dump":
+    outdir = Path(args[args.index("--output-dir") + 1])
+    target = outdir / "app"
+    target.mkdir(parents=True, exist_ok=True)
+    (target / "users.csv").write_text("id,name\\n1,admin\\n", encoding="utf-8")
+    print("[12:00:00] [INFO] dumped", flush=True)
+elif mode == "query":
+    print("| id | name |", flush=True)
+    print("| 1 | admin |", flush=True)
+elif mode == "injectable":
+    print("[12:00:00] [INFO] GET parameter 'id' is vulnerable", flush=True)
+elif mode == "clean":
+    print("[12:00:00] [INFO] no injection found", flush=True)
+'''
+
+
+def make_finding(title="sqlmap confirmed an injection",
+                 url="http://target/item?id=1", plugin="poc.sqlmap",
+                 severity=Severity.HIGH, extra=None):
+    return PocFinding(title=title, url=url, param="id", method="GET",
+                      plugin_id=plugin, severity=severity,
+                      status=Status.CONFIRMED, extra=dict(extra or {}))
+
+
+class FollowCommandTests(unittest.TestCase):
+    def _command(self, action, value="", **kw):
+        return sqlmap.follow_command(
+            ["python", "sqlmap.py"], "http://target/item?id=1", action,
+            value, Path("out"), cookie="sid=abc", **kw)
+
+    def _pair(self, command, flag):
+        index = command.index(flag)
+        return command[index + 1]
+
+    def test_dbs_adds_flag_and_base_options(self):
+        command = self._command("dbs")
+        self.assertIn("--dbs", command)
+        self.assertEqual(self._pair(command, "-u"), "http://target/item?id=1")
+        self.assertEqual(self._pair(command, "--cookie"), "sid=abc")
+        self.assertIn("--batch", command)
+        self.assertNotIn("--flush-session", command)
+
+    def test_tables_accepts_database_or_database_table(self):
+        self.assertEqual(self._pair(self._command("tables", "app"), "-D"), "app")
+        self.assertNotIn("-T", self._command("tables", "app"))
+        command = self._command("tables", "app.users;ignored")
+        self.assertEqual(self._pair(command, "-D"), "app")
+        self.assertIn("--tables", command)
+
+    def test_columns_uses_database_and_table(self):
+        command = self._command("columns", "app.users")
+        self.assertEqual(self._pair(command, "-D"), "app")
+        self.assertEqual(self._pair(command, "-T"), "users")
+        self.assertIn("--columns", command)
+        bare = self._command("columns", "users")
+        self.assertEqual(self._pair(bare, "-T"), "users")
+        self.assertNotIn("-D", bare)
+
+    def test_dump_builds_filters_and_limits(self):
+        command = self._command("dump", "app.users:id,name", where="id > 5",
+                                rows=10, start=21)
+        self.assertEqual(self._pair(command, "-D"), "app")
+        self.assertEqual(self._pair(command, "-T"), "users")
+        self.assertEqual(self._pair(command, "-C"), "id,name")
+        self.assertEqual(self._pair(command, "--where"), "id > 5")
+        self.assertEqual(self._pair(command, "--start"), "21")
+        self.assertEqual(self._pair(command, "--stop"), "30")
+        self.assertIn("--dump", command)
+
+    def test_dump_without_start_uses_rows_as_stop(self):
+        command = self._command("dump", "users", rows=5)
+        self.assertEqual(self._pair(command, "--stop"), "5")
+        self.assertNotIn("--start", command)
+
+    def test_dump_ignores_bad_numbers(self):
+        command = self._command("dump", "users", rows="x", start=-3)
+        self.assertNotIn("--stop", command)
+        self.assertNotIn("--start", command)
+
+    def test_query_requires_sql(self):
+        command = self._command("query", "SELECT 1")
+        self.assertEqual(self._pair(command, "--sql-query"), "SELECT 1")
+        with self.assertRaises(ValueError):
+            self._command("query", "   ")
+
+    def test_unknown_action_raises(self):
+        with self.assertRaises(ValueError):
+            self._command("bogus")
+
+    def test_parse_target_splits_parts(self):
+        self.assertEqual(sqlmap._parse_target("app.users:id,name;x"),
+                         ("app", "users", "id,name"))
+        self.assertEqual(sqlmap._parse_target("users"), ("", "users", ""))
+        self.assertEqual(sqlmap._parse_target(""), ("", "", ""))
+
+
+class RedactionTests(unittest.TestCase):
+    def test_redact_cookie_forms_without_mutating_input(self):
+        command = ["sqlmap.py", "--cookie", "sid=secret", "-u", "http://x/",
+                   "--cookie=token=other", "--Cookie", "a=b"]
+        redacted = sqlmap.redact_command(command)
+        self.assertEqual(command[2], "sid=secret")
+        self.assertEqual(redacted[2], "***")
+        self.assertEqual(redacted[5], "--cookie=***")
+        self.assertEqual(redacted[7], "***")
+        self.assertNotIn("secret", " ".join(redacted))
+        self.assertNotIn("token=other", " ".join(redacted))
+
+    def test_redact_leaves_other_flags(self):
+        command = ["sqlmap.py", "-u", "http://x/", "--cookie"]
+        self.assertEqual(sqlmap.redact_command(command), command)
+
+    def test_redact_handles_none(self):
+        self.assertEqual(sqlmap.redact_command(None), [])
+
+
+class PickerParseTests(unittest.TestCase):
+    def test_parse_dbs_from_star_lines(self):
+        output = ("[12:00:00] [INFO] fetching database names\n"
+                  "available databases [3]:\n[*] app\n[*] `mysql`\n"
+                  "\x1b[32m[*] shop\x1b[0m\n[*] app\n")
+        self.assertEqual(sqlmap._parse_list("dbs", output),
+                         ["app", "mysql", "shop"])
+
+    def test_parse_tables_from_pipe_table(self):
+        output = ("Database: app\n"
+                  "+--------+\n| users  |\n| posts  |\n+--------+\n")
+        self.assertEqual(sqlmap._parse_list("tables", output),
+                         ["users", "posts"])
+
+    def test_parse_tables_falls_back_to_star_lines(self):
+        output = "[12:00:00] [INFO] fetching tables\n[*] users\n[*] logs\n"
+        self.assertEqual(sqlmap._parse_list("tables", output),
+                         ["users", "logs"])
+
+    def test_parse_columns_skips_header(self):
+        output = ("Database: app\nTable: users\n"
+                  "+-------+-------------+\n"
+                  "| Column | Type       |\n"
+                  "| id     | int        |\n"
+                  "| name   | varchar(50) |\n"
+                  "+-------+-------------+\n")
+        self.assertEqual(sqlmap._parse_list("columns", output), ["id", "name"])
+
+    def test_parse_ignores_other_actions_and_garbage(self):
+        output = "[*] app\n| id | int |\n"
+        self.assertEqual(sqlmap._parse_list("query", output), [])
+        self.assertEqual(sqlmap._parse_list("dbs", "no tables here"), [])
+
+    def test_query_rows_from_pipe_table(self):
+        output = "| id | name |\n| 1 | admin |\nnot a row\n|   |   |\n"
+        self.assertEqual(sqlmap._query_rows(output),
+                         ["sqlmap :: id | name", "sqlmap :: 1 | admin"])
+
+
+class HistoryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.folder = Path(self.tmp.name) / "sqlmap"
+
+    def test_missing_or_broken_file_loads_empty(self):
+        self.assertEqual(sqlmap.load_history(self.folder), {})
+        self.assertEqual(sqlmap.history_for(self.folder, "fp"), [])
+        self.folder.mkdir(parents=True)
+        (self.folder / sqlmap.HISTORY_FILE).write_text("{bad", "utf-8")
+        self.assertEqual(sqlmap.history_for(self.folder, "fp"), [])
+
+    def test_append_and_read_redacts_cookie(self):
+        result = {"ok": True, "error": "", "command": [
+            "python", "sqlmap.py", "--cookie", "sid=topsecret", "-u",
+            "http://target/item?id=1", "--dbs"],
+            "rows": ["a", "b"], "file": "follow-dbs.txt"}
+        entry = sqlmap.append_history(self.folder, "fp1", "dbs", "", result)
+        stored = sqlmap.history_for(self.folder, "fp1")
+        self.assertEqual(len(stored), 1)
+        self.assertEqual(stored[0]["action"], "dbs")
+        self.assertEqual(stored[0]["label"], "Daftar database")
+        self.assertEqual(stored[0]["rows"], 2)
+        self.assertTrue(stored[0]["ok"])
+        self.assertEqual(entry["command"], stored[0]["command"])
+        self.assertIn("--cookie ***", stored[0]["command"])
+        raw = (self.folder / sqlmap.HISTORY_FILE).read_text("utf-8")
+        self.assertNotIn("topsecret", raw)
+
+    def test_keys_are_separate_and_trimmed_to_fifty(self):
+        for index in range(55):
+            sqlmap.append_history(self.folder, "fp1", "query",
+                                  "SELECT %d" % index, {"ok": True})
+        sqlmap.append_history(self.folder, "fp2", "dbs", "", {"ok": False,
+                                                               "error": "x"})
+        items = sqlmap.history_for(self.folder, "fp1")
+        self.assertEqual(len(items), 50)
+        self.assertEqual(items[0]["value"], "SELECT 5")
+        self.assertEqual(items[-1]["value"], "SELECT 54")
+        other = sqlmap.history_for(self.folder, "fp2")
+        self.assertEqual(len(other), 1)
+        self.assertFalse(other[0]["ok"])
+        self.assertEqual(other[0]["command"], "")
+
+    def test_history_never_contains_session_cookie(self):
+        self.assertTrue(session_store.save(self.folder, "sid=topsecret",
+                                           "TestAgent"))
+        self.assertEqual(session_store.load(self.folder)["cookie"],
+                         "sid=topsecret")
+        mode = (self.folder / session_store.FILE_NAME).stat().st_mode & 0o777
+        self.assertEqual(mode, 0o600)
+        sqlmap.append_history(self.folder, "fp1", "dbs", "",
+                              {"command": ["sqlmap.py", "--cookie",
+                                           "sid=topsecret", "--dbs"]})
+        report = PocReport(target="http://target/")
+        report.results.append(PocResult(plugin_id="poc.sqlmap",
+                                        plugin_name="sqlmap",
+                                        findings=[make_finding()]))
+        data = json.dumps(report.to_dict())
+        self.assertNotIn("topsecret", data)
+        self.assertNotIn("topsecret",
+                         (self.folder / sqlmap.HISTORY_FILE).read_text("utf-8"))
+
+
+class FakeSqlmapCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.fake = self.root / "fake_sqlmap.py"
+        self.fake.write_text(FAKE_SQLMAP, "utf-8")
+        self.outdir = self.root / "artifacts" / "sqlmap"
+
+    def env(self, mode, **extra):
+        values = {"XHG_SQLMAP": str(self.fake), "FAKE_SQLMAP_MODE": mode}
+        values.update(extra)
+        return mock.patch.dict(os.environ, values)
+
+
+class FollowUpRunTests(FakeSqlmapCase):
+    URL = "http://target/item?id=1"
+
+    def test_dbs_returns_lists_and_redacted_file(self):
+        with self.env("dbs"):
+            result = sqlmap.follow_up(self.URL, "dbs", cookie="sid=topsecret",
+                                      outdir=self.outdir)
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertEqual(result["lists"], ["app", "mysql"])
+        self.assertEqual(result["label"], "Daftar database")
+        self.assertEqual(result["rows"], [])
+        self.assertFalse(result["timed_out"])
+        self.assertFalse(result["cancelled"])
+        saved = (self.outdir / "follow-dbs.txt").read_text("utf-8")
+        self.assertIn("--cookie ***", saved)
+        self.assertNotIn("topsecret", saved)
+        self.assertEqual(result["file"], str(self.outdir / "follow-dbs.txt"))
+
+    def test_tables_and_columns_pickers(self):
+        with self.env("tables"):
+            tables = sqlmap.follow_up(self.URL, "tables", "app",
+                                      outdir=self.outdir)
+        self.assertEqual(tables["lists"], ["users", "posts"])
+        self.assertIn("app", tables["command"])
+        with self.env("columns"):
+            columns = sqlmap.follow_up(self.URL, "columns", "app.users",
+                                       outdir=self.outdir)
+        self.assertEqual(columns["lists"], ["id", "name"])
+        self.assertEqual(columns["command"][columns["command"].index("-D") + 1],
+                         "app")
+        self.assertEqual(columns["command"][columns["command"].index("-T") + 1],
+                         "users")
+
+    def test_dump_reads_new_csv_rows(self):
+        with self.env("dump"):
+            result = sqlmap.follow_up(self.URL, "dump",
+                                      "app.users:id,name", outdir=self.outdir)
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertEqual(result["lists"], [])
+        self.assertTrue(any("users.csv :: 1 | admin" in row
+                            for row in result["rows"]), result["rows"])
+        self.assertIn("-C", result["command"])
+
+    def test_query_falls_back_to_stdout_rows(self):
+        with self.env("query"):
+            result = sqlmap.follow_up(self.URL, "query", "SELECT id FROM users",
+                                      outdir=self.outdir)
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertEqual(result["lists"], [])
+        self.assertEqual(result["rows"],
+                         ["sqlmap :: id | name", "sqlmap :: 1 | admin"])
+
+    def test_failed_exit_code_is_reported(self):
+        with self.env("fail"):
+            result = sqlmap.follow_up(self.URL, "dbs", outdir=self.outdir)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "sqlmap keluar dengan kode 2")
+        self.assertFalse(result["cancelled"])
+
+    def test_timeout_kills_process(self):
+        started = time.monotonic()
+        with self.env("sleep"):
+            result = sqlmap.follow_up(self.URL, "dbs", outdir=self.outdir,
+                                      limit=1)
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["timed_out"])
+        self.assertEqual(result["error"], "timeout")
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_cancel_event_stops_running_process(self):
+        cancel = threading.Event()
+        timer = threading.Timer(0.3, cancel.set)
+        timer.start()
+        started = time.monotonic()
+        try:
+            with self.env("sleep"):
+                result = sqlmap.follow_up(self.URL, "dbs", outdir=self.outdir,
+                                          limit=20, cancel=cancel)
+        finally:
+            timer.cancel()
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["cancelled"])
+        self.assertFalse(result["timed_out"])
+        self.assertEqual(result["error"], "dibatalkan")
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_cancel_event_set_before_start_skips_command(self):
+        cancel = threading.Event()
+        cancel.set()
+        with self.env("dbs"):
+            result = sqlmap.follow_up(self.URL, "dbs", outdir=self.outdir,
+                                      cancel=cancel)
+        self.assertTrue(result["cancelled"])
+        self.assertEqual(result["error"], "dibatalkan")
+        self.assertFalse((self.outdir / "follow-dbs.txt").exists())
+
+    def test_missing_tool_and_bad_values(self):
+        with mock.patch.dict(os.environ, {
+                "XHG_SQLMAP": "/nonexistent/fake_sqlmap.py", "PATH": ""}):
+            missing = sqlmap.follow_up(self.URL, "dbs", outdir=self.outdir)
+        self.assertFalse(missing["ok"])
+        self.assertIn("tidak ditemukan", missing["error"])
+        with self.env("dbs"):
+            bad = sqlmap.follow_up(self.URL, "bogus", outdir=self.outdir)
+            empty = sqlmap.follow_up(self.URL, "query", "  ",
+                                     outdir=self.outdir)
+        self.assertFalse(bad["ok"])
+        self.assertIn("aksi tidak dikenal", bad["error"])
+        self.assertFalse(empty["ok"])
+        self.assertEqual(empty["error"], "SQL query kosong")
+
+
+class FollowableTests(unittest.TestCase):
+    def test_confirmed_and_follow_findings_are_followable(self):
+        self.assertTrue(sqlmap.is_followable(make_finding()))
+        self.assertTrue(sqlmap.is_followable(
+            make_finding("sqlmap extracted rows")))
+        self.assertTrue(sqlmap.is_followable(
+            make_finding("sqlmap follow-up: dumped rows (dump data)")))
+        self.assertTrue(sqlmap.is_followable(
+            make_finding("sqlmap follow-up: daftar database")))
+
+    def test_non_sqlmap_and_negative_titles_are_not_followable(self):
+        self.assertFalse(sqlmap.is_followable(
+            make_finding(plugin="poc.sqli")))
+        self.assertFalse(sqlmap.is_followable(None))
+        self.assertFalse(sqlmap.is_followable(
+            make_finding("sqlmap confirmed an injection",
+                         url="ftp://target/item")))
+        for title in ("sqlmap not found", "sqlmap found no injection on the "
+                      "crawled endpoints", "sqlmap run timed out",
+                      "sqlmap could not be started",
+                      "sqlmap follow-up: dibatalkan"):
+            self.assertFalse(sqlmap.is_followable(make_finding(title)), title)
+
+
+class FollowFindingTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.folder = Path(self.tmp.name) / "poc_out" / "target"
+        self.outdir = self.folder / "sqlmap"
+        self.outdir.mkdir(parents=True)
+        self.parent = make_finding(extra={
+            "sqlmap_url": "http://target/item?id=1",
+            "sqlmap_out": str(self.outdir)})
+        self.report = PocReport(target="http://target/")
+        self.report.results.append(PocResult(
+            plugin_id="poc.sqlmap", plugin_name="sqlmap (delegated)",
+            findings=[self.parent]))
+
+    def _result(self, **kw):
+        base = {"ok": True, "error": "", "output": "", "rows": [], "lists": [],
+                "file": str(self.outdir / "follow-dbs.txt"), "label":
+                "Daftar database", "value": "", "command": ["sqlmap.py"]}
+        base.update(kw)
+        return base
+
+    def test_rows_result_builds_critical_follow_up(self):
+        child = sqlmap.make_follow_finding(
+            self.parent, "dump", self._result(
+                rows=["users.csv :: 1 | admin"], label="Dump data",
+                value="app.users"))
+        self.assertIsNotNone(child)
+        self.assertEqual(child.severity, Severity.CRITICAL)
+        self.assertEqual(child.title,
+                         "sqlmap follow-up: dumped rows (dump data)")
+        self.assertEqual(child.status, Status.CONFIRMED)
+        self.assertEqual(child.plugin_id, "poc.sqlmap")
+        self.assertEqual(child.extra["follow_of"], self.parent.fingerprint())
+        self.assertEqual(child.extra["follow_of_title"], self.parent.title)
+        self.assertEqual(child.extra["follow_action"], "dump")
+        self.assertEqual(child.extra["follow_value"], "app.users")
+        self.assertIn("follow-up", child.tags)
+        self.assertTrue(any(art.endswith("sqlmap/follow-dbs.txt")
+                            for art in child.artifacts), child.artifacts)
+        self.assertIn("admin", child.evidence)
+
+    def test_lists_result_builds_high_follow_up(self):
+        child = sqlmap.make_follow_finding(
+            self.parent, "dbs", self._result(lists=["app", "mysql"]))
+        self.assertIsNotNone(child)
+        self.assertEqual(child.severity, Severity.HIGH)
+        self.assertEqual(child.title, "sqlmap follow-up: daftar database")
+        self.assertIn("mysql", child.evidence)
+
+    def test_empty_result_returns_none(self):
+        self.assertIsNone(sqlmap.make_follow_finding(
+            self.parent, "dbs", self._result(output="  ")))
+
+    def test_record_follow_adds_to_existing_sqlmap_result(self):
+        child = sqlmap.record_follow(self.report, self.parent, "dbs",
+                                     self._result(lists=["app"]))
+        self.assertIsNotNone(child)
+        self.assertEqual(len(self.report.results), 1)
+        self.assertEqual(len(self.report.results[0].findings), 2)
+        self.assertIsNone(sqlmap.record_follow(
+            self.report, self.parent, "dbs", self._result(output="")))
+        self.assertEqual(len(self.report.results[0].findings), 2)
+
+    def test_record_follow_creates_result_when_missing(self):
+        report = PocReport(target="http://target/")
+        child = sqlmap.record_follow(report, self.parent, "dbs",
+                                     self._result(lists=["app"]))
+        self.assertIsNotNone(child)
+        self.assertEqual([r.plugin_id for r in report.results], ["poc.sqlmap"])
+        self.assertEqual(report.results[0].findings, [child])
+
+
+class MainRunTests(FakeSqlmapCase):
+    def _context(self, cookie="sid=topsecret"):
+        logs = []
+        artifacts = self.root / "poc_out" / "target"
+        ctx = PocContext(
+            target="http://target/item?id=1", http=None,
+            config={"url": "http://target/item?id=1", "cookie": cookie,
+                    "headers": {"User-Agent": "TestAgent"},
+                    "artifacts_dir": str(artifacts)},
+            artifacts_dir=artifacts, on_log=logs.append,
+            plugin_id="poc.sqlmap")
+        return ctx, logs, artifacts
+
+    def test_confirmed_run_redacts_cookie_and_records_targets(self):
+        ctx, logs, artifacts = self._context()
+        with self.env("injectable"):
+            sqlmap.SqlmapRun().run(ctx)
+        findings = ctx.findings()
+        self.assertEqual(len(findings), 1)
+        found = findings[0]
+        self.assertEqual(found.title, "sqlmap confirmed an injection")
+        self.assertEqual(found.status, Status.CONFIRMED)
+        self.assertTrue(sqlmap.is_followable(found))
+        self.assertIn("sqlmap_tested", found.extra)
+        self.assertIn("http://target/item?id=1 [injectable]",
+                      found.extra["sqlmap_tested"])
+        targets = artifacts / "sqlmap" / "targets.txt"
+        self.assertTrue(targets.is_file())
+        self.assertIn("injectable", targets.read_text("utf-8"))
+        self.assertEqual(found.extra["sqlmap_tested_file"],
+                         "target/sqlmap/targets.txt")
+        self.assertIn("target/sqlmap/targets.txt", found.artifacts)
+        saved = (artifacts / "sqlmap" / "sqlmap.txt").read_text("utf-8")
+        self.assertIn("--cookie ***", saved)
+        self.assertNotIn("topsecret", saved)
+        self.assertIn("--user-agent TestAgent", saved)
+
+    def test_clean_run_is_not_followable(self):
+        ctx, _logs, artifacts = self._context()
+        with self.env("clean"):
+            sqlmap.SqlmapRun().run(ctx)
+        findings = ctx.findings()
+        self.assertEqual(len(findings), 1)
+        self.assertFalse(sqlmap.is_followable(findings[0]))
+        self.assertIn("tested", findings[0].tags)
+        self.assertIn("clean", (artifacts / "sqlmap" / "targets.txt")
+                      .read_text("utf-8"))
+
+    def test_missing_tool_emits_not_followable(self):
+        ctx, _logs, _artifacts = self._context()
+        with mock.patch.dict(os.environ, {
+                "XHG_SQLMAP": "/nonexistent/fake_sqlmap.py", "PATH": ""}):
+            sqlmap.SqlmapRun().run(ctx)
+        findings = ctx.findings()
+        self.assertEqual(findings[0].title, "sqlmap not found")
+        self.assertFalse(sqlmap.is_followable(findings[0]))
+
+
+class ReportSyncTests(unittest.TestCase):
+    URL = "http://target/item?id=1"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.folder = Path(self.tmp.name) / "poc_out" / "target"
+        self.outdir = self.folder / "sqlmap"
+        self.outdir.mkdir(parents=True)
+        self.parent = make_finding(extra={
+            "sqlmap_url": self.URL, "sqlmap_out": str(self.outdir)})
+        self.report = PocReport(target="http://target/",
+                                artifacts_dir=str(self.folder))
+        self.report.results.append(PocResult(
+            plugin_id="poc.sqlmap", plugin_name="sqlmap (delegated)",
+            findings=[self.parent]))
+
+    def _result(self, **kw):
+        base = {"ok": True, "error": "", "output": "", "rows": [],
+                "lists": ["app", "mysql"],
+                "file": str(self.outdir / "follow-dbs.txt"),
+                "label": "Daftar database", "value": "",
+                "command": ["sqlmap.py", "--cookie", "sid=topsecret"]}
+        base.update(kw)
+        return base
+
+    def test_always_writes_json_markdown_index(self):
+        report_writer.sync_reports(self.report, self.folder)
+        for name in ("poc-report.json", "poc-report.md", "index.md"):
+            self.assertTrue((self.folder / name).is_file(), name)
+        for name in ("poc-report.html", "poc-report.sarif"):
+            self.assertFalse((self.folder / name).exists(), name)
+
+    def test_exports_flag_writes_html_and_sarif(self):
+        report_writer.sync_reports(self.report, self.folder, exports=True)
+        self.assertTrue((self.folder / "poc-report.html").is_file())
+        self.assertTrue((self.folder / "poc-report.sarif").is_file())
+
+    def test_follow_up_is_synced_grouped_and_marked(self):
+        child = sqlmap.record_follow(self.report, self.parent, "dbs",
+                                     self._result())
+        self.assertIsNotNone(child)
+        order = self.report.sorted_findings()
+        self.assertEqual(order[0], self.parent)
+        self.assertEqual(order[1], child)
+        report_writer.sync_reports(self.report, self.folder, exports=True)
+
+        data = json.loads((self.folder / "poc-report.json")
+                          .read_text("utf-8"))
+        self.assertNotIn("topsecret",
+                         (self.folder / "poc-report.json").read_text("utf-8"))
+        saved = report_writer.report_from_dict(data)
+        self.assertEqual(len(saved.findings), 2)
+        saved_child = [f for f in saved.findings
+                       if f.extra.get("follow_of")][0]
+        self.assertEqual(saved_child.extra["follow_of"],
+                         self.parent.fingerprint())
+        self.assertEqual(saved_child.extra["follow_of_title"],
+                         self.parent.title)
+        self.assertEqual(saved_child.extra["follow_action"], "dbs")
+        self.assertTrue(saved_child.artifacts)
+        self.assertEqual(saved.findings[0].extra.get("sqlmap_url"), self.URL)
+
+        markdown = (self.folder / "poc-report.md").read_text("utf-8")
+        self.assertIn("## [CONFIRMED] [follow-up] sqlmap follow-up: "
+                      "daftar database", markdown)
+        self.assertIn("Follow-up dari: sqlmap confirmed an injection",
+                      markdown)
+        self.assertLess(markdown.index("sqlmap confirmed an injection"),
+                        markdown.index("[follow-up] sqlmap follow-up"))
+
+        html = (self.folder / "poc-report.html").read_text("utf-8")
+        self.assertIn('class="followup"', html)
+        self.assertIn("<b>Follow-up dari</b>", html)
+
+        sarif = json.loads((self.folder / "poc-report.sarif")
+                           .read_text("utf-8"))
+        props = sarif["runs"][0]["results"][1]["properties"]
+        self.assertTrue(props["followUp"])
+        self.assertEqual(props["followUpOf"], self.parent.fingerprint())
+        self.assertEqual(props["followUpOfTitle"], self.parent.title)
+        self.assertEqual(props["followAction"], "dbs")
+        self.assertNotIn("followUp", sarif["runs"][0]["results"][0]
+                         ["properties"])
+
+        index = (self.folder / "index.md").read_text("utf-8")
+        self.assertIn("Follow-up dari", index)
+
+    def test_existing_exports_are_refreshed_without_flag(self):
+        report_writer.sync_reports(self.report, self.folder, exports=True)
+        child = sqlmap.record_follow(
+            self.report, self.parent, "tables",
+            self._result(lists=["users"], label="Daftar tabel"))
+        report_writer.sync_reports(self.report, self.folder, exports=False)
+        html = (self.folder / "poc-report.html").read_text("utf-8")
+        self.assertIn(child.title, html)
+        sarif = json.loads((self.folder / "poc-report.sarif")
+                           .read_text("utf-8"))
+        self.assertEqual(len(sarif["runs"][0]["results"]), 2)
+        markdown = (self.folder / "poc-report.md").read_text("utf-8")
+        self.assertIn(child.title, markdown)
+
+    def test_exports_helpers_match_sync_output(self):
+        sqlmap.record_follow(self.report, self.parent, "dbs", self._result())
+        report_writer.sync_reports(self.report, self.folder, exports=True)
+        self.assertEqual(export_poc_html(self.report),
+                         (self.folder / "poc-report.html").read_text("utf-8"))
+        self.assertEqual(export_poc_sarif(self.report),
+                         (self.folder / "poc-report.sarif")
+                         .read_text("utf-8"))
+
+    def test_load_json_round_trip(self):
+        sqlmap.record_follow(self.report, self.parent, "dbs", self._result())
+        report_writer.sync_reports(self.report, self.folder)
+        loaded = report_writer.load_json(self.folder / "poc-report.json")
+        self.assertEqual(loaded.target, "http://target/")
+        self.assertEqual(len(loaded.findings), 2)
+        child = loaded.sorted_findings()[1]
+        self.assertTrue(child.title.startswith("sqlmap follow-up:"))
+
+
+if __name__ == "__main__":
+    unittest.main()

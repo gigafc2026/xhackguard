@@ -297,7 +297,9 @@ def _stream(log, command: list, limit: int, want_code: bool = False,
         finally:
             box.put(None)
 
-    threading.Thread(target=reader, name="sqlmap-reader", daemon=True).start()
+    reader_thread = threading.Thread(target=reader, name="sqlmap-reader",
+                                     daemon=True)
+    reader_thread.start()
     deadline = time.monotonic() + limit
     started = False
     shown = 0
@@ -341,6 +343,12 @@ def _stream(log, command: list, limit: int, want_code: bool = False,
         process.wait(timeout=5)
     except Exception:
         pass
+    reader_thread.join(timeout=1.0)
+    if not reader_thread.is_alive():
+        try:
+            process.stdout.close()
+        except Exception:
+            pass
     if cancelled:
         log("sqlmap: dibatalkan, proses dihentikan")
     elif timed_out:
