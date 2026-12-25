@@ -112,7 +112,6 @@ class PocExt:
         self.var_shell_url = tk.StringVar()
         ttk.Entry(shellrow, textvariable=self.var_shell_url, width=26).pack(
             side="left", padx=(2, 0))
-        self._place_row(shellrow, pinrow)
 
         sqlmaprow = self._row(self)
         ttk.Label(sqlmaprow, text="Path sqlmap").pack(side="left")
@@ -121,9 +120,12 @@ class PocExt:
             side="left", padx=(2, 4))
         ttk.Button(sqlmaprow, text="Browse", width=8,
                    command=self.pick_sqlmap).pack(side="left")
-        self._place_row(sqlmaprow, shellrow)
 
+        # Semua baris ekstensi harus berada sebelum panel yang melebar,
+        # kalau tidak baris terakhir akan terpotong di bawah panel.
         self._place_pin_row(pinrow)
+        self._place_row(shellrow, pinrow)
+        self._place_row(sqlmaprow, shellrow)
         self._dbg("BUILD done")
 
     def pick_sqlmap(self):
