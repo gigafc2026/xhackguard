@@ -14,6 +14,8 @@ import json
 from pathlib import Path
 from typing import Iterable, List, Sequence, Set
 
+from .poc_api import finding_fingerprints
+
 VERSION = 1
 KEY = "fingerprints"
 ITEMS = "items"
@@ -97,20 +99,22 @@ def save(path: str | Path, prints: Iterable[str], target: str = "",
     Path(path).write_text(text, encoding="utf-8")
 
 
-def new_only(findings: Sequence, known: Set[str]) -> List:
-    """Findings whose fingerprint is not in the baseline."""
-    return [f for f in findings if f.fingerprint() not in known]
+def new_only(findings: Sequence, known: Set[str]) -> List[object]:
+    """Findings whose fingerprints are not in the baseline."""
+    return [f for f in findings if not (finding_fingerprints(f) & known)]
 
 
 def merge(known: Set[str], findings: Iterable) -> Set[str]:
     """Baseline plus the fingerprints of these findings."""
     out = set(known)
     for finding in findings:
-        out.add(finding.fingerprint())
+        out.update(finding_fingerprints(finding))
     return out
 
 
 def stale(known: Set[str], findings: Iterable) -> Set[str]:
     """Baseline entries no longer produced by the target."""
-    live = {f.fingerprint() for f in findings}
+    live = set()
+    for finding in findings:
+        live.update(finding_fingerprints(finding))
     return known - live

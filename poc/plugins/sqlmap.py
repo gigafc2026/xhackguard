@@ -48,7 +48,8 @@ import time
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
-from core.poc_api import PocContext, PocPlugin, Status
+from core.poc_api import (MAX_EVIDENCE, PocContext, PocFinding, PocPlugin,
+                          Status, finding_fingerprints)
 from core.plugin_api import Severity
 from core.poc_util import PARAM_HINTS
 
@@ -366,6 +367,162 @@ def rank_targets(endpoints, own="", findings=None, chosen_endpoints="",
     cap = max(0, int(limit))
     return [{"url": url, "params": selected}
             for _score, _index, url, selected in ranked[:cap]]
+
+
+def _vulnerable_params(output: str, given=None) -> list:
+    """Parameter names sqlmap reported as vulnerable, else the chosen ones."""
+    found = []
+    text = output or ""
+    for pattern in (r"Parameter:\s*([A-Za-z0-9_.\-\[\]]+)\s*\(",
+                    r"parameter\s+'([^']+)'\s+is vulnerable"):
+        for name in re.findall(pattern, text, flags=re.I):
+            name = str(name).strip()
+            if name and name not in found:
+                found.append(name)
+    if found:
+        return found
+    return [str(name) for name in (given or []) if str(name)]
+
+
+# --------------------------------------------------------------------------- #
+# Merge duplicate SQLi findings
+# --------------------------------------------------------------------------- #
+SQLI_MERGE_PLUGINS = SQLI_HINT_PLUGINS + ("poc.sqlmap",)
+
+
+def sqli_merge_key(finding):
+    """(url base, lowercase param) when two SQLi findings describe one input."""
+    if finding is None:
+        return None
+    extra = getattr(finding, "extra", None)
+    if isinstance(extra, dict) and extra.get("follow_of"):
+        return None
+    plugin = str(getattr(finding, "plugin_id", "") or "")
+    if plugin not in SQLI_MERGE_PLUGINS:
+        return None
+    param = str(getattr(finding, "param", "") or "").strip()
+    url = str(getattr(finding, "url", "") or "")
+    if not param or not url.startswith(("http://", "https://")):
+        return None
+    if plugin == "poc.sqlmap":
+        title = str(getattr(finding, "title", "") or "").lower()
+        if any(part in title for part in NOT_FOLLOWABLE):
+            return None
+        if not any(part in title for part in ("confirmed", "extracted")):
+            return None
+    return (_url_base(url), param.lower())
+
+
+def _merge_score(finding) -> tuple:
+    try:
+        status = finding.status.rank
+    except Exception:
+        status = 0
+    try:
+        severity = finding.severity.rank
+    except Exception:
+        severity = 0
+    plugin = str(getattr(finding, "plugin_id", "") or "")
+    return (status, 1 if plugin == "poc.sqlmap" else 0, severity)
+
+
+def _merge_finding(primary, other) -> None:
+    """Fold one SQLi finding into the primary finding of the same input."""
+    p_extra = primary.extra if isinstance(primary.extra, dict) else {}
+    o_extra = other.extra if isinstance(other.extra, dict) else {}
+    out_extra = dict(o_extra)
+    out_extra.update(p_extra)
+    other_plugin = str(getattr(other, "plugin_id", "") or "")
+    sources = [str(item) for item in (p_extra.get("merged_from") or [])
+               if item]
+    if other_plugin and other_plugin != primary.plugin_id \
+            and other_plugin not in sources:
+        sources.append(other_plugin)
+    for item in o_extra.get("merged_from") or []:
+        if item and str(item) not in sources:
+            sources.append(str(item))
+    if sources:
+        out_extra["merged_from"] = sources
+    prints = [str(item) for item in (p_extra.get("merged_fingerprints") or [])
+              if item]
+    try:
+        old_prints = list(finding_fingerprints(other))
+    except Exception:
+        old_prints = []
+    key = primary.fingerprint()
+    for item in old_prints + list(o_extra.get("merged_fingerprints") or []):
+        text = str(item or "")
+        if text and text != key and text not in prints:
+            prints.append(text)
+    if prints:
+        out_extra["merged_fingerprints"] = prints
+    primary.extra = out_extra
+
+    p_ev = (primary.evidence or "").strip()
+    o_ev = (other.evidence or "").strip()
+    if o_ev and o_ev not in p_ev:
+        label = other_plugin or "other module"
+        if p_ev:
+            primary.evidence = (p_ev + "\n\n=== also reported by " + label
+                                + " ===\n" + o_ev)[:MAX_EVIDENCE]
+        else:
+            primary.evidence = o_ev[:MAX_EVIDENCE]
+    primary.artifacts = list(dict.fromkeys(
+        list(primary.artifacts or []) + list(other.artifacts or [])))
+    primary.tags = list(dict.fromkeys(
+        list(primary.tags or []) + list(other.tags or [])))
+    if other_plugin != "poc.sqlmap":
+        for field in ("curl", "request", "response"):
+            value = getattr(other, field, "") or ""
+            if value:
+                setattr(primary, field, value)
+    try:
+        if other.severity.rank > primary.severity.rank:
+            primary.severity = other.severity
+    except Exception:
+        pass
+    for field in ("impact", "remediation"):
+        if not (getattr(primary, field, "") or "") \
+                and getattr(other, field, ""):
+            setattr(primary, field, getattr(other, field, ""))
+    label = other_plugin or "other module"
+    note = ("Merged with " + label + " finding for the same URL and "
+            "parameter (" + str(getattr(other, "title", "") or "") + ").")
+    if note not in (primary.description or ""):
+        primary.description = ((primary.description or "").rstrip()
+                               + (" " if primary.description else "")
+                               + note).strip()
+
+
+def merge_sqli_findings(report) -> int:
+    """Merge sqli_* and sqlmap findings that share a URL base and parameter.
+
+    The strongest finding is kept (confirmed sqlmap first), enriched with the
+    evidence, artifacts, tags and fingerprints of the others. Removed findings
+    disappear from their plugin result; returns the number removed.
+    """
+    groups = {}
+    for result in getattr(report, "results", []) or []:
+        for finding in list(getattr(result, "findings", []) or []):
+            key = sqli_merge_key(finding)
+            if key:
+                groups.setdefault(key, []).append((result, finding))
+    removed = 0
+    for group in groups.values():
+        if len(group) < 2:
+            continue
+        _best_result, best = max(
+            group, key=lambda pair: _merge_score(pair[1]))
+        for result, finding in group:
+            if finding is best:
+                continue
+            _merge_finding(best, finding)
+            try:
+                result.findings.remove(finding)
+            except ValueError:
+                pass
+            removed += 1
+    return removed
 
 
 def _base_args(url: str, outdir: Path, cookie: str = "",
@@ -887,20 +1044,67 @@ def make_follow_finding(finding, action: str, result: dict):
         tags=["sqli", "sqlmap", "follow-up"], **common)
 
 
-def add_follow_finding(report, new_finding) -> None:
-    """Attach a follow-up finding, replacing an earlier one with the same key.
+def _follow_key(finding):
+    """Identifies one follow-up step independent of the result title."""
+    extra = getattr(finding, "extra", None)
+    if not isinstance(extra, dict) or not extra.get("follow_of"):
+        return None
+    return (str(extra.get("follow_of") or ""),
+            str(extra.get("follow_action") or ""),
+            str(extra.get("follow_value") or ""),
+            str(getattr(finding, "url", "") or ""),
+            str(getattr(finding, "param", "") or "").lower())
 
-    A rerun with the same action and target value has the same fingerprint,
-    so it replaces the old finding in place instead of adding a duplicate.
+
+def _carry_fingerprints(new_finding, old_finding) -> None:
+    extra = new_finding.extra if isinstance(new_finding.extra, dict) else {}
+    prints = [str(item) for item in (extra.get("merged_fingerprints") or [])
+              if item]
+    try:
+        old_prints = list(finding_fingerprints(old_finding))
+    except Exception:
+        old_prints = []
+    key = new_finding.fingerprint()
+    for item in old_prints:
+        if item and item != key and item not in prints:
+            prints.append(item)
+    if prints:
+        extra["merged_fingerprints"] = prints
+        new_finding.extra = extra
+
+
+def add_follow_finding(report, new_finding) -> None:
+    """Attach a follow-up finding, replacing earlier entries for the same step.
+
+    A rerun with the same action and target value replaces the old finding in
+    place instead of adding a duplicate, even when the result shape changed
+    the title (rows vs lists vs plain output) or the old entry used the
+    earlier title-based fingerprint.
     """
     from core.poc_api import PocResult
 
     key = new_finding.fingerprint()
+    new_step = _follow_key(new_finding)
+    target = None
+    replaced = False
     for result in report.results:
-        for index, finding in enumerate(result.findings):
-            if finding.fingerprint() == key:
-                result.findings[index] = new_finding
-                return
+        kept = []
+        for finding in result.findings:
+            same = finding.fingerprint() == key
+            if not same and new_step is not None:
+                same = _follow_key(finding) == new_step
+            if same:
+                if not replaced:
+                    _carry_fingerprints(new_finding, finding)
+                    kept.append(new_finding)
+                    replaced = True
+                    if target is None:
+                        target = result
+                continue
+            kept.append(finding)
+        result.findings = kept
+    if replaced:
+        return
     target = None
     for item in report.results:
         if item.plugin_id == "poc.sqlmap":
@@ -1128,6 +1332,10 @@ class SqlmapRun(PocPlugin):
                     if "Payload:" in line][:6]
         rows = _rows_from(outdir, before)
         body = "\n".join(rows[:120])
+        vulnerable = _vulnerable_params(output, params)
+        param = vulnerable[0] if len(vulnerable) == 1 else ""
+        if not param and params and len(params) == 1:
+            param = str(params[0])
 
         ctx.log("sqlmap: injeksi ditemukan di " + url)
         follow_hint = (" Select this finding and use Tindak lanjut sqlmap "
@@ -1138,7 +1346,8 @@ class SqlmapRun(PocPlugin):
             ctx.emit(
                 title="sqlmap extracted rows",
                 severity=Severity.CRITICAL, status=Status.CONFIRMED,
-                confidence="high", category="poc.sqli", url=url, method="GET",
+                confidence="high", category="poc.sqli", url=url,
+                param=param, method="GET",
                 evidence="\n".join(payloads) + "\n\n=== rows ===\n" + body,
                 description="sqlmap confirmed the injection and dumped rows "
                             "through it." + follow_hint,
@@ -1151,7 +1360,7 @@ class SqlmapRun(PocPlugin):
         ctx.emit(
             title="sqlmap confirmed an injection",
             severity=Severity.HIGH, status=Status.CONFIRMED, confidence="high",
-            category="poc.sqli", url=url, method="GET",
+            category="poc.sqli", url=url, param=param, method="GET",
             evidence="\n".join(payloads) or output[-2000:],
             description="sqlmap reported the parameter vulnerable; no dump was "
                         "requested for this run." + follow_hint,

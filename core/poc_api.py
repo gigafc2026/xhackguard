@@ -78,12 +78,24 @@ class PocFinding:
     extra: Dict[str, str] = dataclasses.field(default_factory=dict)
 
     def fingerprint(self) -> str:
-        base = f"{self.plugin_id}|{self.title}|{self.url}|{self.param}"
         extra = self.extra if isinstance(self.extra, dict) else {}
         if extra.get("follow_of"):
-            base += (f"|follow|{extra.get('follow_action') or ''}"
-                     f"|{extra.get('follow_value') or ''}")
+            base = (f"{self.plugin_id}|follow|{self.url}|{self.param}"
+                    f"|{extra.get('follow_of') or ''}"
+                    f"|{extra.get('follow_action') or ''}"
+                    f"|{extra.get('follow_value') or ''}")
+        else:
+            base = f"{self.plugin_id}|{self.title}|{self.url}|{self.param}"
         return hashlib.sha1(base.encode()).hexdigest()[:16]
+
+    def fingerprints(self) -> set:
+        """Every fingerprint this finding answers for, including merged ones."""
+        out = {self.fingerprint()}
+        extra = self.extra if isinstance(self.extra, dict) else {}
+        merged = extra.get("merged_fingerprints")
+        if isinstance(merged, (list, tuple, set)):
+            out.update(str(item) for item in merged if item)
+        return out
 
     def location(self) -> str:
         return f"{self.method} {self.url}" + (f" [{self.param}]" if self.param else "")
@@ -93,6 +105,20 @@ class PocFinding:
         d["severity"] = self.severity.value
         d["status"] = self.status.value
         return d
+
+
+def finding_fingerprints(finding) -> set:
+    """Fingerprints that identify a finding, including merged aliases."""
+    method = getattr(finding, "fingerprints", None)
+    if callable(method):
+        return set(method())
+    out = {finding.fingerprint()}
+    extra = getattr(finding, "extra", None)
+    if isinstance(extra, dict):
+        merged = extra.get("merged_fingerprints")
+        if isinstance(merged, (list, tuple, set)):
+            out.update(str(item) for item in merged if item)
+    return out
 
 
 class PocContext:

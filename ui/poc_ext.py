@@ -128,6 +128,9 @@ class PocExt:
         self.var_coverage = tk.BooleanVar(value=True)
         ttk.Checkbutton(pinrow, text="Daftar cakupan",
                         variable=self.var_coverage).pack(side="left")
+        self.var_redact = tk.BooleanVar(value=False)
+        ttk.Checkbutton(pinrow, text="Samarkan data sensitif",
+                        variable=self.var_redact).pack(side="left", padx=(14, 0))
 
         shellrow = self._row(self)
         ttk.Label(shellrow, text="Dir shell").pack(side="left")
@@ -480,6 +483,15 @@ class PocExt:
         os.environ["XHG_SQLMAP_PARAMS"] = params
         return endpoints, params
 
+    def _report_env(self):
+        """Baca centang samarkan data sensitif ke environment laporan."""
+        try:
+            enabled = bool(self.var_redact.get())
+        except Exception:
+            enabled = False
+        os.environ["XHG_REPORT_REDACT"] = "1" if enabled else ""
+        return enabled
+
     def _save_session(self, options) -> None:
         try:
             folder = (getattr(options, "artifacts_dir", None)
@@ -511,6 +523,7 @@ class PocExt:
             os.environ["XHG_SQLMAP_TIMEOUT"] = self._shell_env[3]
             self._sqlmap_tuning()
             self._sqlmap_target_env()
+            self._report_env()
         except Exception as exc:
             self._dbg("START env " + repr(exc))
         self._call_original("start")
@@ -531,6 +544,7 @@ class PocExt:
             os.environ["XHG_SQLMAP_TIMEOUT"] = shell_env[3]
             self._sqlmap_tuning()
             self._sqlmap_target_env()
+            self._report_env()
 
             pin = self.var_pin.get().strip()
             if pin and not pin.isdigit():
@@ -588,7 +602,9 @@ class PocExt:
 
     def _on_done_ext(self, report):
         self._dbg("DONE")
+        self._report_env()
         self._apply_retest(report)
+        self._sync_tree_findings(report)
         self._call_original("_on_done", report)
         self._save_retest_snapshot(report)
         folder = getattr(self, "artifacts_dir", None)
@@ -601,6 +617,25 @@ class PocExt:
         coverage = getattr(self, "var_coverage", None)
         if coverage is not None and coverage.get():
             self._show_coverage()
+
+    def _sync_tree_findings(self, report):
+        """Rebuild finding rows from the final report after SQLi merges."""
+        tree = getattr(self, "tree", None)
+        if tree is None:
+            return
+        try:
+            tree.delete(*tree.get_children())
+        except Exception as exc:
+            self._dbg("SYNC tree " + repr(exc))
+            return
+        items = getattr(self, "_items", None)
+        if isinstance(items, dict):
+            items.clear()
+        for finding in getattr(report, "findings", []) or []:
+            try:
+                self._add_finding(finding)
+            except Exception as exc:
+                self._dbg("SYNC finding " + repr(exc))
 
     def _apply_retest(self, report, show_missing=True) -> None:
         from core import baseline
@@ -633,9 +668,13 @@ class PocExt:
         if not folder:
             return
         try:
+            from core.poc_api import finding_fingerprints
             folder.mkdir(parents=True, exist_ok=True)
-            details = {finding.fingerprint(): baseline.item_from_finding(finding)
-                       for finding in report.findings}
+            details = {}
+            for finding in report.findings:
+                item = baseline.item_from_finding(finding)
+                for fp in finding_fingerprints(finding):
+                    details[fp] = dict(item, fingerprint=fp)
             baseline.save(Path(folder) / "poc-retest.json", set(details),
                           report.target, details=details)
         except Exception as exc:
@@ -801,6 +840,7 @@ class PocExt:
             os.environ["XHG_SQLMAP"] = self.var_sqlmap.get().strip()
             os.environ["XHG_SQLMAP_TIMEOUT"] = self.var_sqlmap_timeout.get().strip()
             self._sqlmap_tuning()
+            self._report_env()
         except Exception as exc:
             self._dbg("FOLLOW env " + repr(exc))
         extra = getattr(finding, "extra", None) or {}
@@ -1060,6 +1100,7 @@ class PocExt:
         self._start_follow(finding, "dump", value)
 
     def _record_follow_finding(self, finding, action, label, result):
+        self._report_env()
         try:
             from poc import report as report_writer
         except Exception as exc:

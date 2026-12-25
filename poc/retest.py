@@ -12,7 +12,7 @@ resolved entry still renders a readable title and location.
 from __future__ import annotations
 
 from core.poc_api import (PocFinding, RETEST_EXISTING, RETEST_NEW,
-                          RETEST_RESOLVED, Status)
+                          RETEST_RESOLVED, Status, finding_fingerprints)
 from core.plugin_api import Severity
 
 
@@ -63,9 +63,9 @@ def apply(report, known, details: dict | None = None, modules=None):
     completed = ran_modules(report) if modules is None else set(modules)
     living = set()
     for finding in report.findings:
-        fingerprint = finding.fingerprint()
-        living.add(fingerprint)
-        finding.retest = (RETEST_EXISTING if fingerprint in known
+        prints = finding_fingerprints(finding)
+        living.update(prints)
+        finding.retest = (RETEST_EXISTING if prints & known
                           else RETEST_NEW)
     resolved = []
     for fingerprint in sorted(known - living):

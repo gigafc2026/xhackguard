@@ -20,7 +20,8 @@ if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
 from core.poc_api import (PocContext, PocFinding, PocPlugin,  # noqa: E402
-                          PocReport, PocResult, Status)
+                          PocReport, PocResult, Status,
+                          finding_fingerprints)
 from core.plugin_api import Severity  # noqa: E402
 from core.poc_util import Endpoint  # noqa: E402
 from poc import report as report_writer  # noqa: E402
@@ -617,6 +618,47 @@ class FollowFindingTests(unittest.TestCase):
         self.assertEqual(len(self.report.results[0].findings), 4)
         self.assertIs(self.report.results[0].findings[3], columns)
 
+    def test_rerun_replaces_old_entry_when_result_shape_changes(self):
+        first = sqlmap.record_follow(
+            self.report, self.parent, "dump",
+            self._result(output="dump started", label="Dump data",
+                         value="app.users"))
+        second = sqlmap.record_follow(
+            self.report, self.parent, "dump",
+            self._result(rows=["users.csv :: 1 | admin"], label="Dump data",
+                         value="app.users"))
+        self.assertEqual(first.fingerprint(), second.fingerprint())
+        self.assertNotEqual(first.title, second.title)
+        findings = self.report.results[0].findings
+        self.assertEqual(len(findings), 2)
+        self.assertIs(findings[1], second)
+        self.assertIn("admin", findings[1].evidence)
+
+    def test_rerun_replaces_legacy_title_based_entry(self):
+        class LegacyFinding(PocFinding):
+            def fingerprint(self):
+                return "legacy0000000000"
+
+        old = LegacyFinding(
+            title="sqlmap follow-up: dump data",
+            url=self.parent.url, param="id", plugin_id="poc.sqlmap",
+            severity=Severity.HIGH, status=Status.CONFIRMED,
+            evidence="old", extra={
+                "follow_of": self.parent.fingerprint(),
+                "follow_action": "dump", "follow_value": "app.users",
+                "sqlmap_url": self.parent.url})
+        self.report.results[0].findings.append(old)
+        new = sqlmap.record_follow(
+            self.report, self.parent, "dump",
+            self._result(rows=["users.csv :: 1 | admin"], label="Dump data",
+                         value="app.users"))
+        findings = self.report.results[0].findings
+        self.assertEqual(len(findings), 2)
+        self.assertNotIn(old, findings)
+        self.assertIs(findings[1], new)
+        self.assertIn("legacy0000000000", new.extra["merged_fingerprints"])
+        self.assertIn("legacy0000000000", finding_fingerprints(new))
+
 
 class MainRunTests(FakeSqlmapCase):
     def _context(self, cookie="sid=topsecret"):
@@ -674,6 +716,12 @@ class MainRunTests(FakeSqlmapCase):
         findings = ctx.findings()
         self.assertEqual(findings[0].title, "sqlmap not found")
         self.assertFalse(sqlmap.is_followable(findings[0]))
+
+    def test_confirmed_run_records_vulnerable_param(self):
+        ctx, _logs, _artifacts = self._context()
+        with self.env("injectable"):
+            sqlmap.SqlmapRun().run(ctx)
+        self.assertEqual(ctx.findings()[0].param, "id")
 
 
 class ReportSyncTests(unittest.TestCase):
@@ -796,6 +844,138 @@ class ReportSyncTests(unittest.TestCase):
         self.assertEqual(len(loaded.findings), 2)
         child = loaded.sorted_findings()[1]
         self.assertTrue(child.title.startswith("sqlmap follow-up:"))
+
+
+class ReportRedactTests(unittest.TestCase):
+    EMAIL = "admin@example.com"
+    BCRYPT = "$2b$12$abcdefghijklmnopqrstuvwx"
+    MD5 = "5d41402abc4b2a76b9719d911017c592"
+    CARD = "4111 1111 1111 1111"
+    JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcdef123456"
+    SECRET = "hunter2"
+    SENSITIVE = (EMAIL, "$2b$12$", MD5, "4111", "eyJ", SECRET)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.folder = Path(self.tmp.name) / "poc_out" / "target"
+        self.folder.mkdir(parents=True)
+        evidence = (f"users.csv :: 1 | admin | {self.EMAIL} | {self.BCRYPT} | "
+                    f"{self.CARD} | {self.MD5}\npassword={self.SECRET}")
+        self.finding = PocFinding(
+            title="sqlmap follow-up: dumped rows (dump data)",
+            url=f"http://target/item?id=1&email={self.EMAIL}",
+            param="id", plugin_id="poc.sqlmap",
+            severity=Severity.CRITICAL, status=Status.CONFIRMED,
+            evidence=evidence,
+            description=f"Data for {self.EMAIL} was dumped.",
+            impact=f"Email {self.EMAIL} is readable.",
+            remediation=f"Rotate the hash {self.BCRYPT}.",
+            curl=("curl 'http://target/item?id=1' -H 'Authorization: Bearer "
+                  + self.JWT + "'"),
+            request=f"GET /item?id=1 HTTP/1.1\nCookie: sid={self.SECRET}",
+            response=f"HTTP/1.1 200 OK\n\n{self.EMAIL}",
+            tags=["sqli", "sqlmap"],
+            extra={"follow_of": "parent1234567890",
+                   "follow_action": "dump", "follow_value": "app.users",
+                   "follow_of_title": f"Dump for {self.EMAIL}",
+                   "sqlmap_url":
+                       f"http://target/item?id=1&email={self.EMAIL}"})
+        self.report = PocReport(target="http://target/",
+                                artifacts_dir=str(self.folder))
+        self.report.results.append(PocResult(
+            plugin_id="poc.sqlmap", plugin_name="sqlmap",
+            findings=[self.finding]))
+
+    def _assert_masked(self, text, label):
+        for value in self.SENSITIVE:
+            self.assertNotIn(value, text, label + " leaked " + value)
+        self.assertIn("***", text, label + " has no mask")
+
+    def test_redact_text_masks_sensitive_values(self):
+        text = (f"{self.EMAIL} {self.BCRYPT} {self.CARD} {self.MD5} "
+                f"Authorization: Bearer {self.JWT} password={self.SECRET} "
+                "$argon2id$v=19$m=65536$abc$def {SSHA}YWJjZA==")
+        out = report_writer.redact_text(text, True)
+        self._assert_masked(out, "text")
+        self.assertNotIn("argon2id", out)
+        self.assertNotIn("SSHA", out)
+        self.assertEqual(
+            report_writer.redact_text("hello | admin | 1", True),
+            "hello | admin | 1")
+        self.assertEqual(report_writer.redact_text(self.EMAIL, False),
+                         self.EMAIL)
+
+    def test_redact_env_switch(self):
+        with mock.patch.dict(os.environ, {"XHG_REPORT_REDACT": "1"}):
+            self.assertTrue(report_writer.redact_enabled())
+            self._assert_masked(report_writer.redact_text(self.EMAIL),
+                                "env on")
+        for value in ("0", "", "false", "no"):
+            with mock.patch.dict(os.environ, {"XHG_REPORT_REDACT": value}):
+                self.assertFalse(report_writer.redact_enabled())
+                self.assertEqual(report_writer.redact_text(self.EMAIL),
+                                 self.EMAIL)
+
+    def test_sync_reports_masks_shared_formats_and_keeps_json_raw(self):
+        with mock.patch.dict(os.environ, {"XHG_REPORT_REDACT": "1"}):
+            report_writer.sync_reports(self.report, self.folder, exports=True)
+        md = (self.folder / "poc-report.md").read_text("utf-8")
+        html = (self.folder / "poc-report.html").read_text("utf-8")
+        index = (self.folder / "index.md").read_text("utf-8")
+        sarif = (self.folder / "poc-report.sarif").read_text("utf-8")
+        for label, text in (("markdown", md), ("html", html),
+                            ("index", index), ("sarif", sarif)):
+            self._assert_masked(text, label)
+        raw = json.loads((self.folder / "poc-report.json")
+                         .read_text("utf-8"))
+        evidence = raw["results"][0]["findings"][0]["evidence"]
+        self.assertIn(self.EMAIL, evidence)
+        self.assertIn(self.BCRYPT, evidence)
+        self.assertIn(self.SECRET, evidence)
+        self.assertIn(self.EMAIL, self.finding.evidence)
+        parsed = json.loads(sarif)
+        result = parsed["runs"][0]["results"][0]
+        self.assertEqual(result["partialFingerprints"]["xhackguard-poc/v1"],
+                         self.finding.fingerprint())
+        self.assertNotIn(self.EMAIL, result["locations"][0]
+                         ["physicalLocation"]["artifactLocation"]["uri"])
+
+    def test_sync_reports_without_redaction_keeps_values(self):
+        with mock.patch.dict(os.environ, {"XHG_REPORT_REDACT": ""}):
+            report_writer.sync_reports(self.report, self.folder, exports=True)
+        md = (self.folder / "poc-report.md").read_text("utf-8")
+        html = (self.folder / "poc-report.html").read_text("utf-8")
+        self.assertIn(self.EMAIL, md)
+        self.assertIn(self.BCRYPT, md)
+        self.assertIn(self.EMAIL, html)
+
+    def test_explicit_redact_argument_overrides_env(self):
+        with mock.patch.dict(os.environ, {"XHG_REPORT_REDACT": "1"}):
+            report_writer.write_markdown(
+                self.report, self.folder / "raw.md", redact=False)
+            report_writer.write_markdown(
+                self.report, self.folder / "safe.md", redact=True)
+        raw = (self.folder / "raw.md").read_text("utf-8")
+        safe = (self.folder / "safe.md").read_text("utf-8")
+        self.assertIn(self.EMAIL, raw)
+        self._assert_masked(safe, "markdown explicit")
+        with mock.patch.dict(os.environ, {"XHG_REPORT_REDACT": ""}):
+            html = export_poc_html(self.report, redact=True)
+            sarif = export_poc_sarif(self.report, redact=True)
+        self._assert_masked(html, "html explicit")
+        self._assert_masked(sarif, "sarif explicit")
+
+    def test_resolved_findings_are_masked_too(self):
+        gone = PocFinding(
+            title=f"Old finding {self.EMAIL}",
+            url=f"http://target/x?e={self.EMAIL}",
+            plugin_id="poc.test", severity=Severity.HIGH,
+            status=Status.CONFIRMED, evidence=self.EMAIL, retest="hilang")
+        self.report.resolved.append(gone)
+        html = export_poc_html(self.report, redact=True)
+        self._assert_masked(html, "resolved html")
+        self.assertNotIn(self.EMAIL, html)
 
 
 class AutoFollowTests(FakeSqlmapCase):
@@ -937,7 +1117,7 @@ class AutoFollowCliTests(FakeSqlmapCase):
         base = dict(poc=None, poc_out=str(self.folder), poc_follow="1",
                     follow_action="query", follow_value="", follow_where="",
                     follow_rows=4, follow_start=0, cookie="", header=[],
-                    follow_auto=True)
+                    follow_auto=True, poc_redact_sensitive=False)
         base.update(kw)
         return SimpleNamespace(**base)
 
@@ -1064,6 +1244,59 @@ class AutoFollowCliTests(FakeSqlmapCase):
         self.assertEqual(len(follow_ups), 1)
         history = sqlmap.history_for(self.outdir, self.parent.fingerprint())
         self.assertEqual(len(history), 2)
+
+    def test_follow_up_merges_existing_duplicate_sqli_findings(self):
+        boolean = PocFinding(
+            title="Boolean SQL injection in 'id'", url=self.URL,
+            param="id", plugin_id="poc.sqli",
+            severity=Severity.CRITICAL, status=Status.CONFIRMED,
+            evidence="boolean evidence")
+        old = report_writer.load_json(self.folder / "poc-report.json")
+        old.results.append(PocResult(
+            plugin_id="poc.sqli", plugin_name="boolean",
+            findings=[boolean]))
+        report_writer.write_json(old, self.folder / "poc-report.json")
+        code, output = self._run("dbs", follow_auto=False,
+                                 follow_action="dbs")
+        self.assertEqual(code, 0, output)
+        fresh = report_writer.load_json(self.folder / "poc-report.json")
+        roots = [finding for finding in fresh.findings
+                 if not finding.extra.get("follow_of")]
+        self.assertEqual(len(roots), 1)
+        self.assertEqual(roots[0].plugin_id, "poc.sqlmap")
+        self.assertIn("poc.sqli", roots[0].extra.get("merged_from", []))
+        self.assertIn(boolean.fingerprint(), finding_fingerprints(roots[0]))
+        self.assertIn("boolean evidence", roots[0].evidence)
+
+    def test_follow_up_redacts_shared_reports_with_flag(self):
+        before = os.environ.get("XHG_REPORT_REDACT")
+
+        def restore():
+            if before is None:
+                os.environ.pop("XHG_REPORT_REDACT", None)
+            else:
+                os.environ["XHG_REPORT_REDACT"] = before
+
+        self.addCleanup(restore)
+        email = "admin@example.com"
+        old = report_writer.load_json(self.folder / "poc-report.json")
+        old.findings[0].evidence = (
+            f"users.csv :: 1 | admin | {email} | "
+            "$2b$12$abcdefghijklmnopqrstuvwx")
+        report_writer.write_json(old, self.folder / "poc-report.json")
+        code, output = self._run("dbs", follow_auto=False,
+                                 follow_action="dbs",
+                                 poc_redact_sensitive=True)
+        self.assertEqual(code, 0, output)
+        for name in ("poc-report.md", "poc-report.html",
+                     "poc-report.sarif"):
+            text = (self.folder / name).read_text("utf-8")
+            self.assertNotIn(email, text, name)
+            self.assertNotIn("$2b$12$", text, name)
+            if name != "poc-report.sarif":
+                self.assertIn("***", text, name)
+        raw = (self.folder / "poc-report.json").read_text("utf-8")
+        self.assertIn(email, raw)
 
 
 class TargetRankTests(unittest.TestCase):
@@ -1205,6 +1438,52 @@ class EngineHintTests(unittest.TestCase):
         self.assertEqual(len(seen[0]), 1)
         self.assertEqual(seen[0][0].plugin_id, "poc.sqli")
         self.assertEqual(seen[0][0].param, "q")
+
+    def test_engine_run_merges_sqli_and_sqlmap_findings(self):
+        class Boolean(PocPlugin):
+            id = "poc.sqli"
+            name = "boolean"
+
+            def run(self, ctx):
+                ctx.emit(title="Boolean SQL injection in 'id'",
+                         url="http://target/item?id=1", param="id",
+                         plugin_id="poc.sqli", severity=Severity.CRITICAL,
+                         status=Status.CONFIRMED, evidence="bool",
+                         curl="curl bool", request="GET bool",
+                         response="200 bool", tags=["sqli"])
+
+        class Delegated(PocPlugin):
+            id = "poc.sqlmap"
+            name = "sqlmap"
+
+            def run(self, ctx):
+                ctx.emit(title="sqlmap confirmed an injection",
+                         url="http://target/item?id=1", param="id",
+                         plugin_id="poc.sqlmap", severity=Severity.HIGH,
+                         status=Status.CONFIRMED, evidence="sqlmap",
+                         tags=["sqli", "sqlmap"],
+                         extra={"sqlmap_url": "http://target/item?id=1"})
+
+        class Registry:
+            plugins = {"poc.sqli": Boolean(), "poc.sqlmap": Delegated()}
+
+        logs = []
+        engine = PocEngine(Registry())
+        options = PocOptions(url="http://target/", rate=0, max_requests=5,
+                             soft404=False, crawl=False,
+                             plugin_ids=["poc.sqli", "poc.sqlmap"])
+        report = engine.run(options, on_log=logs.append)
+        self.assertEqual(len(report.findings), 1)
+        kept = report.findings[0]
+        self.assertEqual(kept.plugin_id, "poc.sqlmap")
+        self.assertTrue(sqlmap.is_followable(kept))
+        self.assertEqual(kept.severity, Severity.CRITICAL)
+        self.assertEqual(kept.curl, "curl bool")
+        self.assertIn("bool", kept.evidence)
+        self.assertIn("sqlmap", kept.evidence)
+        self.assertIn("poc.sqli", kept.description)
+        self.assertTrue(any("merged 1 duplicate SQLi" in line
+                            for line in logs), logs)
 
 
 class TargetSelectionRunTests(FakeSqlmapCase):
@@ -1511,8 +1790,25 @@ class _FakeCombo:
 
 
 class _FakeTree:
+    def __init__(self):
+        self.rows = {}
+        self._seq = 0
+
     def selection(self):
         return ()
+
+    def get_children(self):
+        return tuple(self.rows.keys())
+
+    def insert(self, parent, index, **kw):
+        self._seq += 1
+        iid = "row%d" % self._seq
+        self.rows[iid] = kw
+        return iid
+
+    def delete(self, *iids):
+        for iid in iids:
+            self.rows.pop(iid, None)
 
 
 class WafOptionTests(unittest.TestCase):
@@ -1713,6 +2009,210 @@ class CliWafArgTests(unittest.TestCase):
             self.assertEqual(os.environ["XHG_SQLMAP_DBMS"], "")
 
 
+class CliRedactArgTests(unittest.TestCase):
+    def setUp(self):
+        self.before = os.environ.get("XHG_REPORT_REDACT")
+
+        def restore():
+            if self.before is None:
+                os.environ.pop("XHG_REPORT_REDACT", None)
+            else:
+                os.environ["XHG_REPORT_REDACT"] = self.before
+
+        self.addCleanup(restore)
+
+    def test_parser_recognizes_redact_flag(self):
+        import argparse
+        from poc import cli
+        parser = argparse.ArgumentParser()
+        cli.add_arguments(parser)
+        self.assertFalse(parser.parse_args([]).poc_redact_sensitive)
+        parsed = parser.parse_args(["--poc-redact-sensitive"])
+        self.assertTrue(parsed.poc_redact_sensitive)
+
+    def test_apply_report_env_sets_and_leaves_alone(self):
+        from poc import cli
+        os.environ.pop("XHG_REPORT_REDACT", None)
+        cli._apply_report_env(SimpleNamespace())
+        self.assertNotIn("XHG_REPORT_REDACT", os.environ)
+        cli._apply_report_env(SimpleNamespace(poc_redact_sensitive=True))
+        self.assertEqual(os.environ["XHG_REPORT_REDACT"], "1")
+
+
+class SqliMergeTests(unittest.TestCase):
+    URL = "http://target/item?id=1"
+
+    def _boolean(self, **kw):
+        base = dict(title="Boolean SQL injection in 'id'", url=self.URL,
+                    param="id", plugin_id="poc.sqli",
+                    severity=Severity.CRITICAL, status=Status.CONFIRMED,
+                    evidence="boolean evidence", curl="curl boolean",
+                    request="GET boolean", response="HTTP 200 boolean",
+                    description="Boolean differential confirmed.",
+                    artifacts=["target/poc.sqli/item-sqli.sh"],
+                    tags=["sqli", "differential"])
+        base.update(kw)
+        return PocFinding(**base)
+
+    def _error(self, **kw):
+        base = dict(title="SQL error disclosed by parameter 'id'",
+                    url="http://target/item?id=1'", param="id",
+                    plugin_id="poc.sqli_error", severity=Severity.HIGH,
+                    status=Status.CONFIRMED, evidence="error evidence",
+                    tags=["sqli", "error"])
+        base.update(kw)
+        return PocFinding(**base)
+
+    def _sqlmap(self, **kw):
+        base = dict(title="sqlmap confirmed an injection", url=self.URL,
+                    param="id", plugin_id="poc.sqlmap",
+                    severity=Severity.HIGH, status=Status.CONFIRMED,
+                    evidence="sqlmap evidence", curl="curl sqlmap",
+                    request="GET sqlmap", response="",
+                    description="sqlmap confirmed.",
+                    artifacts=["target/sqlmap/targets.txt"],
+                    tags=["sqli", "sqlmap"],
+                    extra={"sqlmap_url": self.URL,
+                           "sqlmap_out": "/tmp/sqlmap"})
+        base.update(kw)
+        return PocFinding(**base)
+
+    def _report(self, *results):
+        report = PocReport(target="http://target/")
+        for plugin, findings in results:
+            report.results.append(PocResult(
+                plugin_id=plugin, plugin_name=plugin, findings=list(findings)))
+        return report
+
+    def test_merges_boolean_error_and_sqlmap_into_one_followable_finding(self):
+        boolean = self._boolean()
+        error = self._error()
+        confirmed = self._sqlmap()
+        report = self._report(("poc.sqli", [boolean]),
+                              ("poc.sqli_error", [error]),
+                              ("poc.sqlmap", [confirmed]))
+        removed = sqlmap.merge_sqli_findings(report)
+        self.assertEqual(removed, 2)
+        self.assertEqual(report.findings, [confirmed])
+        self.assertEqual(confirmed.plugin_id, "poc.sqlmap")
+        self.assertTrue(sqlmap.is_followable(confirmed))
+        self.assertEqual(confirmed.severity, Severity.CRITICAL)
+        self.assertEqual(confirmed.param, "id")
+        self.assertIn("boolean evidence", confirmed.evidence)
+        self.assertIn("error evidence", confirmed.evidence)
+        self.assertIn("sqlmap evidence", confirmed.evidence)
+        self.assertEqual(confirmed.curl, "curl boolean")
+        self.assertEqual(confirmed.request, "GET boolean")
+        self.assertEqual(confirmed.response, "HTTP 200 boolean")
+        self.assertIn("target/poc.sqli/item-sqli.sh", confirmed.artifacts)
+        self.assertIn("target/sqlmap/targets.txt", confirmed.artifacts)
+        for tag in ("sqli", "differential", "error", "sqlmap"):
+            self.assertIn(tag, confirmed.tags)
+        self.assertEqual(confirmed.extra["sqlmap_url"], self.URL)
+        self.assertEqual(confirmed.extra["sqlmap_out"], "/tmp/sqlmap")
+        self.assertEqual(confirmed.extra["merged_from"],
+                         ["poc.sqli", "poc.sqli_error"])
+        self.assertEqual(finding_fingerprints(confirmed),
+                         {confirmed.fingerprint(),
+                          boolean.fingerprint(), error.fingerprint()})
+        self.assertIn("poc.sqli", confirmed.description)
+        self.assertIn("poc.sqli_error", confirmed.description)
+        self.assertEqual(report.results[0].findings, [])
+        self.assertEqual(report.results[1].findings, [])
+        self.assertEqual(report.results[2].findings, [confirmed])
+
+    def test_different_param_or_url_is_not_merged(self):
+        boolean = self._boolean()
+        other_param = self._sqlmap(param="name")
+        other_url = self._sqlmap(url="http://target/other?id=1")
+        report = self._report(("poc.sqli", [boolean]),
+                              ("poc.sqlmap", [other_param, other_url]))
+        self.assertEqual(sqlmap.merge_sqli_findings(report), 0)
+        self.assertEqual(len(report.findings), 3)
+
+    def test_sqli_dump_and_oob_findings_merge_with_sqlmap(self):
+        dump = PocFinding(
+            title="SQL injection in 'id' extracts database content",
+            url="http://target/item?id=NULL", param="id",
+            plugin_id="poc.sqli_dump", severity=Severity.CRITICAL,
+            status=Status.CONFIRMED, evidence="dump evidence",
+            tags=["sqli", "union", "extraction"])
+        oob = PocFinding(
+            title="SQL injection confirmed in 'id' (MySQL LOAD_FILE)",
+            url="http://target/item?id=%27%20AND%20LOAD_FILE", param="id",
+            plugin_id="poc.sqli_oob", severity=Severity.CRITICAL,
+            status=Status.CONFIRMED, evidence="oob evidence",
+            tags=["sqli", "oob"])
+        confirmed = self._sqlmap()
+        report = self._report(("poc.sqli_dump", [dump]),
+                              ("poc.sqli_oob", [oob]),
+                              ("poc.sqlmap", [confirmed]))
+        self.assertEqual(sqlmap.merge_sqli_findings(report), 2)
+        self.assertEqual(report.findings, [confirmed])
+        self.assertEqual(confirmed.severity, Severity.CRITICAL)
+        self.assertEqual(confirmed.extra["merged_from"],
+                         ["poc.sqli_dump", "poc.sqli_oob"])
+
+    def test_sqlmap_clean_info_findings_stay_separate(self):
+        boolean = self._boolean()
+        info = PocFinding(
+            title="sqlmap found no injection on the crawled endpoints",
+            url=self.URL, param="id", plugin_id="poc.sqlmap",
+            severity=Severity.INFO, status=Status.OBSERVED,
+            evidence="clean", tags=["sqli", "sqlmap", "tested"])
+        report = self._report(("poc.sqli", [boolean]),
+                              ("poc.sqlmap", [info]))
+        self.assertEqual(sqlmap.merge_sqli_findings(report), 0)
+        self.assertEqual(len(report.findings), 2)
+
+    def test_follow_up_children_are_not_merged(self):
+        parent = self._sqlmap()
+        child_a = sqlmap.make_follow_finding(parent, "dbs", {
+            "ok": True, "output": "", "rows": [], "lists": ["app"],
+            "label": "Daftar database", "value": "", "file": "",
+            "command": []})
+        child_b = sqlmap.make_follow_finding(parent, "tables", {
+            "ok": True, "output": "", "rows": [], "lists": ["users"],
+            "label": "Daftar tabel", "value": "app", "file": "",
+            "command": []})
+        report = self._report(("poc.sqlmap", [parent, child_a, child_b]),
+                              ("poc.sqli", [self._boolean()]))
+        self.assertEqual(sqlmap.merge_sqli_findings(report), 1)
+        self.assertEqual(len(report.findings), 3)
+        self.assertIn(child_a, report.findings)
+        self.assertIn(child_b, report.findings)
+
+    def test_merged_aliases_stay_known_for_retest_and_baseline(self):
+        from core import baseline
+        from poc import retest
+        boolean = self._boolean()
+        confirmed = self._sqlmap()
+        report = self._report(("poc.sqli", [boolean]),
+                              ("poc.sqlmap", [confirmed]))
+        sqlmap.merge_sqli_findings(report)
+        known = {boolean.fingerprint()}
+        details = {boolean.fingerprint(): baseline.item_from_finding(boolean)}
+        retest.apply(report, known, details,
+                     modules=["poc.sqli", "poc.sqlmap"])
+        self.assertEqual(confirmed.retest, retest.RETEST_EXISTING)
+        self.assertEqual(report.resolved, [])
+        self.assertEqual(baseline.new_only([confirmed], known), [])
+        merged = baseline.merge(known, [confirmed])
+        self.assertIn(confirmed.fingerprint(), merged)
+        self.assertIn(boolean.fingerprint(), merged)
+        self.assertEqual(baseline.stale({boolean.fingerprint(), "gone"},
+                                        [confirmed]), {"gone"})
+
+    def test_vulnerable_params_parsing(self):
+        self.assertEqual(sqlmap._vulnerable_params(
+            "[INFO] GET parameter 'id' is vulnerable", []), ["id"])
+        self.assertEqual(sqlmap._vulnerable_params(
+            "Parameter: q (GET)\nParameter: id (GET)", []), ["q", "id"])
+        self.assertEqual(sqlmap._vulnerable_params("no hints", ["name"]),
+                         ["name"])
+        self.assertEqual(sqlmap._vulnerable_params("", None), [])
+
+
 class UiPickerTests(unittest.TestCase):
     URL = "http://target/item?id=1"
 
@@ -1779,6 +2279,7 @@ class UiPickerTests(unittest.TestCase):
         ext.var_sqlmap_tamper = _FakeVar("")
         ext.var_sqlmap_dbms = _FakeVar("")
         ext.var_sqlmap_random_agent = _FakeVar(False)
+        ext.var_redact = _FakeVar(False)
         ext.var_cookie = _FakeVar("")
         ext.cmb_follow_pick = _FakeCombo()
         ext.btn_run = _FakeWidget()
@@ -1797,6 +2298,13 @@ class UiPickerTests(unittest.TestCase):
         ext._follow_finding = self.parent
         ext._sqlmap_tuning = lambda: ("BEU", 2, 2)
         ext._follow_folder = lambda finding: self.outdir
+
+        def add_finding(finding):
+            iid = ext.tree.insert("", "end", values=(finding.title,))
+            ext._items[iid] = finding
+            return iid
+
+        ext._add_finding = add_finding
         return ext
 
     def _capture_threads(self):
@@ -1847,6 +2355,38 @@ class UiPickerTests(unittest.TestCase):
         self.assertEqual(os.environ["XHG_SQLMAP_TAMPER"], "")
         self.assertEqual(os.environ["XHG_SQLMAP_DBMS"], "")
         self.assertEqual(os.environ["XHG_SQLMAP_RANDOM_AGENT"], "")
+
+    def test_report_env_sets_and_clears_redact(self):
+        before = os.environ.get("XHG_REPORT_REDACT")
+
+        def restore():
+            if before is None:
+                os.environ.pop("XHG_REPORT_REDACT", None)
+            else:
+                os.environ["XHG_REPORT_REDACT"] = before
+
+        self.addCleanup(restore)
+        ext = self.ext
+        self.assertFalse(ext._report_env())
+        self.assertEqual(os.environ["XHG_REPORT_REDACT"], "")
+        ext.var_redact.set(True)
+        self.assertTrue(ext._report_env())
+        self.assertEqual(os.environ["XHG_REPORT_REDACT"], "1")
+        ext.var_redact.set(False)
+        ext._report_env()
+        self.assertEqual(os.environ["XHG_REPORT_REDACT"], "")
+
+    def test_sync_tree_findings_rebuilds_from_report(self):
+        ext = self.ext
+        stale = make_finding(title="stale")
+        ext._add_finding(stale)
+        ext._add_finding(stale)
+        self.assertEqual(len(ext.tree.rows), 2)
+        merged = make_finding(title="sqlmap confirmed an injection")
+        self.report.results[0].findings = [merged]
+        ext._sync_tree_findings(self.report)
+        self.assertEqual(len(ext.tree.rows), 1)
+        self.assertEqual(list(ext._items.values()), [merged])
 
     def test_pick_db_then_table_chains_tables_and_columns(self):
         threads = self._capture_threads()

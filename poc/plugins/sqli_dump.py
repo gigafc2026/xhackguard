@@ -445,7 +445,7 @@ class SqliDump(PocPlugin):
             ctx.emit(
                 title=f"SQL injection in '{name}' but column count failed",
                 severity=Severity.HIGH, status=Status.LIKELY, confidence="medium",
-                category="poc.sqli", url=url, method="GET",
+                category="poc.sqli", url=url, param=name, method="GET",
                 evidence=ctx.evidence_block(ref, ref) + "\n\n=== trace ===\n"
                          + "\n".join(diag),
                 description=f"Parameter '{name}' breaks with a quote ({mode} "
@@ -463,7 +463,7 @@ class SqliDump(PocPlugin):
             ctx.emit(
                 title=f"SQL injection in '{name}', UNION renders but no text column",
                 severity=Severity.HIGH, status=Status.LIKELY, confidence="medium",
-                category="poc.sqli", url=url, method="GET",
+                category="poc.sqli", url=url, param=name, method="GET",
                 evidence=ctx.evidence_block(ref, ref) + "\n\n=== trace ===\n"
                          + "\n".join(diag),
                 description=f"Parameter '{name}' breaks and a UNION with {width} "
@@ -518,7 +518,7 @@ class SqliDump(PocPlugin):
             category="poc.sqli",
             url=self._union(url, name, value, quote_char, "NULL" * width,
                             comment),
-            method="GET",
+            param=name, method="GET",
             evidence=ctx.evidence_block(ref, ref) + "\n\n=== extraction ===\n" + body,
             description=f"Parameter '{name}' is concatenated into the query. "
                         f"A UNION ALL with {width} column(s) renders, and column "

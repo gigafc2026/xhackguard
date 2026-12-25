@@ -92,6 +92,9 @@ def add_arguments(parser) -> None:
                             "(default: risky names and earlier SQLi findings)")
     group.add_argument("--poc-html", metavar="FILE", help="write an HTML PoC report")
     group.add_argument("--poc-sarif", metavar="FILE", help="write a SARIF 2.1.0 PoC report")
+    group.add_argument("--poc-redact-sensitive", action="store_true",
+                       help="mask emails, hashes, cards and tokens in "
+                            "Markdown, HTML and SARIF reports")
     group.add_argument("--poc-har", metavar="FILE", help="write the raw traffic as HAR")
     group.add_argument("--baseline", metavar="FILE",
                        help="suppress findings already recorded in this baseline")
@@ -429,8 +432,10 @@ def _follow_picker(sqlmap_plugin, url, outdir, cookie, headers, args, say,
 
 def _poc_follow(args) -> int:
     """Run one sqlmap follow-up from the CLI and sync the report files."""
+    _apply_report_env(args)
     try:
         from core import baseline
+        from core.poc_api import finding_fingerprints
         from . import report as report_writer
         from . import retest as retest_mod
         from . import session_store
@@ -453,6 +458,11 @@ def _poc_follow(args) -> int:
     except Exception as exc:
         print(f"report error: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
+    try:
+        sqlmap_plugin.merge_sqli_findings(report)
+    except Exception as exc:
+        print(f"SQLi merge failed: {type(exc).__name__}: {exc}",
+              file=sys.stderr)
 
     candidates = [finding for finding in report.findings
                   if sqlmap_plugin.is_followable(finding)]
@@ -595,8 +605,11 @@ def _poc_follow(args) -> int:
             known = baseline.load(snapshot)
             items = baseline.load_items(snapshot)
             retest_mod.apply(report, known, items)
-            fresh = {finding.fingerprint(): baseline.item_from_finding(finding)
-                     for finding in report.findings}
+            fresh = {}
+            for finding in report.findings:
+                item = baseline.item_from_finding(finding)
+                for fp in finding_fingerprints(finding):
+                    fresh[fp] = dict(item, fingerprint=fp)
             baseline.save(snapshot, set(fresh), report.target, details=fresh)
         except Exception as exc:
             print(f"retest sync failed: {exc}", file=sys.stderr)
@@ -614,6 +627,12 @@ def _poc_follow(args) -> int:
     if touched:
         print(f"reports   -> {folder}")
     return 0 if ok else 1
+
+
+def _apply_report_env(args) -> None:
+    """Turn the redaction flag into the environment report writers read."""
+    if getattr(args, "poc_redact_sensitive", False):
+        os.environ["XHG_REPORT_REDACT"] = "1"
 
 
 def _apply_sqlmap_env(args) -> None:
@@ -709,6 +728,8 @@ def cmd_poc(args) -> int:
         print(f"login error: {problem}", file=sys.stderr)
         return 2
 
+    from core.poc_api import finding_fingerprints
+
     known = set()
     details = {}
     if args.baseline:
@@ -741,6 +762,7 @@ def cmd_poc(args) -> int:
     os.environ["XHG_SHELL_DIR"] = args.shell_dir or ""
     os.environ["XHG_SHELL_URL"] = args.shell_url or ""
     _apply_sqlmap_env(args)
+    _apply_report_env(args)
 
     values = dict(
         url=args.poc,
@@ -910,7 +932,8 @@ def cmd_poc(args) -> int:
 
     gating = exporters.gating_findings(report, args.fail_on)
     if known:
-        fresh = [f for f in gating if f.fingerprint() not in known]
+        fresh = [f for f in gating
+                 if not (finding_fingerprints(f) & known)]
         if len(fresh) < len(gating):
             print(f"Suppressed by baseline: {len(gating) - len(fresh)}")
         gating = fresh

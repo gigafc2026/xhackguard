@@ -582,6 +582,14 @@ class PocEngine:
                 except Exception:
                     pass
 
+        try:
+            from .plugins.sqlmap import merge_sqli_findings
+            merged = merge_sqli_findings(report)
+            if merged:
+                log(f"merged {merged} duplicate SQLi finding(s)")
+        except Exception as exc:
+            log(f"SQLi merge skipped: {type(exc).__name__}: {exc}")
+
         if artifacts and report.artifacts_dir:
             report_writer.write_index(report, Path(report.artifacts_dir))
         return report

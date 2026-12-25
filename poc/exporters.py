@@ -19,6 +19,8 @@ from typing import Dict, List, Optional
 from core.poc_api import PocFinding, PocReport, Status
 from core.plugin_api import Severity
 
+from .report import redact_enabled, redact_text, sanitized_finding
+
 SEVERITY_ORDER = [Severity.CRITICAL, Severity.HIGH, Severity.MEDIUM,
                   Severity.LOW, Severity.INFO]
 SEVERITY_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
@@ -44,8 +46,10 @@ def gating_findings(report: PocReport, fail_on: str) -> List[PocFinding]:
 # --------------------------------------------------------------------------- #
 # HTML
 # --------------------------------------------------------------------------- #
-def export_poc_html(report: PocReport, path: Optional[str] = None) -> str:
+def export_poc_html(report: PocReport, path: Optional[str] = None,
+                    redact=None) -> str:
     e = _html.escape
+    enabled = redact_enabled(redact)
     counts = report.counts()
     status_counts = report.status_counts()
 
@@ -56,7 +60,8 @@ def export_poc_html(report: PocReport, path: Optional[str] = None) -> str:
         for sev in SEVERITY_ORDER)
 
     rows = []
-    for finding in report.sorted_findings():
+    for original in report.sorted_findings():
+        finding = sanitized_finding(original, enabled)
         extra = finding.extra if isinstance(finding.extra, dict) else {}
         parent = str(extra.get("follow_of") or "")
         parent_title = str(extra.get("follow_of_title") or parent)
@@ -102,7 +107,8 @@ def export_poc_html(report: PocReport, path: Optional[str] = None) -> str:
         f'<p class="resolved">[{e(f.severity.value)}] <b>{e(f.title)}</b> '
         f'<code>{e(f.location())}</code> - retest: hilang '
         f'(module <code>{e(f.plugin_id)}</code>)</p>'
-        for f in report.resolved)
+        for f in (sanitized_finding(item, enabled)
+                  for item in report.resolved))
     resolved_html = ("<h2>Hilang (tidak muncul lagi)</h2>" + resolved_rows
                      if resolved_rows else "")
     retest_counts = report.retest_counts()
@@ -143,8 +149,8 @@ def export_poc_html(report: PocReport, path: Optional[str] = None) -> str:
  }}
 </style></head><body>
 <h1>XHackGuard PoC report</h1>
-<div class="sub">Target <code>{e(report.target)}</code> &middot;
- profile {e(report.profile)} &middot; {report.requests} requests &middot;
+<div class="sub">Target <code>{e(redact_text(report.target, enabled))}</code> &middot;
+ profile {e(redact_text(report.profile, enabled))} &middot; {report.requests} requests &middot;
  {report.endpoints} endpoints &middot; {status_counts.get('confirmed', 0)} confirmed &middot;
  retest: baru {retest_counts['baru']}, masih ada {retest_counts['masih ada']},
  hilang {retest_counts['hilang']}</div>
@@ -181,16 +187,19 @@ def _sarif_properties(finding: PocFinding) -> dict:
     return props
 
 
-def export_poc_sarif(report: PocReport, path: Optional[str] = None) -> str:
+def export_poc_sarif(report: PocReport, path: Optional[str] = None,
+                     redact=None) -> str:
+    enabled = redact_enabled(redact)
     rules: Dict[str, dict] = {}
     results: List[dict] = []
 
-    for finding in report.sorted_findings():
-        rule_id = finding.plugin_id or "poc"
+    for original in report.sorted_findings():
+        finding = sanitized_finding(original, enabled)
+        rule_id = original.plugin_id or "poc"
         if rule_id not in rules:
             rules[rule_id] = {
                 "id": rule_id,
-                "name": finding.plugin_id.replace(".", "").title() or "Poc",
+                "name": original.plugin_id.replace(".", "").title() or "Poc",
                 "shortDescription": {"text": finding.title},
                 "fullDescription": {"text": (finding.description or finding.title)[:900]},
                 "defaultConfiguration": {"level": SARIF_LEVEL[finding.severity]},
@@ -204,10 +213,14 @@ def export_poc_sarif(report: PocReport, path: Optional[str] = None) -> str:
                                 f"{finding.remediation}".strip()},
             "locations": [{
                 "physicalLocation": {
-                    "artifactLocation": {"uri": finding.url or report.target},
+                    "artifactLocation": {
+                        "uri": redact_text(original.url or report.target,
+                                           enabled),
+                    },
                 }
             }],
-            "partialFingerprints": {"xhackguard-poc/v1": finding.fingerprint()},
+            "partialFingerprints": {
+                "xhackguard-poc/v1": original.fingerprint()},
             "properties": _sarif_properties(finding),
         })
 
@@ -227,8 +240,8 @@ def export_poc_sarif(report: PocReport, path: Optional[str] = None) -> str:
                 "endTimeUtc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             }],
             "properties": {
-                "target": report.target,
-                "profile": report.profile,
+                "target": redact_text(report.target, enabled),
+                "profile": redact_text(report.profile, enabled),
                 "requests": report.requests,
                 "retest": report.retest_counts(),
             },
