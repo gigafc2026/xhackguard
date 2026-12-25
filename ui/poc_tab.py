@@ -52,6 +52,31 @@ FG_DIM = "#93a1b0"
 
 MAX_EXCHANGES = 1500
 
+PRESET_FAST = "Cepat"
+PRESET_ALL = "Lengkap"
+PRESET_SQLMAP = "SQLMap saja"
+PRESET_CUSTOM = "Kustom"
+PRESET_NAMES = (PRESET_FAST, PRESET_ALL, PRESET_SQLMAP, PRESET_CUSTOM)
+FAST_MODULE_IDS = (
+    "poc.cms", "poc.exposure", "poc.headers", "poc.cors", "poc.cookies",
+    "poc.methods", "poc.redirect", "poc.jwtclaims", "poc.jwt", "poc.csrf",
+    "poc.hostheader", "poc.wp_exposure", "poc.wp_users", "poc.wp_register",
+    "poc.wp_xmlrpc", "poc.wp_cve",
+)
+
+
+def modules_for_preset(preset: str, available):
+    """Module ids a preset selects, or None for every module."""
+    if preset == PRESET_ALL:
+        return None
+    if preset == PRESET_SQLMAP:
+        return ["poc.sqlmap"]
+    if preset == PRESET_FAST:
+        known = set(available)
+        return [item for item in FAST_MODULE_IDS if item in known]
+    return []
+
+
 LT = chr(60)
 GT = chr(62)
 
@@ -80,6 +105,8 @@ class PocTab(PocExt, ttk.Frame):
         self.plugins = self.registry.discover()
         self.report = None
         self.artifacts_dir = None
+        self._selected_modules = None
+        self._preset_name = PRESET_ALL
         self._items = {}
         self._exchanges = {}
         self._build()
@@ -153,6 +180,21 @@ class PocTab(PocExt, ttk.Frame):
         ttk.Label(opts, text="OOB host").pack(side="left")
         ttk.Entry(opts, textvariable=self.var_oob_host, width=14).pack(
             side="left", padx=(2, 0))
+
+        presetrow = self._row(self)
+        ttk.Label(presetrow, text="Preset").pack(side="left")
+        self.var_preset = tk.StringVar(value=PRESET_ALL)
+        self.cmb_preset = ttk.Combobox(
+            presetrow, textvariable=self.var_preset, state="readonly",
+            width=14, values=PRESET_NAMES)
+        self.cmb_preset.pack(side="left", padx=(2, 10))
+        self.cmb_preset.bind(_ev("ComboboxSelected"), self._on_preset)
+        ttk.Button(presetrow, text="Modul...",
+                   command=self.pick_modules).pack(side="left")
+        self.var_modules = tk.StringVar(value="")
+        ttk.Label(presetrow, textvariable=self.var_modules,
+                  foreground=FG_DIM).pack(side="left", padx=(8, 0))
+        self._update_module_label()
 
         authrow = self._row(self)
         self.var_auto = tk.BooleanVar(value=False)
@@ -308,7 +350,116 @@ class PocTab(PocExt, ttk.Frame):
 
     def reload_modules(self):
         self.plugins = self.registry.discover()
+        preset = (self.var_preset.get() if hasattr(self, "var_preset")
+                  else PRESET_ALL)
+        if preset in (PRESET_FAST, PRESET_ALL, PRESET_SQLMAP):
+            self._apply_preset(preset)
+        elif hasattr(self, "var_modules"):
+            self._update_module_label()
         return self.registry.errors
+
+    # -- preset & pemilih modul ------------------------------------------ #
+
+    def _on_preset(self, _event=None):
+        name = self.var_preset.get()
+        if name == PRESET_CUSTOM:
+            previous = self._preset_name
+            if not self.pick_modules():
+                self.var_preset.set(previous)
+                self._update_module_label()
+            return
+        self._apply_preset(name)
+
+    def _apply_preset(self, name):
+        if name == PRESET_ALL:
+            self._selected_modules = None
+        elif name == PRESET_SQLMAP:
+            self._selected_modules = set(modules_for_preset(PRESET_SQLMAP, ()))
+        elif name == PRESET_FAST:
+            ids = modules_for_preset(PRESET_FAST,
+                                     [p.id for p in self.plugins])
+            self._selected_modules = set(ids)
+        self._preset_name = name
+        if hasattr(self, "var_preset"):
+            self.var_preset.set(name)
+        self._update_module_label()
+
+    def _update_module_label(self):
+        if not hasattr(self, "var_modules"):
+            return
+        if self._selected_modules is None:
+            text = f"Semua modul ({len(self.plugins)})"
+        else:
+            text = f"{len(self._selected_modules)} modul dipilih"
+        self.var_modules.set(text)
+
+    def _module_ids_for_run(self):
+        if self._selected_modules is None:
+            return None
+        return sorted(self._selected_modules)
+
+    def pick_modules(self) -> bool:
+        """Open the module dialog. Returns True only when OK was pressed."""
+        outcome = {"accepted": False}
+        top = tk.Toplevel(self)
+        top.title("Pilih modul PoC")
+        top.transient(self.winfo_toplevel())
+        top.geometry("560x430")
+        ttk.Label(top, text="Pilih modul yang akan dijalankan:").pack(
+            anchor="w", padx=10, pady=(8, 4))
+        frame = ttk.Frame(top)
+        frame.pack(fill="both", expand=True, padx=10)
+        listbox = tk.Listbox(frame, selectmode="extended", exportselection=False)
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=listbox.yview)
+        listbox.config(yscrollcommand=scroll.set)
+        listbox.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        ordered = sorted(self.plugins, key=lambda p: (p.order, p.id))
+        for plugin in ordered:
+            listbox.insert("end", f"{plugin.id}  -  {plugin.name}")
+        current = self._selected_modules
+        if current is None:
+            current = {plugin.id for plugin in ordered}
+        for index, plugin in enumerate(ordered):
+            if plugin.id in current:
+                listbox.selection_set(index)
+
+        buttons = ttk.Frame(top)
+        buttons.pack(fill="x", padx=10, pady=8)
+
+        def select_all():
+            listbox.selection_set(0, "end")
+
+        def select_none():
+            listbox.selection_clear(0, "end")
+
+        def cancel():
+            top.destroy()
+
+        def accept():
+            chosen = {ordered[index].id for index in listbox.curselection()}
+            if ordered and len(chosen) == len(ordered):
+                self._selected_modules = None
+                self._preset_name = PRESET_ALL
+                self.var_preset.set(PRESET_ALL)
+            else:
+                self._selected_modules = chosen
+                self._preset_name = PRESET_CUSTOM
+                self.var_preset.set(PRESET_CUSTOM)
+            self._update_module_label()
+            outcome["accepted"] = True
+            top.destroy()
+
+        ttk.Button(buttons, text="Semua", command=select_all).pack(side="left")
+        ttk.Button(buttons, text="Kosongkan", command=select_none).pack(
+            side="left", padx=(6, 0))
+        ttk.Button(buttons, text="Batal", command=cancel).pack(side="right")
+        ttk.Button(buttons, text="OK", command=accept).pack(
+            side="right", padx=(0, 6))
+        top.protocol("WM_DELETE_WINDOW", cancel)
+        top.grab_set()
+        self.wait_window(top)
+        return outcome["accepted"]
 
     def _int_or_none(self, raw):
         text = raw.strip()
@@ -323,6 +474,11 @@ class PocTab(PocExt, ttk.Frame):
         url = self.var_url.get().strip()
         if not url.startswith(("http://", "https://")):
             messagebox.showerror("PoC", "Enter an absolute http(s) URL.")
+            return
+
+        module_ids = self._module_ids_for_run()
+        if module_ids is not None and not module_ids:
+            messagebox.showerror("PoC", "Pilih minimal satu modul.")
             return
 
         scope = None
@@ -417,6 +573,7 @@ class PocTab(PocExt, ttk.Frame):
             account_a=as_a,
             account_b=as_b,
             artifacts_dir=self.artifacts_dir,
+            plugin_ids=module_ids,
         )
 
         self.engine = PocEngine(self.registry)

@@ -877,7 +877,7 @@ class XHackGuardApp:
         self._populate_modules()
         if self.poc_tab is not None:
             try:
-                self.poc_tab.plugins = self.poc_tab.registry.discover()
+                self.poc_tab.reload_modules()
                 for err in self.poc_tab.registry.errors:
                     self._log("poc module error: " + err.splitlines()[0])
             except Exception:
