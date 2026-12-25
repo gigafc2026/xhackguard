@@ -36,7 +36,7 @@ from core.poc_api import PocContext, PocPlugin, Status
 from core.plugin_api import Severity
 
 MAX_ENDPOINTS = 3
-DETECT_TIMEOUT = 240
+DETECT_TIMEOUT = 600
 INJECTABLE_MARKERS = ("is vulnerable", "appears to be", "injection point")
 MAX_LOG_LINES = 80
 
@@ -63,6 +63,21 @@ def _injectable(output: str) -> bool:
 def _tool() -> list:
     explicit = _env("XHG_SQLMAP")
     if explicit:
+        raw = explicit.strip().strip('"').strip("'")
+        folder = Path(raw)
+        if folder.is_dir():
+            for name, via_python in (("sqlmap.py", True),
+                                     ("sqlmap", False),
+                                     ("sqlmap.exe", False)):
+                target = folder / name
+                if target.is_file():
+                    return ([sys.executable, str(target)] if via_python
+                            else [str(target)])
+            return []
+        if folder.is_file():
+            if raw.lower().endswith(".py"):
+                return [sys.executable, raw]
+            return [raw]
         parts = [item.strip('"') for item in shlex.split(explicit, posix=False)]
         if parts and parts[0].lower().endswith(".py"):
             return [sys.executable] + parts
@@ -140,6 +155,8 @@ class SqlmapRun(PocPlugin):
         base = _tool()
         own = ctx.config.get("url") or ctx.target
         if not base:
+            ctx.log("sqlmap: path kosong atau tidak valid; mencari di PATH "
+                    "dan folder kerja")
             ctx.emit(
                 title="sqlmap not found",
                 severity=Severity.INFO, status=Status.OBSERVED, confidence="high",
@@ -152,6 +169,7 @@ class SqlmapRun(PocPlugin):
                 cwe="CWE-89", owasp="A03:2021", tags=["sqli", "sqlmap"])
             return
 
+        ctx.log("sqlmap: memakai " + " ".join(base))
         targets = [item.url for item in ctx.endpoints() if item.params]
         if isinstance(own, str) and own and own not in targets:
             targets.insert(0, own)
@@ -315,13 +333,17 @@ class SqlmapRun(PocPlugin):
             pass
 
         if timed_out:
+            ctx.log(f"sqlmap: timeout {limit} detik di {url}; "
+                    f"{len(output.splitlines())} baris output tersimpan")
             ctx.emit(
                 title="sqlmap run timed out",
                 severity=Severity.INFO, status=Status.OBSERVED, confidence="low",
                 category="poc.sqli", url=url, method="GET",
+                evidence=output[-2000:],
                 description=f"sqlmap did not finish within {limit} seconds.",
                 impact="Partial or no result.",
-                remediation="Raise XHG_SQLMAP_TIMEOUT, or narrow with -p.",
+                remediation="Raise the sqlmap timeout field (XHG_SQLMAP_TIMEOUT), "
+                            "or narrow with -p.",
                 cwe="CWE-89", owasp="A03:2021", tags=["sqli", "sqlmap"])
             return True
 

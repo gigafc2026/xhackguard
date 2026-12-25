@@ -120,6 +120,12 @@ class PocExt:
             side="left", padx=(2, 4))
         ttk.Button(sqlmaprow, text="Browse", width=8,
                    command=self.pick_sqlmap).pack(side="left")
+        ttk.Button(sqlmaprow, text="Folder", width=8,
+                   command=self.pick_sqlmap_dir).pack(side="left", padx=(4, 0))
+        ttk.Label(sqlmaprow, text="Timeout (s)").pack(side="left", padx=(10, 2))
+        self.var_sqlmap_timeout = tk.StringVar(value="600")
+        ttk.Entry(sqlmaprow, textvariable=self.var_sqlmap_timeout, width=6).pack(
+            side="left")
 
         # Semua baris ekstensi harus berada sebelum panel yang melebar,
         # kalau tidak baris terakhir akan terpotong di bawah panel.
@@ -133,6 +139,11 @@ class PocExt:
             title="Choose sqlmap.py",
             filetypes=[("Python", "*.py"), ("sqlmap", "sqlmap*"),
                        ("All files", "*.*")])
+        if path:
+            self.var_sqlmap.set(path)
+
+    def pick_sqlmap_dir(self):
+        path = filedialog.askdirectory(title="Pilih folder sqlmap")
         if path:
             self.var_sqlmap.set(path)
 
@@ -283,10 +294,12 @@ class PocExt:
                 self.var_shell_dir.get().strip(),
                 self.var_shell_url.get().strip(),
                 self.var_sqlmap.get().strip(),
+                self.var_sqlmap_timeout.get().strip(),
             )
             os.environ["XHG_SHELL_DIR"] = self._shell_env[0]
             os.environ["XHG_SHELL_URL"] = self._shell_env[1]
             os.environ["XHG_SQLMAP"] = self._shell_env[2]
+            os.environ["XHG_SQLMAP_TIMEOUT"] = self._shell_env[3]
         except Exception as exc:
             self._dbg("START env " + repr(exc))
         self._call_original("start")
@@ -298,10 +311,12 @@ class PocExt:
             if shell_env is None:
                 shell_env = (self.var_shell_dir.get().strip(),
                              self.var_shell_url.get().strip(),
-                             self.var_sqlmap.get().strip())
+                             self.var_sqlmap.get().strip(),
+                             self.var_sqlmap_timeout.get().strip())
             os.environ["XHG_SHELL_DIR"] = shell_env[0]
             os.environ["XHG_SHELL_URL"] = shell_env[1]
             os.environ["XHG_SQLMAP"] = shell_env[2]
+            os.environ["XHG_SQLMAP_TIMEOUT"] = shell_env[3]
 
             pin = self.var_pin.get().strip()
             if pin and not pin.isdigit():
