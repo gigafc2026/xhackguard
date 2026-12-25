@@ -21,10 +21,14 @@ from __future__ import annotations
 
 import csv
 import os
+import queue
+import re
 import shlex
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -34,6 +38,10 @@ from core.plugin_api import Severity
 MAX_ENDPOINTS = 3
 DETECT_TIMEOUT = 240
 INJECTABLE_MARKERS = ("is vulnerable", "appears to be", "injection point")
+MAX_LOG_LINES = 80
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+STAMP_RE = re.compile(r"^\[\d{1,2}:\d{2}:\d{2}\]")
 
 
 def _env(name: str, default: str = "") -> str:
@@ -214,27 +222,81 @@ class SqlmapRun(PocPlugin):
             command += ["--force-ssl"]
         return command
 
+    def _run_stream(self, ctx: PocContext, command: list, limit: int) -> tuple:
+        """Run sqlmap, forward its progress to the log, and keep all output."""
+        process = subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
+            errors="replace", bufsize=1)
+        lines = []
+        box: "queue.Queue" = queue.Queue()
+
+        def reader() -> None:
+            try:
+                for raw in process.stdout:
+                    box.put(raw)
+            except Exception:
+                pass
+            finally:
+                box.put(None)
+
+        threading.Thread(target=reader, name="sqlmap-reader", daemon=True).start()
+        deadline = time.monotonic() + limit
+        started = False
+        shown = 0
+        hidden = 0
+        timed_out = False
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                timed_out = True
+                break
+            try:
+                raw = box.get(timeout=left)
+            except queue.Empty:
+                timed_out = True
+                break
+            if raw is None:
+                break
+            lines.append(raw)
+            cleaned = ANSI_RE.sub("", raw).strip()
+            if not cleaned:
+                continue
+            if not started:
+                if not STAMP_RE.match(cleaned):
+                    continue
+                started = True
+            if shown >= MAX_LOG_LINES:
+                hidden += 1
+                continue
+            shown += 1
+            ctx.log("sqlmap: " + cleaned[:220])
+        if timed_out:
+            try:
+                process.kill()
+            except OSError:
+                pass
+        try:
+            process.wait(timeout=5)
+        except Exception:
+            pass
+        if timed_out:
+            ctx.log(f"sqlmap: timeout setelah {limit} detik, proses dihentikan")
+        if hidden:
+            ctx.log(f"sqlmap: {hidden} baris lain tidak ditampilkan, lihat sqlmap.txt")
+        return "".join(lines), timed_out
+
     def _run_one(self, ctx: PocContext, base: list, url: str) -> bool:
         outdir = _artifact_dir(ctx)
         limit = _timeout_limit()
         command = self._command(ctx, base, url, outdir)
         before = _csv_snapshot(outdir)
+        ctx.log("sqlmap: menjalankan " + url)
 
         try:
-            done = subprocess.run(
-                command, capture_output=True, text=True, timeout=limit,
-                encoding="utf-8", errors="replace")
-        except subprocess.TimeoutExpired:
-            ctx.emit(
-                title="sqlmap run timed out",
-                severity=Severity.INFO, status=Status.OBSERVED, confidence="low",
-                category="poc.sqli", url=url, method="GET",
-                description=f"sqlmap did not finish within {limit} seconds.",
-                impact="Partial or no result.",
-                remediation="Raise XHG_SQLMAP_TIMEOUT, or narrow with -p.",
-                cwe="CWE-89", owasp="A03:2021", tags=["sqli", "sqlmap"])
-            return True
+            output, timed_out = self._run_stream(ctx, command, limit)
         except OSError as exc:
+            ctx.log("sqlmap: gagal dijalankan: " + str(exc))
             ctx.emit(
                 title="sqlmap could not be started",
                 severity=Severity.INFO, status=Status.OBSERVED, confidence="high",
@@ -246,11 +308,25 @@ class SqlmapRun(PocPlugin):
                 cwe="CWE-89", owasp="A03:2021", tags=["sqli", "sqlmap"])
             return True
 
-        output = (done.stdout or "") + "\n" + (done.stderr or "")
         text = " ".join(command) + "\n\n" + output
-        (outdir / "sqlmap.txt").write_text(text, "utf-8")
+        try:
+            (outdir / "sqlmap.txt").write_text(text, "utf-8")
+        except OSError:
+            pass
+
+        if timed_out:
+            ctx.emit(
+                title="sqlmap run timed out",
+                severity=Severity.INFO, status=Status.OBSERVED, confidence="low",
+                category="poc.sqli", url=url, method="GET",
+                description=f"sqlmap did not finish within {limit} seconds.",
+                impact="Partial or no result.",
+                remediation="Raise XHG_SQLMAP_TIMEOUT, or narrow with -p.",
+                cwe="CWE-89", owasp="A03:2021", tags=["sqli", "sqlmap"])
+            return True
 
         if not _injectable(output):
+            ctx.log("sqlmap: tidak ada injeksi di " + url)
             return False
 
         payloads = [line.strip() for line in output.splitlines()
@@ -258,6 +334,7 @@ class SqlmapRun(PocPlugin):
         rows = _rows_from(outdir, before)
         body = "\n".join(rows[:120])
 
+        ctx.log("sqlmap: injeksi ditemukan di " + url)
         if rows:
             ctx.emit(
                 title="sqlmap extracted rows",
