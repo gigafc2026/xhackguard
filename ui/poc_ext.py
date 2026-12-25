@@ -169,6 +169,20 @@ class PocExt:
         ttk.Label(tunerow, text="B E U S T Q / level 1-5 / risk 1-3").pack(
             side="left")
 
+        waferow = self._row(self)
+        ttk.Label(waferow, text="Tamper sqlmap").pack(side="left")
+        self.var_sqlmap_tamper = tk.StringVar()
+        ttk.Entry(waferow, textvariable=self.var_sqlmap_tamper,
+                  width=34).pack(side="left", padx=(2, 10))
+        ttk.Label(waferow, text="DBMS").pack(side="left")
+        self.var_sqlmap_dbms = tk.StringVar()
+        ttk.Entry(waferow, textvariable=self.var_sqlmap_dbms,
+                  width=12).pack(side="left", padx=(2, 10))
+        self.var_sqlmap_random_agent = tk.BooleanVar(value=False)
+        ttk.Checkbutton(waferow, text="Random agent",
+                        variable=self.var_sqlmap_random_agent).pack(
+            side="left")
+
         pickrow = self._row(self)
         ttk.Label(pickrow, text="Endpoint sqlmap").pack(side="left")
         self.var_sqlmap_endpoints = tk.StringVar()
@@ -232,7 +246,8 @@ class PocExt:
 
         self._place_pin_row(pinrow)
         anchor = self._expanding_anchor()
-        rows = (shellrow, sqlmaprow, tunerow, pickrow, followrow, followoptrow)
+        rows = (shellrow, sqlmaprow, tunerow, waferow, pickrow, followrow,
+                followoptrow)
         if anchor is not None:
             for row in rows:
                 self._place_row(row, anchor)
@@ -434,6 +449,21 @@ class PocExt:
         os.environ["XHG_SQLMAP_TECHNIQUE"] = tech
         os.environ["XHG_SQLMAP_LEVEL"] = str(level)
         os.environ["XHG_SQLMAP_RISK"] = str(risk)
+        try:
+            tamper = self.var_sqlmap_tamper.get().strip()
+        except Exception:
+            tamper = ""
+        try:
+            dbms = self.var_sqlmap_dbms.get().strip()
+        except Exception:
+            dbms = ""
+        try:
+            random_agent = bool(self.var_sqlmap_random_agent.get())
+        except Exception:
+            random_agent = False
+        os.environ["XHG_SQLMAP_TAMPER"] = tamper
+        os.environ["XHG_SQLMAP_DBMS"] = dbms
+        os.environ["XHG_SQLMAP_RANDOM_AGENT"] = "1" if random_agent else ""
         return tech, level, risk
 
     def _sqlmap_target_env(self):

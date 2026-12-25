@@ -77,6 +77,13 @@ def add_arguments(parser) -> None:
                        help="sqlmap --level 1-5 (default: 2)")
     group.add_argument("--sqlmap-risk", type=int, default=0,
                        help="sqlmap --risk 1-3 (default: 2)")
+    group.add_argument("--sqlmap-tamper", default="", metavar="LIST",
+                       help="comma separated tamper scripts for sqlmap "
+                            "--tamper (WAF bypass)")
+    group.add_argument("--sqlmap-random-agent", action="store_true",
+                       help="use sqlmap --random-agent for WAF bypass")
+    group.add_argument("--sqlmap-dbms", default="", metavar="DBMS",
+                       help="force sqlmap --dbms (mysql, postgresql, mssql, ...)")
     group.add_argument("--sqlmap-endpoints", default="", metavar="LIST",
                        help="comma separated URLs or path parts to give sqlmap "
                             "(default: ranked automatically)")
@@ -609,6 +616,26 @@ def _poc_follow(args) -> int:
     return 0 if ok else 1
 
 
+def _apply_sqlmap_env(args) -> None:
+    """Move sqlmap tuning flags into the environment the plugin reads."""
+    if getattr(args, "sqlmap_technique", ""):
+        os.environ["XHG_SQLMAP_TECHNIQUE"] = args.sqlmap_technique
+    if getattr(args, "sqlmap_level", 0):
+        os.environ["XHG_SQLMAP_LEVEL"] = str(args.sqlmap_level)
+    if getattr(args, "sqlmap_risk", 0):
+        os.environ["XHG_SQLMAP_RISK"] = str(args.sqlmap_risk)
+    if getattr(args, "sqlmap_tamper", ""):
+        os.environ["XHG_SQLMAP_TAMPER"] = args.sqlmap_tamper
+    if getattr(args, "sqlmap_random_agent", False):
+        os.environ["XHG_SQLMAP_RANDOM_AGENT"] = "1"
+    if getattr(args, "sqlmap_dbms", ""):
+        os.environ["XHG_SQLMAP_DBMS"] = args.sqlmap_dbms
+    if getattr(args, "sqlmap_endpoints", ""):
+        os.environ["XHG_SQLMAP_ENDPOINTS"] = args.sqlmap_endpoints
+    if getattr(args, "sqlmap_params", ""):
+        os.environ["XHG_SQLMAP_PARAMS"] = args.sqlmap_params
+
+
 def cmd_poc(args) -> int:
     try:
         from core import baseline
@@ -713,16 +740,7 @@ def cmd_poc(args) -> int:
 
     os.environ["XHG_SHELL_DIR"] = args.shell_dir or ""
     os.environ["XHG_SHELL_URL"] = args.shell_url or ""
-    if getattr(args, "sqlmap_technique", ""):
-        os.environ["XHG_SQLMAP_TECHNIQUE"] = args.sqlmap_technique
-    if getattr(args, "sqlmap_level", 0):
-        os.environ["XHG_SQLMAP_LEVEL"] = str(args.sqlmap_level)
-    if getattr(args, "sqlmap_risk", 0):
-        os.environ["XHG_SQLMAP_RISK"] = str(args.sqlmap_risk)
-    if getattr(args, "sqlmap_endpoints", ""):
-        os.environ["XHG_SQLMAP_ENDPOINTS"] = args.sqlmap_endpoints
-    if getattr(args, "sqlmap_params", ""):
-        os.environ["XHG_SQLMAP_PARAMS"] = args.sqlmap_params
+    _apply_sqlmap_env(args)
 
     values = dict(
         url=args.poc,

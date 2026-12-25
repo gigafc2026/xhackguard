@@ -1515,6 +1515,204 @@ class _FakeTree:
         return ()
 
 
+class WafOptionTests(unittest.TestCase):
+    BASE_ENV = {
+        "XHG_SQLMAP_TECHNIQUE": "BEU",
+        "XHG_SQLMAP_LEVEL": "2",
+        "XHG_SQLMAP_RISK": "2",
+        "XHG_SQLMAP_TAMPER": "",
+        "XHG_SQLMAP_RANDOM_AGENT": "",
+        "XHG_SQLMAP_DBMS": "",
+    }
+
+    def _env(self, **extra):
+        values = dict(self.BASE_ENV)
+        values.update(extra)
+        return mock.patch.dict(os.environ, values)
+
+    def test_base_args_adds_tamper_dbms_and_random_agent(self):
+        headers = {"User-Agent": "MyUA", "X-Test": "1"}
+        with self._env(
+                XHG_SQLMAP_TAMPER="space2comment, between; space2comment",
+                XHG_SQLMAP_DBMS="  mysql  ",
+                XHG_SQLMAP_RANDOM_AGENT="1"):
+            command = sqlmap._base_args("http://target/item?id=1",
+                                        Path("out"), cookie="sid=abc",
+                                        headers=headers)
+            follow = sqlmap.follow_command(
+                ["python", "sqlmap.py"], "http://target/item?id=1", "dbs",
+                outdir=Path("out"))
+        self.assertEqual(command[command.index("--tamper") + 1],
+                         "space2comment,between")
+        self.assertEqual(command[command.index("--dbms") + 1], "mysql")
+        self.assertIn("--random-agent", command)
+        self.assertNotIn("--user-agent", command)
+        self.assertEqual(command[command.index("--cookie") + 1], "sid=abc")
+        self.assertIn("--tamper", follow)
+        self.assertIn("--dbms", follow)
+        self.assertIn("--random-agent", follow)
+
+    def test_base_args_omits_waf_flags_when_empty(self):
+        headers = {"User-Agent": "MyUA"}
+        for value in ("0", "false", "no", "off", ""):
+            with self._env(XHG_SQLMAP_RANDOM_AGENT=value):
+                command = sqlmap._base_args("http://target/item?id=1",
+                                            Path("out"), headers=headers)
+            self.assertNotIn("--tamper", command)
+            self.assertNotIn("--dbms", command)
+            self.assertNotIn("--random-agent", command)
+            self.assertEqual(command[command.index("--user-agent") + 1],
+                             "MyUA")
+
+    def test_random_agent_accepts_truthy_values(self):
+        for value in ("1", "true", "YES", "on"):
+            with self._env(XHG_SQLMAP_RANDOM_AGENT=value):
+                self.assertTrue(sqlmap._flag_on("XHG_SQLMAP_RANDOM_AGENT"))
+                command = sqlmap._base_args(
+                    "http://target/item?id=1", Path("out"),
+                    headers={"User-Agent": "MyUA"})
+            self.assertIn("--random-agent", command)
+            self.assertNotIn("--user-agent", command)
+
+    def test_tamper_and_dbms_cleanup(self):
+        with self._env(XHG_SQLMAP_TAMPER=",, space2hash  ;between,, ",
+                       XHG_SQLMAP_DBMS="Microsoft   SQL Server"):
+            self.assertEqual(sqlmap._tamper_scripts(),
+                             ["space2hash", "between"])
+            self.assertEqual(sqlmap._dbms_name(), "Microsoft SQL Server")
+        with self._env(XHG_SQLMAP_TAMPER="   ", XHG_SQLMAP_DBMS="  "):
+            self.assertEqual(sqlmap._tamper_scripts(), [])
+            self.assertEqual(sqlmap._dbms_name(), "")
+
+
+class WafRunTests(FakeSqlmapCase):
+    URL = "http://target/item?id=1"
+
+    def _env(self, mode, **extra):
+        values = {"XHG_SQLMAP_TECHNIQUE": "BEU", "XHG_SQLMAP_LEVEL": "2",
+                  "XHG_SQLMAP_RISK": "2", "XHG_SQLMAP_TAMPER": "",
+                  "XHG_SQLMAP_RANDOM_AGENT": "", "XHG_SQLMAP_DBMS": "",
+                  "XHG_SQLMAP_ENDPOINTS": "", "XHG_SQLMAP_PARAMS": ""}
+        values.update(extra)
+        return self.env(mode, **values)
+
+    def test_main_run_and_saved_command_use_waf_options(self):
+        logs = []
+        artifacts = self.root / "poc_out" / "target"
+        config = {
+            "url": self.URL, "cookie": "sid=topsecret",
+            "headers": {"User-Agent": "SessionUA"},
+            "artifacts_dir": str(artifacts),
+            "sqlmap_out": str(artifacts / "sqlmap"),
+        }
+        ctx = PocContext(target="http://target/", http=None, config=config,
+                         artifacts_dir=artifacts, on_log=logs.append,
+                         plugin_id="poc.sqlmap")
+        log = self.root / "args.log"
+        with self._env("injectable", FAKE_SQLMAP_LOG=str(log),
+                       XHG_SQLMAP_TAMPER="space2comment,between",
+                       XHG_SQLMAP_DBMS="mysql",
+                       XHG_SQLMAP_RANDOM_AGENT="1"):
+            sqlmap.SqlmapRun().run(ctx)
+        line = log.read_text("utf-8").splitlines()[0]
+        self.assertIn("--tamper space2comment,between", line)
+        self.assertIn("--dbms mysql", line)
+        self.assertIn("--random-agent", line)
+        self.assertNotIn("--user-agent", line)
+        saved = (artifacts / "sqlmap" / "sqlmap.txt").read_text("utf-8")
+        self.assertIn("--tamper space2comment,between", saved)
+        self.assertIn("--dbms mysql", saved)
+        self.assertIn("--random-agent", saved)
+        self.assertNotIn("topsecret", saved)
+
+    def test_follow_up_uses_waf_options_and_redacts_cookie(self):
+        with self._env("dbs", XHG_SQLMAP_TAMPER="space2comment",
+                       XHG_SQLMAP_DBMS="postgresql",
+                       XHG_SQLMAP_RANDOM_AGENT="true"):
+            result = sqlmap.follow_up(self.URL, "dbs", cookie="sid=topsecret",
+                                      headers={"User-Agent": "SessionUA"},
+                                      outdir=self.outdir)
+        self.assertTrue(result["ok"], result.get("error"))
+        command = result["command"]
+        self.assertEqual(command[command.index("--tamper") + 1],
+                         "space2comment")
+        self.assertEqual(command[command.index("--dbms") + 1], "postgresql")
+        self.assertIn("--random-agent", command)
+        self.assertNotIn("--user-agent", command)
+        saved = (self.outdir / "follow-dbs.txt").read_text("utf-8")
+        self.assertIn("--tamper space2comment", saved)
+        self.assertIn("--dbms postgresql", saved)
+        self.assertIn("--random-agent", saved)
+        self.assertNotIn("SessionUA", saved)
+        self.assertNotIn("topsecret", saved)
+        sqlmap.append_history(self.outdir, "fp", "dbs", "", result)
+        history = sqlmap.history_for(self.outdir, "fp")[0]["command"]
+        self.assertIn("--tamper space2comment", history)
+        self.assertIn("--dbms postgresql", history)
+
+
+class CliWafArgTests(unittest.TestCase):
+    NAMES = ("XHG_SQLMAP_TECHNIQUE", "XHG_SQLMAP_LEVEL",
+             "XHG_SQLMAP_RISK", "XHG_SQLMAP_TAMPER",
+             "XHG_SQLMAP_RANDOM_AGENT", "XHG_SQLMAP_DBMS",
+             "XHG_SQLMAP_ENDPOINTS", "XHG_SQLMAP_PARAMS")
+
+    def _save_env(self):
+        before = {name: os.environ.get(name) for name in self.NAMES}
+
+        def restore():
+            for name, value in before.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+
+        self.addCleanup(restore)
+
+    def test_parser_recognizes_waf_flags(self):
+        import argparse
+        from poc import cli
+        parser = argparse.ArgumentParser()
+        cli.add_arguments(parser)
+        parsed = parser.parse_args(["--sqlmap-tamper", "space2comment",
+                                    "--sqlmap-random-agent",
+                                    "--sqlmap-dbms", "mysql"])
+        self.assertEqual(parsed.sqlmap_tamper, "space2comment")
+        self.assertTrue(parsed.sqlmap_random_agent)
+        self.assertEqual(parsed.sqlmap_dbms, "mysql")
+
+    def test_apply_sqlmap_env_sets_waf_values(self):
+        from poc import cli
+        self._save_env()
+        args = SimpleNamespace(
+            sqlmap_technique="BEUQ", sqlmap_level=3, sqlmap_risk=2,
+            sqlmap_tamper="space2comment,between",
+            sqlmap_random_agent=True, sqlmap_dbms="mysql",
+            sqlmap_endpoints="/item", sqlmap_params="id")
+        cli._apply_sqlmap_env(args)
+        self.assertEqual(os.environ["XHG_SQLMAP_TECHNIQUE"], "BEUQ")
+        self.assertEqual(os.environ["XHG_SQLMAP_LEVEL"], "3")
+        self.assertEqual(os.environ["XHG_SQLMAP_RISK"], "2")
+        self.assertEqual(os.environ["XHG_SQLMAP_TAMPER"],
+                         "space2comment,between")
+        self.assertEqual(os.environ["XHG_SQLMAP_RANDOM_AGENT"], "1")
+        self.assertEqual(os.environ["XHG_SQLMAP_DBMS"], "mysql")
+        self.assertEqual(os.environ["XHG_SQLMAP_ENDPOINTS"], "/item")
+        self.assertEqual(os.environ["XHG_SQLMAP_PARAMS"], "id")
+
+    def test_apply_sqlmap_env_leaves_empty_flags_alone(self):
+        from poc import cli
+        self._save_env()
+        with mock.patch.dict(os.environ, {
+                "XHG_SQLMAP_TAMPER": "between",
+                "XHG_SQLMAP_RANDOM_AGENT": "",
+                "XHG_SQLMAP_DBMS": ""}):
+            cli._apply_sqlmap_env(SimpleNamespace())
+            self.assertEqual(os.environ["XHG_SQLMAP_TAMPER"], "between")
+            self.assertEqual(os.environ["XHG_SQLMAP_RANDOM_AGENT"], "")
+            self.assertEqual(os.environ["XHG_SQLMAP_DBMS"], "")
+
+
 class UiPickerTests(unittest.TestCase):
     URL = "http://target/item?id=1"
 
@@ -1578,6 +1776,9 @@ class UiPickerTests(unittest.TestCase):
         ext.var_sqlmap_technique = _FakeVar("BEU")
         ext.var_sqlmap_level = _FakeVar("2")
         ext.var_sqlmap_risk = _FakeVar("2")
+        ext.var_sqlmap_tamper = _FakeVar("")
+        ext.var_sqlmap_dbms = _FakeVar("")
+        ext.var_sqlmap_random_agent = _FakeVar(False)
         ext.var_cookie = _FakeVar("")
         ext.cmb_follow_pick = _FakeCombo()
         ext.btn_run = _FakeWidget()
@@ -1613,6 +1814,39 @@ class UiPickerTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         return threads
+
+    def test_sqlmap_tuning_sets_waf_env_and_clears_it(self):
+        names = ("XHG_SQLMAP_TECHNIQUE", "XHG_SQLMAP_LEVEL",
+                 "XHG_SQLMAP_RISK", "XHG_SQLMAP_TAMPER",
+                 "XHG_SQLMAP_DBMS", "XHG_SQLMAP_RANDOM_AGENT")
+        before = {name: os.environ.get(name) for name in names}
+
+        def restore():
+            for name, value in before.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+
+        self.addCleanup(restore)
+        ext = self.ext
+        ext._sqlmap_tuning = self.module.PocExt._sqlmap_tuning.__get__(
+            ext, self.module.PocExt)
+        ext.var_sqlmap_tamper.set("space2comment, between")
+        ext.var_sqlmap_dbms.set("mysql")
+        ext.var_sqlmap_random_agent.set(True)
+        self.assertEqual(ext._sqlmap_tuning(), ("BEU", 2, 2))
+        self.assertEqual(os.environ["XHG_SQLMAP_TAMPER"],
+                         "space2comment, between")
+        self.assertEqual(os.environ["XHG_SQLMAP_DBMS"], "mysql")
+        self.assertEqual(os.environ["XHG_SQLMAP_RANDOM_AGENT"], "1")
+        ext.var_sqlmap_tamper.set("")
+        ext.var_sqlmap_dbms.set("")
+        ext.var_sqlmap_random_agent.set(False)
+        ext._sqlmap_tuning()
+        self.assertEqual(os.environ["XHG_SQLMAP_TAMPER"], "")
+        self.assertEqual(os.environ["XHG_SQLMAP_DBMS"], "")
+        self.assertEqual(os.environ["XHG_SQLMAP_RANDOM_AGENT"], "")
 
     def test_pick_db_then_table_chains_tables_and_columns(self):
         threads = self._capture_threads()

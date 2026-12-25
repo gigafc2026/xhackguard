@@ -13,6 +13,9 @@ Environment:
   XHG_SQLMAP_TECHNIQUE   techniques for --technique, default BEU
   XHG_SQLMAP_LEVEL       --level 1..5, default 2
   XHG_SQLMAP_RISK        --risk 1..3, default 2
+  XHG_SQLMAP_TAMPER      comma separated tamper scripts (--tamper)
+  XHG_SQLMAP_RANDOM_AGENT 1 to add --random-agent
+  XHG_SQLMAP_DBMS        force --dbms (mysql, postgresql, mssql, ...)
   XHG_SQLI_TABLE         schema.table:col,col to dump
   XHG_SQLI_WHERE         condition for the dump
   XHG_SQLI_ROWS          row limit for the dump (--stop)
@@ -109,6 +112,24 @@ def _bounded_env(name: str, default: int, low: int, high: int) -> int:
     if raw.isdigit():
         return min(high, max(low, int(raw)))
     return default
+
+
+def _tamper_scripts() -> list:
+    raw = _env("XHG_SQLMAP_TAMPER")
+    out = []
+    for item in re.split(r"[\s,;]+", raw):
+        name = item.strip()
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
+def _flag_on(name: str) -> bool:
+    return _env(name).lower() in ("1", "true", "yes", "on")
+
+
+def _dbms_name() -> str:
+    return re.sub(r"\s+", " ", _env("XHG_SQLMAP_DBMS")).strip()
 
 
 def _injectable(output: str) -> bool:
@@ -361,10 +382,19 @@ def _base_args(url: str, outdir: Path, cookie: str = "",
         "--timeout", "20",
         "--output-dir", str(outdir),
     ]
+    tampers = _tamper_scripts()
+    if tampers:
+        command += ["--tamper", ",".join(tampers)]
+    dbms = _dbms_name()
+    if dbms:
+        command += ["--dbms", dbms]
+    random_agent = _flag_on("XHG_SQLMAP_RANDOM_AGENT")
+    if random_agent:
+        command.append("--random-agent")
     if cookie:
         command += ["--cookie", str(cookie)]
     for key, value in (headers or {}).items():
-        if str(key).lower() == "user-agent":
+        if str(key).lower() == "user-agent" and not random_agent:
             command += ["--user-agent", str(value)]
     if urlsplit(url).scheme == "https":
         command += ["--force-ssl"]
