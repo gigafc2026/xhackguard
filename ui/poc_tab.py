@@ -289,7 +289,7 @@ class PocTab(PocExt, ttk.Frame):
         self.chk_confirm.pack(side="left")
         ttk.Label(
             safety,
-            text=(f"Active run: scope file required, request limit "
+            text=(f"Active run: scope file required, request limit default "
                   f"{DEFAULT_MAX_REQUESTS} (max {HARD_MAX_REQUESTS})"),
             foreground=FG_DIM).pack(side="left", padx=(10, 0))
 
