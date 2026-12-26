@@ -576,8 +576,8 @@ The PoC tab mirrors the flags above and adds a Requests pane:
   out-of-scope subresources are blocked without spending budget. When the limit
   is reached, later subresources are aborted and the log shows `bootstrap
   request limit reached`. If the browser route cannot be installed, warm-up
-  falls back to one request, or skips `goto` when the budget is empty. The
-  leftover budget after bootstrap becomes the module request limit
+  falls back to one counted navigation, or skips `goto` when the budget is
+  empty. The leftover budget after bootstrap becomes the module request limit
 
 - `Auto` next to the login fields replaces the Login URL box; it still needs
   account A, and the manual URL wins if both are filled
