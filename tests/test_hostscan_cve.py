@@ -17,21 +17,36 @@ from hostscan.cve.cache import CveCache  # noqa: E402
 from hostscan.cve.feeds import parse_nginx_advisories  # noqa: E402
 from hostscan.cve.matcher import CveEngine, match_sort_key  # noqa: E402
 from hostscan.cve.products import (  # noqa: E402
+    BIND,
     CADDY,
+    CYRUS_IMAP,
+    DNSMASQ,
+    DOVECOT,
+    ELASTICSEARCH,
+    EXIM,
+    FILEZILLA_SERVER,
     GUNICORN,
     JETTY_ECLIPSE,
     JETTY_LEGACY,
     MARIADB,
+    MEMCACHED,
+    MICROSOFT_SQL_SERVER,
     MONGODB,
     MYSQL,
     MYSQL_LEGACY,
     NGINX,
     OPENRESTY,
     OPENSSH,
+    POSTFIX,
     POSTGRESQL,
+    PROFTPD,
+    PUREFTPD,
     REDIS,
+    SENDMAIL,
     TOMCAT,
     TORNADO,
+    UNBOUND,
+    VSFTPD,
     WERKZEUG,
     has_distro_suffix,
     products_for,
@@ -481,6 +496,13 @@ class EngineOfflineTests(unittest.TestCase):
                          confidence=CONFIDENCE_HIGH,
                          version_confidence="none"),
              "RFB protocol version"),
+            (ServiceInfo(name="telnet", confidence=CONFIDENCE_HIGH,
+                         version_confidence="none"),
+             "IAC option negotiation"),
+            (ServiceInfo(name="docker", product="Docker Engine",
+                         version="24.0.7", confidence=CONFIDENCE_HIGH,
+                         version_confidence=CONFIDENCE_HIGH),
+             "not in the stage-2 product map"),
             (ServiceInfo(name="http", product="nginx", version="1.24.0",
                          confidence=CONFIDENCE_LOW,
                          version_confidence=CONFIDENCE_HIGH),
@@ -788,6 +810,167 @@ class ExpandedProductMapTests(unittest.TestCase):
                     "nvd:mariadb:mariadb", "nvd:postgresql:postgresql",
                     "nvd:redis:redis", "nvd:mongodb:mongodb"):
             self.assertEqual(engine.feed_status[key]["status"], "cache")
+
+
+class CommonServiceProductMapTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+
+    def test_probe_parsers_feed_common_service_product_map(self):
+        from hostscan import probes
+        from tests.hostscan_support import (
+            dns_txt_response,
+            mssql_prelogin_response,
+        )
+        vsftpd = probes.parse_ftp_banner(b"220 (vsFTPd 3.0.5)\r\n")
+        self.assertEqual(products_for(vsftpd), [VSFTPD])
+        proftpd = probes.parse_ftp_banner(
+            b"220 ProFTPD 1.3.5 Server (Debian)\r\n")
+        self.assertEqual(products_for(proftpd), [PROFTPD])
+        self.assertTrue(has_distro_suffix(proftpd))
+        pure = probes.parse_ftp_banner(
+            b"220---------- Welcome to Pure-FTPd [privsep] ----------\r\n")
+        self.assertEqual(pure.product, "Pure-FTPd")
+        self.assertEqual(pure.version, "")
+        self.assertEqual(products_for(pure), [])
+        filezilla = probes.parse_ftp_banner(b"220-FileZilla Server 1.7.2\r\n")
+        self.assertEqual(products_for(filezilla), [FILEZILLA_SERVER])
+        exim = probes.parse_smtp_banner(b"220 mx ESMTP Exim 4.96 Ubuntu\r\n")
+        self.assertEqual(products_for(exim), [EXIM])
+        self.assertTrue(has_distro_suffix(exim))
+        postfix = probes.parse_smtp_banner(
+            b"220 mx ESMTP Postfix (Ubuntu)\r\n")
+        self.assertEqual(postfix.product, "Postfix")
+        self.assertEqual(products_for(postfix), [])
+        sendmail = probes.parse_smtp_banner(
+            b"220 mx ESMTP Sendmail 8.17.1/8.17.1; Wed, 1 Jan 2025\r\n")
+        self.assertEqual(products_for(sendmail), [SENDMAIL])
+        dovecot = probes.parse_pop3_banner(b"+OK Dovecot 2.3.16 ready.\r\n")
+        self.assertEqual(products_for(dovecot), [DOVECOT])
+        imap = probes.parse_imap_banner(
+            b"* OK [CAPABILITY IMAP4rev1] Cyrus IMAP 3.2.7 server ready\r\n")
+        self.assertEqual(products_for(imap), [CYRUS_IMAP])
+        bind = probes.parse_dns_response(
+            dns_txt_response("9.18.24-1ubuntu1.2"))
+        self.assertEqual(products_for(bind), [BIND])
+        self.assertTrue(has_distro_suffix(bind))
+        dnsmasq = probes.parse_dns_response(dns_txt_response("dnsmasq-2.89"))
+        self.assertEqual(products_for(dnsmasq), [DNSMASQ])
+        unbound = probes.parse_dns_response(
+            dns_txt_response("unbound 1.17.1"))
+        self.assertEqual(products_for(unbound), [UNBOUND])
+        memcached = probes.parse_memcached_response(b"VERSION 1.6.17\r\n")
+        self.assertEqual(products_for(memcached), [MEMCACHED])
+        mssql = probes.parse_mssql_prelogin(
+            mssql_prelogin_response(15, 0, 2000, 5))
+        self.assertEqual(products_for(mssql), [MICROSOFT_SQL_SERVER])
+        body = json.dumps({
+            "version": {"number": "8.11.3"},
+            "tagline": "You Know, for Search",
+        }).encode()
+        raw = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n"
+               + body)
+        elastic = probes.parse_elasticsearch_response(raw)
+        self.assertEqual(products_for(elastic), [ELASTICSEARCH])
+        telnet = probes.parse_telnet_banner(b"\xff\xfd\x18\xff\xfb\x01")
+        self.assertEqual(products_for(telnet), [])
+        self.assertIn("IAC option negotiation", unmatchable_reason(telnet))
+        docker_body = json.dumps({
+            "Version": "24.0.7", "ApiVersion": "1.43",
+            "Os": "linux", "Arch": "amd64",
+        }).encode()
+        docker_raw = (b"HTTP/1.1 200 OK\r\nServer: Docker/24.0.7 (linux)\r\n"
+                      b"\r\n" + docker_body)
+        docker = probes.parse_docker_response(docker_raw)
+        self.assertEqual(docker.version, "24.0.7")
+        self.assertEqual(products_for(docker), [])
+        self.assertIn("not in the stage-2 product map",
+                      unmatchable_reason(docker))
+        mssql_old = probes.parse_mssql_prelogin(
+            mssql_prelogin_response(10, 50, 6000, 0))
+        self.assertEqual(products_for(mssql_old), [])
+        self.assertIn("no software version was disclosed",
+                      unmatchable_reason(mssql_old))
+
+    def test_engine_matches_common_services_from_cache(self):
+        cache_dir = self.tmp / "common-cache"
+        cache = CveCache(cache_dir)
+
+        def doc_for(ref, cve_id, start, end):
+            entry = {
+                "criteria": (f"cpe:2.3:a:{ref.vendor}:{ref.product}:*"
+                             ":*:*:*:*:*:*:*"),
+                "version": "*",
+                "version_start_including": start,
+                "version_start_excluding": "",
+                "version_end_including": "",
+                "version_end_excluding": end,
+                "conditional": False,
+            }
+            return {
+                "source": "nvd", "vendor": ref.vendor,
+                "product": ref.product, "fetched_at": 1000.0,
+                "count": 1,
+                "cves": [{
+                    "id": cve_id,
+                    "description": f"{ref.display} fixture",
+                    "affected": [entry], "references": [],
+                    "vendor_advisories": [],
+                }],
+            }
+
+        def svc(name, product, version):
+            return ServiceInfo(
+                name=name, product=product, version=version,
+                confidence=CONFIDENCE_HIGH,
+                version_confidence=CONFIDENCE_HIGH)
+
+        cases = [
+            (VSFTPD, "CVE-2099-3001", "3.0.0", "3.0.6",
+             svc("ftp", "vsftpd", "3.0.5")),
+            (PROFTPD, "CVE-2099-3002", "1.3.0", "1.3.6",
+             svc("ftp", "ProFTPD", "1.3.5")),
+            (PUREFTPD, "CVE-2099-3003", "1.0.0", "1.0.50",
+             svc("ftp", "Pure-FTPd", "1.0.49")),
+            (FILEZILLA_SERVER, "CVE-2099-3004", "1.7.0", "1.7.3",
+             svc("ftp", "FileZilla Server", "1.7.2")),
+            (POSTFIX, "CVE-2099-3005", "3.7.0", "3.7.10",
+             svc("smtp", "Postfix", "3.7.9")),
+            (EXIM, "CVE-2099-3006", "4.90", "4.97",
+             svc("smtp", "Exim", "4.96")),
+            (SENDMAIL, "CVE-2099-3007", "8.17.0", "8.17.2",
+             svc("smtp", "Sendmail", "8.17.1")),
+            (DOVECOT, "CVE-2099-3008", "2.3.0", "2.3.20",
+             svc("pop3", "Dovecot", "2.3.16")),
+            (CYRUS_IMAP, "CVE-2099-3009", "3.2.0", "3.2.8",
+             svc("imap", "Cyrus IMAP", "3.2.7")),
+            (BIND, "CVE-2099-3010", "9.18.0", "9.18.25",
+             svc("dns", "BIND", "9.18.24")),
+            (DNSMASQ, "CVE-2099-3011", "2.80", "2.90",
+             svc("dns", "dnsmasq", "2.89")),
+            (UNBOUND, "CVE-2099-3012", "1.17.0", "1.17.2",
+             svc("dns", "Unbound", "1.17.1")),
+            (MEMCACHED, "CVE-2099-3013", "1.6.0", "1.6.18",
+             svc("memcached", "Memcached", "1.6.17")),
+            (ELASTICSEARCH, "CVE-2099-3014", "8.11.0", "8.11.4",
+             svc("elasticsearch", "Elasticsearch", "8.11.3")),
+            (MICROSOFT_SQL_SERVER, "CVE-2099-3015", "2019", "2020",
+             svc("mssql", "Microsoft SQL Server", "2019")),
+        ]
+        for ref, cve_id, start, end, _service in cases:
+            cache.write_product(ref, doc_for(ref, cve_id, start, end))
+        engine = CveEngine(cache_dir, offline=True, now=1010.0,
+                           fetcher=boom_fetcher, nvd_min_interval=0)
+        for ref, cve_id, _start, _end, service in cases:
+            with self.subTest(product=ref.display):
+                assessment = engine.assess_service(service)
+                self.assertTrue(assessment.checked)
+                self.assertEqual(assessment.product, ref.key)
+                self.assertEqual(match_ids(assessment), [cve_id])
+                status = engine.feed_status[f"nvd:{ref.key}"]
+                self.assertEqual(status["status"], "cache")
 
 
 class ReportCveTests(unittest.TestCase):

@@ -22,9 +22,14 @@ from hostscan.models import (  # noqa: E402
 )
 from tests.hostscan_support import (  # noqa: E402
     RawTCPServer,
+    dns_handler,
+    dns_txt_response,
     http_handler,
+    memcached_handler,
     mongodb_handler,
     mongodb_reply,
+    mssql_handler,
+    mssql_prelogin_response,
     mysql_greeting_packet,
     mysql_handler,
     postgres_handler,
@@ -65,8 +70,20 @@ class RoleTests(unittest.TestCase):
         self.assertEqual(probes.role_for_port(6379), "redis")
         self.assertEqual(probes.role_for_port(27017), "mongodb")
         self.assertEqual(probes.role_for_port(5900), "vnc")
+        self.assertEqual(probes.role_for_port(21), "ftp")
+        self.assertEqual(probes.role_for_port(25), "smtp")
+        self.assertEqual(probes.role_for_port(587), "smtp")
+        self.assertEqual(probes.role_for_port(23), "telnet")
+        self.assertEqual(probes.role_for_port(53), "dns")
+        self.assertEqual(probes.role_for_port(110), "pop3")
+        self.assertEqual(probes.role_for_port(143), "imap")
+        self.assertEqual(probes.role_for_port(1433), "mssql")
+        self.assertEqual(probes.role_for_port(9200), "elasticsearch")
+        self.assertEqual(probes.role_for_port(11211), "memcached")
+        self.assertEqual(probes.role_for_port(2375), "docker")
         self.assertEqual(probes.role_for_port(5901), "")
         self.assertEqual(probes.role_for_port(3307), "")
+        self.assertEqual(probes.role_for_port(2121), "")
 
     def test_hint_for_port_is_low_confidence(self):
         hint = probes.hint_for_port(3306)
@@ -720,6 +737,501 @@ class VncTests(unittest.TestCase):
         self.assertEqual(info.confidence, CONFIDENCE_HIGH)
 
 
+class FtpTests(unittest.TestCase):
+    def test_parse_vsftpd_banner(self):
+        info = probes.parse_ftp_banner(b"220 (vsFTPd 3.0.5)\r\n")
+        self.assertEqual(info.name, "ftp")
+        self.assertEqual(info.product, "vsftpd")
+        self.assertEqual(info.version, "3.0.5")
+        self.assertEqual(info.confidence, CONFIDENCE_HIGH)
+        self.assertEqual(info.version_confidence, CONFIDENCE_HIGH)
+        self.assertEqual(info.details["ftp_probe"], "banner")
+        self.assertIn("no login attempted", info.reason)
+        json.dumps(info.to_dict())
+
+    def test_parse_proftpd_with_distro_comment(self):
+        info = probes.parse_ftp_banner(
+            b"220 ProFTPD 1.3.5 Server (Debian) [::ffff:192.0.2.10]\r\n")
+        self.assertEqual(info.product, "ProFTPD")
+        self.assertEqual(info.version, "1.3.5")
+        self.assertEqual(info.details["comment"], "Debian")
+
+    def test_parse_pure_ftpd_without_version(self):
+        info = probes.parse_ftp_banner(
+            b"220---------- Welcome to Pure-FTPd [privsep] [TLS] ----------\r\n")
+        self.assertEqual(info.name, "ftp")
+        self.assertEqual(info.product, "Pure-FTPd")
+        self.assertEqual(info.version, "")
+        self.assertEqual(info.confidence, CONFIDENCE_HIGH)
+        self.assertEqual(info.version_confidence, CONFIDENCE_NONE)
+
+    def test_parse_filezilla_and_microsoft_banners(self):
+        fz = probes.parse_ftp_banner(
+            b"220-FileZilla Server 1.7.2\r\n"
+            b"220 please visit https://filezilla-project.org/\r\n")
+        self.assertEqual(fz.product, "FileZilla Server")
+        self.assertEqual(fz.version, "1.7.2")
+        ms = probes.parse_ftp_banner(b"220 Microsoft FTP Service\r\n")
+        self.assertEqual(ms.product, "Microsoft FTP Service")
+        self.assertEqual(ms.version, "")
+
+    def test_strict_mode_needs_ftp_marker(self):
+        raw = b"220 Welcome to the file area\r\n"
+        self.assertEqual(probes.parse_ftp_banner(raw).name, "ftp")
+        self.assertIsNone(probes.parse_ftp_banner(raw, strict=True))
+
+    def test_parse_non_ftp_banners_are_rejected(self):
+        for raw in (b"", b"220 mail.example ESMTP Postfix\r\n",
+                    b"HTTP/1.1 200 OK\r\n\r\n",
+                    b"SSH-2.0-OpenSSH_9.6\r\n", b"+OK Dovecot ready.\r\n"):
+            with self.subTest(raw=raw):
+                self.assertIsNone(probes.parse_ftp_banner(raw))
+
+    def test_probe_ftp_loopback(self):
+        banner = b"220 (vsFTPd 3.0.5)\r\n"
+        with RawTCPServer(lambda conn: conn.sendall(banner)) as server:
+            info = probes.probe_ftp("127.0.0.1", server.port, timeout=1.0)
+        self.assertEqual(info.name, "ftp")
+        self.assertEqual(info.product, "vsftpd")
+        self.assertEqual(info.version, "3.0.5")
+
+
+class SmtpTests(unittest.TestCase):
+    def test_parse_postfix_banner_with_distro_comment(self):
+        info = probes.parse_smtp_banner(
+            b"220 mail.example ESMTP Postfix (Ubuntu)\r\n")
+        self.assertEqual(info.name, "smtp")
+        self.assertEqual(info.product, "Postfix")
+        self.assertEqual(info.version, "")
+        self.assertEqual(info.confidence, CONFIDENCE_HIGH)
+        self.assertEqual(info.version_confidence, CONFIDENCE_NONE)
+        self.assertEqual(info.details["comment"], "Ubuntu")
+        self.assertIn("no EHLO", info.reason)
+        json.dumps(info.to_dict())
+
+    def test_parse_exim_banner(self):
+        info = probes.parse_smtp_banner(
+            b"220 mx.example ESMTP Exim 4.96 Ubuntu\r\n")
+        self.assertEqual(info.product, "Exim")
+        self.assertEqual(info.version, "4.96")
+        self.assertEqual(info.version_confidence, CONFIDENCE_HIGH)
+        self.assertEqual(info.details["comment"], "Ubuntu")
+
+    def test_parse_sendmail_and_microsoft_banners(self):
+        sm = probes.parse_smtp_banner(
+            b"220 mx.example ESMTP Sendmail 8.17.1/8.17.1; "
+            b"Wed, 1 Jan 2025\r\n")
+        self.assertEqual(sm.product, "Sendmail")
+        self.assertEqual(sm.version, "8.17.1")
+        ms = probes.parse_smtp_banner(
+            b"220 mx.example Microsoft ESMTP MAIL Service, "
+            b"Version: 10.0.17763.1 ready\r\n")
+        self.assertEqual(ms.product, "Microsoft ESMTP")
+        self.assertEqual(ms.version, "")
+        self.assertEqual(ms.details["smtp_windows_version"], "10.0.17763.1")
+
+    def test_parse_generic_smtp_banner(self):
+        info = probes.parse_smtp_banner(b"220 mail.example ESMTP ready\r\n")
+        self.assertEqual(info.name, "smtp")
+        self.assertEqual(info.product, "")
+        self.assertEqual(info.version, "")
+        self.assertEqual(info.confidence, CONFIDENCE_HIGH)
+
+    def test_parse_non_smtp_banners_are_rejected(self):
+        for raw in (b"", b"220 (vsFTPd 3.0.5)\r\n",
+                    b"HTTP/1.1 200 OK\r\n\r\n", b"+OK Dovecot ready.\r\n"):
+            with self.subTest(raw=raw):
+                self.assertIsNone(probes.parse_smtp_banner(raw))
+
+    def test_probe_smtp_loopback(self):
+        banner = b"220 mail.example ESMTP Postfix\r\n"
+        with RawTCPServer(lambda conn: conn.sendall(banner)) as server:
+            info = probes.probe_smtp("127.0.0.1", server.port, timeout=1.0)
+        self.assertEqual(info.name, "smtp")
+        self.assertEqual(info.product, "Postfix")
+
+
+class TelnetTests(unittest.TestCase):
+    def test_parse_iac_negotiation(self):
+        raw = b"\xff\xfd\x18\xff\xfd\x20\xff\xfb\x01"
+        info = probes.parse_telnet_banner(raw)
+        self.assertEqual(info.name, "telnet")
+        self.assertEqual(info.product, "")
+        self.assertEqual(info.version, "")
+        self.assertEqual(info.confidence, CONFIDENCE_HIGH)
+        self.assertEqual(info.version_confidence, CONFIDENCE_NONE)
+        self.assertEqual(info.details["telnet_iac_commands"], 3)
+        self.assertEqual(info.details["telnet_first_iac"], "DO")
+        self.assertIn("no login attempted", info.reason)
+        json.dumps(info.to_dict())
+
+    def test_parse_non_telnet_is_rejected(self):
+        for raw in (b"", b"login: ", b"User Access Verification\r\n",
+                    b"SSH-2.0-OpenSSH_9.6\r\n", b"\xff\x00"):
+            with self.subTest(raw=raw):
+                self.assertIsNone(probes.parse_telnet_banner(raw))
+
+    def test_probe_telnet_loopback(self):
+        banner = b"\xff\xfd\x18\xff\xfb\x01"
+        with RawTCPServer(lambda conn: conn.sendall(banner)) as server:
+            info = probes.probe_telnet("127.0.0.1", server.port, timeout=1.0)
+        self.assertEqual(info.name, "telnet")
+        self.assertEqual(info.confidence, CONFIDENCE_HIGH)
+
+
+class DnsTests(unittest.TestCase):
+    def test_build_dns_version_query(self):
+        packet = probes.build_dns_version_query()
+        length = struct.unpack(">H", packet[:2])[0]
+        self.assertEqual(length, len(packet) - 2)
+        ident, flags, qd, an, ns, ar = struct.unpack(">HHHHHH", packet[2:14])
+        self.assertEqual(ident, 0x5847)
+        self.assertEqual(flags, 0)
+        self.assertEqual((qd, an, ns, ar), (1, 0, 0, 0))
+        self.assertTrue(
+            packet.endswith(b"\x07version\x04bind\x00\x00\x10\x00\x03"))
+
+    def test_parse_bind_version(self):
+        info = probes.parse_dns_response(dns_txt_response("9.18.24"))
+        self.assertEqual(info.name, "dns")
+        self.assertEqual(info.product, "BIND")
+        self.assertEqual(info.version, "9.18.24")
+        self.assertEqual(info.confidence, CONFIDENCE_HIGH)
+        self.assertEqual(info.version_confidence, CONFIDENCE_HIGH)
+        self.assertEqual(info.details["dns_version_txt"], "9.18.24")
+        self.assertEqual(info.details["dns_rcode_name"], "NOERROR")
+        self.assertIn("no login attempted", info.reason)
+        json.dumps(info.to_dict())
+
+    def test_parse_bind_with_distro_suffix(self):
+        info = probes.parse_dns_response(
+            dns_txt_response("9.18.24-1ubuntu1.2-Ubuntu"))
+        self.assertEqual(info.product, "BIND")
+        self.assertEqual(info.version, "9.18.24")
+        self.assertIn("ubuntu", info.details["comment"].lower())
+
+    def test_parse_dnsmasq_and_unbound(self):
+        dnsmasq = probes.parse_dns_response(
+            dns_txt_response("dnsmasq-2.89"))
+        self.assertEqual(dnsmasq.product, "dnsmasq")
+        self.assertEqual(dnsmasq.version, "2.89")
+        unbound = probes.parse_dns_response(
+            dns_txt_response("unbound 1.17.1"))
+        self.assertEqual(unbound.product, "Unbound")
+        self.assertEqual(unbound.version, "1.17.1")
+
+    def test_parse_refused_response_still_identifies_dns(self):
+        info = probes.parse_dns_response(dns_txt_response(None, rcode=5))
+        self.assertEqual(info.name, "dns")
+        self.assertEqual(info.version, "")
+        self.assertEqual(info.confidence, CONFIDENCE_HIGH)
+        self.assertEqual(info.version_confidence, CONFIDENCE_NONE)
+        self.assertIn("REFUSED", info.reason)
+        self.assertIn("no login attempted", info.reason)
+
+    def test_parse_non_dns_response_is_rejected(self):
+        wrong_id = dns_txt_response("9.18.24", request_id=1)
+        no_qr = bytearray(dns_txt_response("9.18.24"))
+        no_qr[2] &= 0x7F
+        wrong_q = dns_txt_response("9.18.24", qtype=1)
+        for raw in (b"", b"HTTP/1.1 200 OK\r\n\r\n",
+                    b"SSH-2.0-OpenSSH_9\r\n", wrong_id,
+                    bytes(no_qr), wrong_q):
+            with self.subTest(raw=raw[:24]):
+                self.assertIsNone(probes.parse_dns_response(raw))
+
+    def test_probe_dns_loopback(self):
+        requests = []
+        reply = dns_txt_response("9.18.24")
+        with RawTCPServer(dns_handler(reply, requests)) as server:
+            info = probes.probe_dns("127.0.0.1", server.port, timeout=1.0)
+        self.assertEqual(info.product, "BIND")
+        self.assertEqual(info.version, "9.18.24")
+        self.assertEqual(requests, [probes.build_dns_version_query()])
+
+
+class Pop3Tests(unittest.TestCase):
+    def test_parse_dovecot_banner(self):
+        info = probes.parse_pop3_banner(
+            b"+OK Dovecot (Ubuntu) ready.\r\n")
+        self.assertEqual(info.name, "pop3")
+        self.assertEqual(info.product, "Dovecot")
+        self.assertEqual(info.version, "")
+        self.assertEqual(info.confidence, CONFIDENCE_HIGH)
+        self.assertEqual(info.version_confidence, CONFIDENCE_NONE)
+        self.assertEqual(info.details["comment"], "Ubuntu")
+        self.assertIn("no login attempted", info.reason)
+        json.dumps(info.to_dict())
+
+    def test_parse_pop3_with_version(self):
+        info = probes.parse_pop3_banner(
+            b"+OK Dovecot 2.3.16 ready.\r\n")
+        self.assertEqual(info.product, "Dovecot")
+        self.assertEqual(info.version, "2.3.16")
+        self.assertEqual(info.version_confidence, CONFIDENCE_HIGH)
+
+    def test_parse_non_pop3_is_rejected(self):
+        for raw in (b"", b"-ERR not ready\r\n",
+                    b"* OK Dovecot ready.\r\n", b"220 (vsFTPd 3.0.5)\r\n",
+                    b"HTTP/1.1 200 OK\r\n\r\n"):
+            with self.subTest(raw=raw):
+                self.assertIsNone(probes.parse_pop3_banner(raw))
+
+    def test_probe_pop3_loopback(self):
+        banner = b"+OK Dovecot ready.\r\n"
+        with RawTCPServer(lambda conn: conn.sendall(banner)) as server:
+            info = probes.probe_pop3("127.0.0.1", server.port, timeout=1.0)
+        self.assertEqual(info.name, "pop3")
+        self.assertEqual(info.product, "Dovecot")
+
+
+class ImapTests(unittest.TestCase):
+    def test_parse_dovecot_banner(self):
+        raw = (b"* OK [CAPABILITY IMAP4rev1 LITERAL+ AUTH=PLAIN] Dovecot "
+               b"ready.\r\n")
+        info = probes.parse_imap_banner(raw)
+        self.assertEqual(info.name, "imap")
+        self.assertEqual(info.product, "Dovecot")
+        self.assertEqual(info.version, "")
+        self.assertEqual(info.confidence, CONFIDENCE_HIGH)
+        self.assertEqual(info.version_confidence, CONFIDENCE_NONE)
+        self.assertIn("no login attempted", info.reason)
+        json.dumps(info.to_dict())
+
+    def test_parse_cyrus_banner(self):
+        raw = (b"* OK [CAPABILITY IMAP4rev1] Cyrus IMAP 3.2.7 server "
+               b"ready\r\n")
+        info = probes.parse_imap_banner(raw)
+        self.assertEqual(info.product, "Cyrus IMAP")
+        self.assertEqual(info.version, "3.2.7")
+        self.assertEqual(info.version_confidence, CONFIDENCE_HIGH)
+
+    def test_parse_non_imap_is_rejected(self):
+        for raw in (b"", b"+OK Dovecot ready.\r\n",
+                    b"HTTP/1.1 200 OK\r\n\r\n", b"* NO login required\r\n"):
+            with self.subTest(raw=raw):
+                self.assertIsNone(probes.parse_imap_banner(raw))
+
+    def test_probe_imap_loopback(self):
+        banner = b"* OK [CAPABILITY IMAP4rev1] Dovecot ready.\r\n"
+        with RawTCPServer(lambda conn: conn.sendall(banner)) as server:
+            info = probes.probe_imap("127.0.0.1", server.port, timeout=1.0)
+        self.assertEqual(info.name, "imap")
+        self.assertEqual(info.product, "Dovecot")
+
+
+class MssqlTests(unittest.TestCase):
+    def test_build_mssql_prelogin_request(self):
+        packet = probes.build_mssql_prelogin()
+        self.assertEqual(packet[0], 0x12)
+        self.assertEqual(packet[1], 0x01)
+        length = struct.unpack_from(">H", packet, 2)[0]
+        self.assertEqual(length, len(packet))
+        self.assertEqual(len(packet), 26)
+        payload = packet[8:]
+        self.assertEqual(payload[0:5],
+                         b"\x00" + struct.pack(">HH", 11, 6))
+        self.assertEqual(payload[10], 0xFF)
+
+    def test_parse_sql_server_2019(self):
+        info = probes.parse_mssql_prelogin(
+            mssql_prelogin_response(15, 0, 2000, 5, encryption=0))
+        self.assertEqual(info.name, "mssql")
+        self.assertEqual(info.product, "Microsoft SQL Server")
+        self.assertEqual(info.version, "2019")
+        self.assertEqual(info.confidence, CONFIDENCE_HIGH)
+        self.assertEqual(info.version_confidence, CONFIDENCE_HIGH)
+        self.assertEqual(info.details["mssql_build_version"], "15.0.2000.5")
+        self.assertEqual(info.details["mssql_encryption"], 0)
+        self.assertIn("no login attempted", info.reason)
+        json.dumps(info.to_dict())
+
+    def test_parse_sql_server_2022(self):
+        info = probes.parse_mssql_prelogin(
+            mssql_prelogin_response(16, 0, 1000, 6))
+        self.assertEqual(info.version, "2022")
+
+    def test_parse_unknown_sql_release_keeps_build_only(self):
+        info = probes.parse_mssql_prelogin(
+            mssql_prelogin_response(10, 50, 6000, 0))
+        self.assertEqual(info.product, "Microsoft SQL Server")
+        self.assertEqual(info.version, "")
+        self.assertEqual(info.version_confidence, CONFIDENCE_NONE)
+        self.assertEqual(info.details["mssql_build_version"], "10.50.6000")
+
+    def test_parse_non_mssql_response_is_rejected(self):
+        truncated = mssql_prelogin_response(15, 0, 2000, 5)[:9]
+        old_major = mssql_prelogin_response(5, 0, 1000, 0)
+        for raw in (b"", b"HTTP/1.1 200 OK\r\n\r\n",
+                    b"SSH-2.0-OpenSSH_9.6\r\n", truncated, old_major):
+            with self.subTest(raw=raw[:16]):
+                self.assertIsNone(probes.parse_mssql_prelogin(raw))
+
+    def test_probe_mssql_loopback(self):
+        requests = []
+        reply = mssql_prelogin_response(15, 0, 2000, 5)
+        with RawTCPServer(mssql_handler(reply, requests)) as server:
+            info = probes.probe_mssql("127.0.0.1", server.port, timeout=1.0)
+        self.assertEqual(info.name, "mssql")
+        self.assertEqual(info.version, "2019")
+        self.assertEqual(requests, [probes.build_mssql_prelogin()])
+
+
+class MemcachedTests(unittest.TestCase):
+    def test_build_memcached_version_command(self):
+        self.assertEqual(probes.build_memcached_version_command(),
+                         b"version\r\n")
+
+    def test_parse_memcached_version(self):
+        info = probes.parse_memcached_response(b"VERSION 1.6.17\r\n")
+        self.assertEqual(info.name, "memcached")
+        self.assertEqual(info.product, "Memcached")
+        self.assertEqual(info.version, "1.6.17")
+        self.assertEqual(info.confidence, CONFIDENCE_HIGH)
+        self.assertEqual(info.version_confidence, CONFIDENCE_HIGH)
+        self.assertEqual(info.details["memcached_probe"], "version")
+        self.assertIn("no write command", info.reason)
+        json.dumps(info.to_dict())
+
+    def test_parse_memcached_with_distro_suffix(self):
+        info = probes.parse_memcached_response(b"VERSION 1.6.24-1ubuntu\r\n")
+        self.assertEqual(info.version, "1.6.24")
+        self.assertEqual(info.details["comment"], "1ubuntu")
+
+    def test_parse_non_memcached_is_rejected(self):
+        for raw in (b"", b"ERROR\r\n", b"END\r\n", b"STORED\r\n",
+                    b"VERSION\r\n", b"HTTP/1.1 200 OK\r\n\r\n"):
+            with self.subTest(raw=raw):
+                self.assertIsNone(probes.parse_memcached_response(raw))
+
+    def test_probe_memcached_loopback(self):
+        requests = []
+        with RawTCPServer(memcached_handler(b"VERSION 1.6.17\r\n",
+                                            requests)) as server:
+            info = probes.probe_memcached("127.0.0.1", server.port,
+                                          timeout=1.0)
+        self.assertEqual(info.name, "memcached")
+        self.assertEqual(info.version, "1.6.17")
+        self.assertEqual(requests, [b"version\r\n"])
+        self.assertNotIn(b"set", requests[0].lower())
+
+
+def _http_bytes(body: bytes, headers=None, status: str = "200 OK") -> bytes:
+    extra = "".join(f"{key}: {value}\r\n"
+                    for key, value in (headers or {}).items())
+    head = (f"HTTP/1.1 {status}\r\n{extra}"
+            f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n")
+    return head.encode("ascii") + body
+
+
+class ElasticsearchTests(unittest.TestCase):
+    def test_parse_elasticsearch_version(self):
+        body = json.dumps({
+            "name": "node-1", "cluster_name": "prod",
+            "version": {"number": "8.11.3", "build_flavor": "default"},
+            "tagline": "You Know, for Search",
+        }).encode()
+        raw = _http_bytes(body, {"Content-Type": "application/json"})
+        info = probes.parse_elasticsearch_response(raw)
+        self.assertEqual(info.name, "elasticsearch")
+        self.assertEqual(info.product, "Elasticsearch")
+        self.assertEqual(info.version, "8.11.3")
+        self.assertEqual(info.confidence, CONFIDENCE_HIGH)
+        self.assertEqual(info.version_confidence, CONFIDENCE_HIGH)
+        self.assertEqual(info.details["elasticsearch_cluster_name"], "prod")
+        self.assertEqual(info.details["http_status"], 200)
+        self.assertIn("no login or write request", info.reason)
+        json.dumps(info.to_dict())
+
+    def test_parse_elasticsearch_auth_required(self):
+        raw = _http_bytes(b"", {"X-Elastic-Product": "Elasticsearch"},
+                          status="401 Unauthorized")
+        info = probes.parse_elasticsearch_response(raw)
+        self.assertEqual(info.name, "elasticsearch")
+        self.assertEqual(info.version, "")
+        self.assertEqual(info.confidence, CONFIDENCE_HIGH)
+        self.assertEqual(info.version_confidence, CONFIDENCE_NONE)
+        self.assertIn("no login attempted", info.reason)
+
+    def test_parse_non_elasticsearch_is_rejected(self):
+        nginx = _http_bytes(b'{"version": {"number": "1.0"}}',
+                            {"Server": "nginx/1.24.0"})
+        generic = _http_bytes(b'{"status": "ok"}')
+        for raw in (b"", b"HTTP/1.1 200 OK\r\n\r\n", nginx, generic):
+            with self.subTest(raw=raw[:24]):
+                self.assertIsNone(probes.parse_elasticsearch_response(raw))
+
+    def test_probe_elasticsearch_loopback(self):
+        body = json.dumps({
+            "name": "n", "cluster_name": "c",
+            "version": {"number": "7.17.18"},
+            "tagline": "You Know, for Search",
+        }).encode()
+        response = _http_bytes(body, {"Content-Type": "application/json"})
+        requests = []
+        with RawTCPServer(http_handler(response, requests)) as server:
+            info = probes.probe_elasticsearch(
+                "127.0.0.1", server.port, hostname="es.example.com",
+                timeout=1.0)
+        self.assertEqual(info.name, "elasticsearch")
+        self.assertEqual(info.version, "7.17.18")
+        self.assertTrue(requests[0].startswith(b"GET / HTTP/1.0\r\n"))
+        self.assertNotIn(b"POST", requests[0])
+
+
+class DockerTests(unittest.TestCase):
+    def test_parse_docker_version(self):
+        body = json.dumps({
+            "Platform": {"Name": "Docker Engine - Community"},
+            "Version": "24.0.7", "ApiVersion": "1.43",
+            "MinAPIVersion": "1.12", "Os": "linux", "Arch": "amd64",
+        }).encode()
+        raw = _http_bytes(body, {"Server": "Docker/24.0.7 (linux)",
+                                 "Api-Version": "1.43"})
+        info = probes.parse_docker_response(raw)
+        self.assertEqual(info.name, "docker")
+        self.assertEqual(info.product, "Docker Engine")
+        self.assertEqual(info.version, "24.0.7")
+        self.assertEqual(info.confidence, CONFIDENCE_HIGH)
+        self.assertEqual(info.version_confidence, CONFIDENCE_HIGH)
+        self.assertEqual(info.details["docker_api_version"], "1.43")
+        self.assertEqual(info.details["docker_os"], "linux")
+        self.assertIn("read-only", info.reason)
+        json.dumps(info.to_dict())
+
+    def test_parse_docker_auth_required(self):
+        raw = _http_bytes(b"", {"Server": "Docker/24.0.7 (linux)"},
+                          status="401 Unauthorized")
+        info = probes.parse_docker_response(raw)
+        self.assertEqual(info.name, "docker")
+        self.assertEqual(info.version, "")
+        self.assertEqual(info.confidence, CONFIDENCE_HIGH)
+        self.assertIn("no login attempted", info.reason)
+
+    def test_parse_non_docker_is_rejected(self):
+        generic = _http_bytes(b'{"Version": "1.0", "ApiVersion": "1.0"}')
+        nginx = _http_bytes(b'{"status": "ok"}',
+                            {"Server": "nginx/1.24.0"})
+        for raw in (b"", b"HTTP/1.1 200 OK\r\n\r\n", generic, nginx):
+            with self.subTest(raw=raw[:24]):
+                self.assertIsNone(probes.parse_docker_response(raw))
+
+    def test_probe_docker_loopback(self):
+        body = json.dumps({"Version": "26.1.4", "ApiVersion": "1.45",
+                           "Os": "linux", "Arch": "amd64"}).encode()
+        response = _http_bytes(body, {"Server": "Docker/26.1.4 (linux)",
+                                      "Api-Version": "1.45"})
+        requests = []
+        with RawTCPServer(http_handler(response, requests)) as server:
+            info = probes.probe_docker(
+                "127.0.0.1", server.port, hostname="docker.example.com",
+                timeout=1.0)
+        self.assertEqual(info.name, "docker")
+        self.assertEqual(info.version, "26.1.4")
+        self.assertTrue(requests[0].startswith(
+            b"GET /version HTTP/1.0\r\n"))
+
+
 class DetectServiceTests(unittest.TestCase):
     def test_mysql_role_uses_greeting_probe(self):
         packet = mysql_greeting_packet("8.0.36")
@@ -782,6 +1294,93 @@ class DetectServiceTests(unittest.TestCase):
         self.assertEqual(info.version_confidence, CONFIDENCE_NONE)
         self.assertIn("expected on this port", info.reason)
 
+    def test_ftp_role_uses_ftp_probe(self):
+        banner = b"220 (vsFTPd 3.0.5)\r\n"
+        with RawTCPServer(lambda conn: conn.sendall(banner)) as server:
+            info = probes.detect_service("127.0.0.1", server.port,
+                                         timeout=1.0, role="ftp")
+        self.assertEqual(info.name, "ftp")
+        self.assertEqual(info.product, "vsftpd")
+        self.assertEqual(info.version, "3.0.5")
+
+    def test_smtp_role_uses_smtp_probe(self):
+        banner = b"220 mail.example ESMTP Exim 4.96 Ubuntu\r\n"
+        with RawTCPServer(lambda conn: conn.sendall(banner)) as server:
+            info = probes.detect_service("127.0.0.1", server.port,
+                                         timeout=1.0, role="smtp")
+        self.assertEqual(info.name, "smtp")
+        self.assertEqual(info.product, "Exim")
+        self.assertEqual(info.version, "4.96")
+
+    def test_telnet_role_uses_iac_probe(self):
+        banner = b"\xff\xfd\x18\xff\xfb\x01"
+        with RawTCPServer(lambda conn: conn.sendall(banner)) as server:
+            info = probes.detect_service("127.0.0.1", server.port,
+                                         timeout=1.0, role="telnet")
+        self.assertEqual(info.name, "telnet")
+        self.assertEqual(info.details["telnet_iac_commands"], 2)
+
+    def test_dns_role_uses_version_bind_probe(self):
+        with RawTCPServer(dns_handler(dns_txt_response("9.18.24"))) as server:
+            info = probes.detect_service("127.0.0.1", server.port,
+                                         timeout=1.0, role="dns")
+        self.assertEqual(info.name, "dns")
+        self.assertEqual(info.product, "BIND")
+        self.assertEqual(info.version, "9.18.24")
+
+    def test_pop3_and_imap_roles_use_banner_probes(self):
+        with RawTCPServer(lambda conn: conn.sendall(
+                b"+OK Dovecot 2.3.16 ready.\r\n")) as server:
+            pop3 = probes.detect_service("127.0.0.1", server.port,
+                                         timeout=1.0, role="pop3")
+        self.assertEqual(pop3.name, "pop3")
+        self.assertEqual(pop3.version, "2.3.16")
+        with RawTCPServer(lambda conn: conn.sendall(
+                b"* OK [CAPABILITY IMAP4rev1] Dovecot ready.\r\n")) as server:
+            imap = probes.detect_service("127.0.0.1", server.port,
+                                         timeout=1.0, role="imap")
+        self.assertEqual(imap.name, "imap")
+        self.assertEqual(imap.product, "Dovecot")
+
+    def test_mssql_role_uses_prelogin_probe(self):
+        reply = mssql_prelogin_response(15, 0, 2000, 5)
+        with RawTCPServer(mssql_handler(reply)) as server:
+            info = probes.detect_service("127.0.0.1", server.port,
+                                         timeout=1.0, role="mssql")
+        self.assertEqual(info.name, "mssql")
+        self.assertEqual(info.product, "Microsoft SQL Server")
+        self.assertEqual(info.version, "2019")
+
+    def test_memcached_role_uses_version_probe(self):
+        with RawTCPServer(memcached_handler(b"VERSION 1.6.17\r\n")) as server:
+            info = probes.detect_service("127.0.0.1", server.port,
+                                         timeout=1.0, role="memcached")
+        self.assertEqual(info.name, "memcached")
+        self.assertEqual(info.version, "1.6.17")
+
+    def test_elasticsearch_role_uses_get_root_probe(self):
+        body = json.dumps({
+            "name": "n", "cluster_name": "c",
+            "version": {"number": "8.11.3"},
+            "tagline": "You Know, for Search",
+        }).encode()
+        response = _http_bytes(body, {"Content-Type": "application/json"})
+        with RawTCPServer(http_handler(response)) as server:
+            info = probes.detect_service("127.0.0.1", server.port,
+                                         timeout=1.0, role="elasticsearch")
+        self.assertEqual(info.name, "elasticsearch")
+        self.assertEqual(info.version, "8.11.3")
+
+    def test_docker_role_uses_version_probe(self):
+        body = json.dumps({"Version": "24.0.7", "ApiVersion": "1.43",
+                           "Os": "linux", "Arch": "amd64"}).encode()
+        response = _http_bytes(body, {"Server": "Docker/24.0.7 (linux)",
+                                      "Api-Version": "1.43"})
+        with RawTCPServer(http_handler(response)) as server:
+            info = probes.detect_service("127.0.0.1", server.port,
+                                         timeout=1.0, role="docker")
+        self.assertEqual(info.name, "docker")
+        self.assertEqual(info.version, "24.0.7")
 
     def test_explicit_http_role_on_ephemeral_port(self):
         response = b"HTTP/1.1 200 OK\r\nServer: nginx/1.24.0\r\nContent-Length: 0\r\n\r\n"
@@ -817,14 +1416,44 @@ class DetectServiceTests(unittest.TestCase):
         self.assertEqual(info.version, "9.6p1")
         self.assertEqual(info.confidence, CONFIDENCE_HIGH)
 
-    def test_unrecognised_banner_keeps_evidence_and_low_confidence(self):
+    def test_smtp_banner_on_nonstandard_port_is_detected_by_banner(self):
         banner = b"220 mail.example ESMTP Postfix\r\n"
+        with RawTCPServer(lambda conn: conn.sendall(banner)) as server:
+            info = probes.detect_service("127.0.0.1", server.port, timeout=1.0)
+        self.assertEqual(info.name, "smtp")
+        self.assertEqual(info.product, "Postfix")
+        self.assertEqual(info.confidence, CONFIDENCE_HIGH)
+
+    def test_ftp_and_telnet_banners_on_nonstandard_ports_are_detected(self):
+        banner = b"220 (vsFTPd 3.0.5)\r\n"
+        with RawTCPServer(lambda conn: conn.sendall(banner)) as server:
+            ftp = probes.detect_service("127.0.0.1", server.port, timeout=1.0)
+        self.assertEqual(ftp.name, "ftp")
+        self.assertEqual(ftp.version, "3.0.5")
+        iac = b"\xff\xfd\x18\xff\xfb\x01"
+        with RawTCPServer(lambda conn: conn.sendall(iac)) as server:
+            telnet = probes.detect_service("127.0.0.1", server.port,
+                                           timeout=1.0)
+        self.assertEqual(telnet.name, "telnet")
+        pop = b"+OK Dovecot ready.\r\n"
+        with RawTCPServer(lambda conn: conn.sendall(pop)) as server:
+            pop3 = probes.detect_service("127.0.0.1", server.port,
+                                         timeout=1.0)
+        self.assertEqual(pop3.name, "pop3")
+        imap_banner = b"* OK [CAPABILITY IMAP4rev1] Dovecot ready.\r\n"
+        with RawTCPServer(lambda conn: conn.sendall(imap_banner)) as server:
+            imap = probes.detect_service("127.0.0.1", server.port,
+                                         timeout=1.0)
+        self.assertEqual(imap.name, "imap")
+
+    def test_unrecognised_banner_keeps_evidence_and_low_confidence(self):
+        banner = b"WELCOME to custom daemon\r\n"
         with RawTCPServer(lambda conn: conn.sendall(banner)) as server:
             info = probes.detect_service("127.0.0.1", server.port, timeout=1.0)
         self.assertEqual(info.name, "unknown")
         self.assertEqual(info.confidence, CONFIDENCE_LOW)
         self.assertIn("banner read", info.reason)
-        self.assertIn("220 mail.example", info.evidence)
+        self.assertIn("WELCOME to custom daemon", info.evidence)
 
 
 if __name__ == "__main__":

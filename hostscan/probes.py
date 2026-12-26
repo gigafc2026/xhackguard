@@ -2,13 +2,17 @@
 
 Only passive banners and standard harmless protocol handshakes are used:
 SSH banner read, HTTP HEAD/GET, TLS handshake, SMB2 NEGOTIATE, RDP X.224
-Connection Request and WinRM GET /wsman. Nothing authenticates, brute-forces,
-exploits or changes state on the target.
+Connection Request, WinRM GET /wsman, database read-only info commands,
+FTP/SMTP/POP3/IMAP banners, Telnet IAC read, DNS version.bind CH TXT,
+MSSQL TDS PreLogin, Memcached version, Elasticsearch GET / and Docker API
+GET /version. Nothing authenticates, brute-forces, exploits or changes state
+on the target.
 """
 
 from __future__ import annotations
 
 import ipaddress
+import json
 import re
 import socket
 import ssl
@@ -41,10 +45,23 @@ POSTGRESQL_PORTS = frozenset({5432})
 REDIS_PORTS = frozenset({6379})
 MONGODB_PORTS = frozenset({27017})
 VNC_PORTS = frozenset({5900})
+FTP_PORTS = frozenset({21})
+SMTP_PORTS = frozenset({25, 587})
+TELNET_PORTS = frozenset({23})
+DNS_PORTS = frozenset({53})
+POP3_PORTS = frozenset({110})
+IMAP_PORTS = frozenset({143})
+MSSQL_PORTS = frozenset({1433})
+DOCKER_PORTS = frozenset({2375})
+ELASTICSEARCH_PORTS = frozenset({9200})
+MEMCACHED_PORTS = frozenset({11211})
 SMB_PORTS = frozenset({445})
 RDP_PORTS = frozenset({3389})
 MAX_MONGODB_BYTES = 262144
 MAX_RESP_BYTES = 65536
+MAX_DNS_BYTES = 4096
+MAX_MSSQL_BYTES = 32768
+MAX_HTTP_BODY_BYTES = 65536
 
 PORT_HINTS = {
     21: "ftp",
@@ -60,6 +77,7 @@ PORT_HINTS = {
     143: "imap",
     443: "https",
     445: "smb",
+    587: "smtp",
     993: "imaps",
     995: "pop3s",
     1433: "mssql",
@@ -95,6 +113,16 @@ ROLE_NAMES = {
     "redis": "redis",
     "mongodb": "mongodb",
     "vnc": "vnc",
+    "ftp": "ftp",
+    "smtp": "smtp",
+    "telnet": "telnet",
+    "dns": "dns",
+    "pop3": "pop3",
+    "imap": "imap",
+    "mssql": "mssql",
+    "docker": "docker",
+    "elasticsearch": "elasticsearch",
+    "memcached": "memcached",
     "smb": "smb",
     "rdp": "rdp",
     "winrm": "winrm",
@@ -132,6 +160,26 @@ def role_for_port(port: int) -> str:
         return "mongodb"
     if port in VNC_PORTS:
         return "vnc"
+    if port in FTP_PORTS:
+        return "ftp"
+    if port in SMTP_PORTS:
+        return "smtp"
+    if port in TELNET_PORTS:
+        return "telnet"
+    if port in DNS_PORTS:
+        return "dns"
+    if port in POP3_PORTS:
+        return "pop3"
+    if port in IMAP_PORTS:
+        return "imap"
+    if port in MSSQL_PORTS:
+        return "mssql"
+    if port in DOCKER_PORTS:
+        return "docker"
+    if port in ELASTICSEARCH_PORTS:
+        return "elasticsearch"
+    if port in MEMCACHED_PORTS:
+        return "memcached"
     return ""
 
 
@@ -607,6 +655,14 @@ def probe_banner(ip: str, port: int, timeout: float = 2.0,
     obs = parse_http_response(raw)
     if obs is not None:
         return service_from_http(obs, name="http")
+    for parser in (parse_ftp_banner, parse_smtp_banner):
+        banner = parser(raw, strict=True)
+        if banner is not None:
+            return banner
+    for parser in (parse_telnet_banner, parse_pop3_banner, parse_imap_banner):
+        banner = parser(raw)
+        if banner is not None:
+            return banner
     text = raw.decode("latin-1", errors="replace").strip()
     if not text:
         return None
@@ -1219,6 +1275,1047 @@ def probe_vnc(ip: str, port: int, timeout: float = 2.0,
 
 
 # --------------------------------------------------------------------------- #
+# Common TCP service banners and handshakes
+# --------------------------------------------------------------------------- #
+_GREETING_220_RE = re.compile(r"^220(?:[ -]|$)")
+
+
+def _banner_text(raw) -> str:
+    if isinstance(raw, (bytes, bytearray)):
+        return bytes(raw).decode("latin-1", errors="replace")
+    return str(raw or "")
+
+
+def _banner_lines(raw) -> list:
+    text = _banner_text(raw)
+    return [" ".join(line.split()) for line in text.splitlines() if line.strip()]
+
+
+def _banner_comment(text: str, limit: int = 60) -> str:
+    """Extract a parenthesized note or a short trailing suffix."""
+    text = str(text or "")
+    match = re.search(r"\(([^()]{1,60})\)", text)
+    if match:
+        return " ".join(match.group(1).split())[:limit]
+    cleaned = " ".join(text.split())[:limit].strip(" ;,-")
+    low = cleaned.lower().strip(" .")
+    if low in ("", "ready", "server ready", "service ready", "esmtp"):
+        return ""
+    return cleaned
+
+
+# --------------------------------------------------------------------------- #
+# FTP
+# --------------------------------------------------------------------------- #
+def parse_ftp_banner(raw, *, strict: bool = False) -> Optional[ServiceInfo]:
+    """Parse a passive FTP 220 greeting; no login or command is sent."""
+    lines = _banner_lines(raw)
+    if not lines:
+        return None
+    first = lines[0]
+    if not _GREETING_220_RE.match(first):
+        return None
+    lower = " ".join(lines[:4]).lower()
+    if any(marker in lower for marker in
+           ("smtp", "esmtp", "postfix", "exim", "sendmail", "exchange")):
+        return None
+    markers = ("ftp", "vsftpd", "proftpd", "pure-ftpd", "filezilla")
+    if strict and not any(marker in lower for marker in markers):
+        return None
+    product = ""
+    version_raw = ""
+    comment = ""
+    match = re.search(r"vsftpd[\s(/]*v?(\d+(?:\.\d+)+)", first, re.I)
+    if match:
+        product = "vsftpd"
+        version_raw = match.group(1)
+    elif re.search(r"\bvsftpd\b", first, re.I):
+        product = "vsftpd"
+    if not product:
+        match = re.search(r"\bProFTPD\s+v?(\d+(?:\.\d+)*)", first, re.I)
+        if match:
+            product = "ProFTPD"
+            version_raw = match.group(1)
+            comment = _banner_comment(first[match.end():])
+        else:
+            match = re.search(r"\bProFTPD\b", first, re.I)
+            if match:
+                product = "ProFTPD"
+                comment = _banner_comment(first[match.end():])
+    if not product:
+        match = re.search(r"\bPure-FTPd(?:\s+v?(\d+(?:\.\d+)*))?",
+                          first, re.I)
+        if match:
+            product = "Pure-FTPd"
+            version_raw = match.group(1) or ""
+    if not product:
+        match = re.search(
+            r"\bFileZilla Server(?:\s+v?(\d+(?:\.\d+)+))?", first, re.I)
+        if match:
+            product = "FileZilla Server"
+            version_raw = match.group(1) or ""
+    if not product and re.search(r"\bMicrosoft FTP Service\b", first, re.I):
+        product = "Microsoft FTP Service"
+    version, suffix = (_split_leading_version(version_raw)
+                       if version_raw else ("", ""))
+    details: Dict[str, Any] = {"ftp_probe": "banner"}
+    if version_raw:
+        details["ftp_version_raw"] = version_raw
+    note = comment or suffix
+    if note:
+        details["comment"] = note
+    label = " ".join(part for part in (product, version or version_raw) if part)
+    reason = "FTP 220 greeting read"
+    if label:
+        reason += f" ({label})"
+    reason += "; no login attempted"
+    return ServiceInfo(
+        name="ftp",
+        product=product,
+        version=version,
+        confidence=CONFIDENCE_HIGH,
+        version_confidence=CONFIDENCE_HIGH if version else CONFIDENCE_NONE,
+        reason=reason,
+        evidence=first[:240],
+        details=details,
+    )
+
+
+def probe_ftp(ip: str, port: int, timeout: float = 2.0,
+              limiter=None) -> Optional[ServiceInfo]:
+    sock = None
+    try:
+        sock = _connect(ip, port, timeout, limiter)
+        raw = _read_banner(sock, MAX_BANNER_BYTES)
+    except (OSError, ssl.SSLError, ValueError):
+        return None
+    finally:
+        _close(sock)
+    return parse_ftp_banner(raw)
+
+
+# --------------------------------------------------------------------------- #
+# SMTP
+# --------------------------------------------------------------------------- #
+def parse_smtp_banner(raw, *, strict: bool = False) -> Optional[ServiceInfo]:
+    """Parse a passive SMTP 220 greeting; no EHLO, login or mail is sent."""
+    lines = _banner_lines(raw)
+    if not lines:
+        return None
+    first = lines[0]
+    if not _GREETING_220_RE.match(first):
+        return None
+    lower = " ".join(lines[:4]).lower()
+    if "ftp" in lower and "smtp" not in lower and "esmtp" not in lower:
+        return None
+    if strict and "smtp" not in lower and "esmtp" not in lower:
+        return None
+    product = ""
+    version_raw = ""
+    comment = ""
+    extra: Dict[str, Any] = {}
+    match = re.search(r"\bPostfix(?:\s+v?(\d+(?:\.\d+)+))?", first, re.I)
+    if match:
+        product = "Postfix"
+        version_raw = match.group(1) or ""
+        comment = _banner_comment(first[match.end():])
+    else:
+        match = re.search(r"\bExim\s+v?(\d+(?:\.\d+)+)", first, re.I)
+        if match:
+            product = "Exim"
+            version_raw = match.group(1)
+            comment = _banner_comment(first[match.end():])
+        else:
+            match = re.search(r"\bSendmail\s+v?(\d+(?:\.\d+)+)",
+                              first, re.I)
+            if match:
+                product = "Sendmail"
+                version_raw = match.group(1)
+            else:
+                match = re.search(
+                    r"\bOpenSMTPD(?:\s+v?(\d+(?:\.\d+)+))?", first, re.I)
+                if match:
+                    product = "OpenSMTPD"
+                    version_raw = match.group(1) or ""
+                elif "microsoft esmtp" in lower:
+                    product = "Microsoft ESMTP"
+                    win = re.search(r"Version:\s*([0-9][0-9.]*)", first,
+                                    re.I)
+                    if win:
+                        extra["smtp_windows_version"] = win.group(1)
+    version, suffix = (_split_leading_version(version_raw)
+                       if version_raw else ("", ""))
+    details: Dict[str, Any] = {"smtp_probe": "banner"}
+    details.update(extra)
+    if version_raw:
+        details["smtp_version_raw"] = version_raw
+    note = comment or suffix
+    if note:
+        details["comment"] = note
+    label = " ".join(part for part in (product, version or version_raw) if part)
+    reason = "SMTP 220 greeting read"
+    if label:
+        reason += f" ({label})"
+    reason += "; no EHLO, login or mail command sent"
+    return ServiceInfo(
+        name="smtp",
+        product=product,
+        version=version,
+        confidence=CONFIDENCE_HIGH,
+        version_confidence=CONFIDENCE_HIGH if version else CONFIDENCE_NONE,
+        reason=reason,
+        evidence=first[:240],
+        details=details,
+    )
+
+
+def probe_smtp(ip: str, port: int, timeout: float = 2.0,
+               limiter=None) -> Optional[ServiceInfo]:
+    sock = None
+    try:
+        sock = _connect(ip, port, timeout, limiter)
+        raw = _read_banner(sock, MAX_BANNER_BYTES)
+    except (OSError, ssl.SSLError, ValueError):
+        return None
+    finally:
+        _close(sock)
+    return parse_smtp_banner(raw)
+
+
+# --------------------------------------------------------------------------- #
+# Telnet
+# --------------------------------------------------------------------------- #
+_TELNET_IAC = 0xFF
+_TELNET_COMMANDS = frozenset({0xFA, 0xFB, 0xFC, 0xFD, 0xFE})
+_TELNET_CMD_NAMES = {
+    0xFA: "SB",
+    0xFB: "WILL",
+    0xFC: "WONT",
+    0xFD: "DO",
+    0xFE: "DONT",
+}
+
+
+def parse_telnet_banner(raw) -> Optional[ServiceInfo]:
+    """Detect Telnet IAC option negotiation; no input is sent."""
+    if isinstance(raw, str):
+        data = raw.encode("latin-1", errors="replace")
+    elif isinstance(raw, (bytes, bytearray)):
+        data = bytes(raw)
+    else:
+        return None
+    if len(data) < 2:
+        return None
+    window = data[:64]
+    count = 0
+    first_cmd = 0
+    for index in range(len(window) - 1):
+        if (window[index] == _TELNET_IAC
+                and window[index + 1] in _TELNET_COMMANDS):
+            count += 1
+            if not first_cmd:
+                first_cmd = window[index + 1]
+    if not count:
+        return None
+    cmd_name = _TELNET_CMD_NAMES.get(first_cmd, f"0x{first_cmd:02X}")
+    return ServiceInfo(
+        name="telnet",
+        product="",
+        version="",
+        confidence=CONFIDENCE_HIGH,
+        version_confidence=CONFIDENCE_NONE,
+        reason=("Telnet IAC option negotiation read (first command "
+                f"{cmd_name}); no login attempted"),
+        evidence=(f"Telnet IAC negotiation: {count} option command(s), "
+                  f"first {cmd_name}")[:240],
+        details={"telnet_probe": "IAC", "telnet_iac_commands": count,
+                 "telnet_first_iac": cmd_name},
+    )
+
+
+def probe_telnet(ip: str, port: int, timeout: float = 2.0,
+                 limiter=None) -> Optional[ServiceInfo]:
+    sock = None
+    try:
+        sock = _connect(ip, port, timeout, limiter)
+        sock.settimeout(min(float(timeout), 1.0))
+        try:
+            raw = sock.recv(256)
+        except (socket.timeout, TimeoutError):
+            raw = b""
+    except (OSError, ssl.SSLError, ValueError):
+        return None
+    finally:
+        _close(sock)
+    return parse_telnet_banner(raw)
+
+
+# --------------------------------------------------------------------------- #
+# DNS (version.bind CH TXT over TCP)
+# --------------------------------------------------------------------------- #
+_DNS_ID = 0x5847
+_DNS_RCODES = {
+    0: "NOERROR",
+    1: "FORMERR",
+    2: "SERVFAIL",
+    3: "NXDOMAIN",
+    4: "NOTIMP",
+    5: "REFUSED",
+}
+
+
+def build_dns_version_query(request_id: int = _DNS_ID) -> bytes:
+    """DNS TXT query for version.bind (CHAOS); read-only and no login."""
+    labels = b"".join(
+        bytes([len(part)]) + part.encode("ascii")
+        for part in ("version", "bind")) + b"\x00"
+    question = labels + struct.pack(">HH", 16, 3)
+    message = (struct.pack(">HHHHHH", request_id, 0, 1, 0, 0, 0)
+               + question)
+    return struct.pack(">H", len(message)) + message
+
+
+def _dns_name(data: bytes, offset: int):
+    labels = []
+    pos = offset
+    end = offset
+    jumped = False
+    for _ in range(32):
+        if pos >= len(data):
+            return None, None
+        length = data[pos]
+        if length == 0:
+            if not jumped:
+                end = pos + 1
+            return ".".join(labels), end
+        if length & 0xC0 == 0xC0:
+            if pos + 1 >= len(data):
+                return None, None
+            pointer = ((length & 0x3F) << 8) | data[pos + 1]
+            if not jumped:
+                end = pos + 2
+            pos = pointer
+            jumped = True
+            continue
+        if length & 0xC0:
+            return None, None
+        pos += 1
+        if pos + length > len(data):
+            return None, None
+        labels.append(data[pos:pos + length].decode(
+            "ascii", errors="replace"))
+        pos += length
+    return None, None
+
+
+def _dns_skip_name(data: bytes, offset: int) -> Optional[int]:
+    pos = offset
+    for _ in range(32):
+        if pos >= len(data):
+            return None
+        length = data[pos]
+        if length == 0:
+            return pos + 1
+        if length & 0xC0 == 0xC0:
+            if pos + 1 >= len(data):
+                return None
+            return pos + 2
+        if length & 0xC0:
+            return None
+        pos += 1 + length
+        if pos > len(data):
+            return None
+    return None
+
+
+def _dns_txt_value(rdata: bytes) -> str:
+    parts = []
+    pos = 0
+    while pos < len(rdata):
+        length = rdata[pos]
+        pos += 1
+        if length == 0 or pos + length > len(rdata):
+            break
+        parts.append(rdata[pos:pos + length].decode(
+            "latin-1", errors="replace"))
+        pos += length
+    return "".join(parts)
+
+
+def _classify_dns_version(text: str):
+    clean = " ".join(str(text or "").split())
+    lower = clean.lower()
+    if lower.startswith("dnsmasq"):
+        rest = clean[len("dnsmasq"):].lstrip(" -_")
+        version, suffix = _split_leading_version(rest)
+        return "dnsmasq", version, suffix
+    if lower.startswith("unbound"):
+        rest = clean[len("unbound"):].lstrip(" -_")
+        version, suffix = _split_leading_version(rest)
+        return "Unbound", version, suffix
+    if lower.startswith("bind"):
+        rest = clean[len("bind"):].lstrip(" -_")
+        version, suffix = _split_leading_version(rest)
+        return "BIND", version, suffix
+    if re.match(r"^\d+(?:\.\d+){1,2}", clean):
+        version, suffix = _split_leading_version(clean)
+        return "BIND", version, suffix
+    if "microsoft" in lower:
+        return "Microsoft DNS", "", ""
+    return "", "", ""
+
+
+def parse_dns_response(data: bytes) -> Optional[ServiceInfo]:
+    """Parse a DNS response to the version.bind CH TXT query."""
+    if not isinstance(data, (bytes, bytearray)) or len(data) < 12:
+        return None
+    raw = bytes(data)
+    (ident, flags, qdcount, ancount, _ns, _ar) = struct.unpack_from(
+        ">HHHHHH", raw, 0)
+    if ident != _DNS_ID or not (flags & 0x8000):
+        return None
+    if ((flags >> 11) & 0x0F) != 0 or qdcount != 1:
+        return None
+    name, pos = _dns_name(raw, 12)
+    if name is None or pos is None or pos + 4 > len(raw):
+        return None
+    qtype, qclass = struct.unpack_from(">HH", raw, pos)
+    pos += 4
+    if name.strip(".").lower() != "version.bind" or qtype != 16 \
+            or qclass != 3:
+        return None
+    rcode = flags & 0x0F
+    txt_values = []
+    for _ in range(min(ancount, 32)):
+        skip = _dns_skip_name(raw, pos)
+        if skip is None or skip + 10 > len(raw):
+            break
+        pos = skip
+        rtype, rclass, _ttl, rdlen = struct.unpack_from(">HHIH", raw, pos)
+        pos += 10
+        if pos + rdlen > len(raw):
+            break
+        rdata = raw[pos:pos + rdlen]
+        pos += rdlen
+        if rtype == 16 and rclass == 3:
+            value = _dns_txt_value(rdata)
+            if value:
+                txt_values.append(value)
+    rcode_name = _DNS_RCODES.get(rcode, f"RCODE{rcode}")
+    details: Dict[str, Any] = {
+        "dns_probe": "version.bind CH TXT",
+        "dns_rcode": rcode,
+        "dns_rcode_name": rcode_name,
+    }
+    if not txt_values:
+        reason = ("DNS response to version.bind CH TXT read "
+                  f"(rcode {rcode_name}); no version disclosed")
+        if rcode != 0:
+            reason += "; query refused or not implemented"
+        reason += "; no login attempted"
+        return ServiceInfo(
+            name="dns",
+            product="",
+            version="",
+            confidence=CONFIDENCE_HIGH,
+            version_confidence=CONFIDENCE_NONE,
+            reason=reason,
+            evidence=(f"DNS version.bind response: rcode {rcode_name}, "
+                      "answers 0"),
+            details=details,
+        )
+    version_text = " ".join(txt_values[0].split())[:200]
+    details["dns_version_txt"] = version_text
+    product, version, suffix = _classify_dns_version(version_text)
+    if not product:
+        return ServiceInfo(
+            name="dns",
+            product="",
+            version="",
+            confidence=CONFIDENCE_HIGH,
+            version_confidence=CONFIDENCE_NONE,
+            reason=("DNS version.bind TXT response read, but the server "
+                    "product is not recognised; no login attempted"),
+            evidence=f"DNS version.bind TXT: {version_text}"[:240],
+            details=details,
+        )
+    if version:
+        details["dns_version_raw"] = version_text
+        if suffix:
+            details["comment"] = suffix
+    label = " ".join(part for part in (product, version) if part)
+    return ServiceInfo(
+        name="dns",
+        product=product,
+        version=version,
+        confidence=CONFIDENCE_HIGH,
+        version_confidence=CONFIDENCE_HIGH if version else CONFIDENCE_NONE,
+        reason=(f"DNS version.bind CH TXT response read ({label}); "
+                "no login attempted"),
+        evidence=f"DNS version.bind TXT: {version_text}"[:240],
+        details=details,
+    )
+
+
+def probe_dns(ip: str, port: int, timeout: float = 2.0,
+              limiter=None) -> Optional[ServiceInfo]:
+    sock = None
+    try:
+        sock = _connect(ip, port, timeout, limiter)
+        sock.sendall(build_dns_version_query())
+        head = _recv_exact(sock, 2)
+        if len(head) < 2:
+            return None
+        length = struct.unpack(">H", head)[0]
+        if length < 12 or length > MAX_DNS_BYTES:
+            return None
+        body = _recv_exact(sock, length)
+        if len(body) < length:
+            return None
+    except (OSError, ssl.SSLError, ValueError):
+        return None
+    finally:
+        _close(sock)
+    return parse_dns_response(body)
+
+
+# --------------------------------------------------------------------------- #
+# POP3 and IMAP
+# --------------------------------------------------------------------------- #
+def parse_pop3_banner(raw) -> Optional[ServiceInfo]:
+    """Parse a passive POP3 +OK greeting; no login is attempted."""
+    lines = _banner_lines(raw)
+    if not lines:
+        return None
+    first = lines[0]
+    if not re.match(r"^\+OK(?:\s|$)", first, re.I):
+        return None
+    product = ""
+    version_raw = ""
+    comment = ""
+    match = re.search(r"\bDovecot(?:\s+v?(\d+(?:\.\d+)+))?", first, re.I)
+    if match:
+        product = "Dovecot"
+        version_raw = match.group(1) or ""
+        comment = _banner_comment(first[match.end():])
+    elif re.search(r"\bCourier\b", first, re.I):
+        product = "Courier"
+    elif re.search(r"\bMicrosoft Exchange\b", first, re.I):
+        product = "Microsoft Exchange"
+    version, suffix = (_split_leading_version(version_raw)
+                       if version_raw else ("", ""))
+    details: Dict[str, Any] = {"pop3_probe": "banner"}
+    if version_raw:
+        details["pop3_version_raw"] = version_raw
+    note = comment or suffix
+    if note:
+        details["comment"] = note
+    label = " ".join(part for part in (product, version or version_raw) if part)
+    reason = "POP3 +OK greeting read"
+    if label:
+        reason += f" ({label})"
+    reason += "; no login attempted"
+    return ServiceInfo(
+        name="pop3",
+        product=product,
+        version=version,
+        confidence=CONFIDENCE_HIGH,
+        version_confidence=CONFIDENCE_HIGH if version else CONFIDENCE_NONE,
+        reason=reason,
+        evidence=first[:240],
+        details=details,
+    )
+
+
+def probe_pop3(ip: str, port: int, timeout: float = 2.0,
+               limiter=None) -> Optional[ServiceInfo]:
+    sock = None
+    try:
+        sock = _connect(ip, port, timeout, limiter)
+        raw = _read_banner(sock, MAX_BANNER_BYTES)
+    except (OSError, ssl.SSLError, ValueError):
+        return None
+    finally:
+        _close(sock)
+    return parse_pop3_banner(raw)
+
+
+def parse_imap_banner(raw) -> Optional[ServiceInfo]:
+    """Parse a passive IMAP * OK greeting; no login is attempted."""
+    lines = _banner_lines(raw)
+    if not lines:
+        return None
+    first = lines[0]
+    match = re.match(r"^\*\s+OK(?:\s|$|\[)", first, re.I)
+    if not match:
+        return None
+    product = ""
+    version_raw = ""
+    comment = ""
+    found = re.search(r"\bDovecot(?:\s+v?(\d+(?:\.\d+)+))?", first, re.I)
+    if found:
+        product = "Dovecot"
+        version_raw = found.group(1) or ""
+        comment = _banner_comment(first[found.end():])
+    else:
+        found = re.search(
+            r"\bCyrus IMAP(?:4)?(?:\s+v?(\d+(?:\.\d+)*))?", first, re.I)
+        if found:
+            product = "Cyrus IMAP"
+            version_raw = found.group(1) or ""
+    version, suffix = (_split_leading_version(version_raw)
+                       if version_raw else ("", ""))
+    details: Dict[str, Any] = {"imap_probe": "banner"}
+    if version_raw:
+        details["imap_version_raw"] = version_raw
+    note = comment or suffix
+    if note:
+        details["comment"] = note
+    label = " ".join(part for part in (product, version or version_raw) if part)
+    reason = "IMAP * OK greeting read"
+    if label:
+        reason += f" ({label})"
+    reason += "; no login attempted"
+    return ServiceInfo(
+        name="imap",
+        product=product,
+        version=version,
+        confidence=CONFIDENCE_HIGH,
+        version_confidence=CONFIDENCE_HIGH if version else CONFIDENCE_NONE,
+        reason=reason,
+        evidence=first[:240],
+        details=details,
+    )
+
+
+def probe_imap(ip: str, port: int, timeout: float = 2.0,
+               limiter=None) -> Optional[ServiceInfo]:
+    sock = None
+    try:
+        sock = _connect(ip, port, timeout, limiter)
+        raw = _read_banner(sock, MAX_BANNER_BYTES)
+    except (OSError, ssl.SSLError, ValueError):
+        return None
+    finally:
+        _close(sock)
+    return parse_imap_banner(raw)
+
+
+# --------------------------------------------------------------------------- #
+# Microsoft SQL Server (TDS PreLogin)
+# --------------------------------------------------------------------------- #
+_MSSQL_RELEASES = {
+    (7, 0): "7.0",
+    (8, 0): "2000",
+    (9, 0): "2005",
+    (10, 0): "2008",
+    (11, 0): "2012",
+    (12, 0): "2014",
+    (13, 0): "2016",
+    (14, 0): "2017",
+    (15, 0): "2019",
+    (16, 0): "2022",
+    (17, 0): "2025",
+}
+
+
+def build_mssql_prelogin(major: int = 15, minor: int = 0,
+                         build: int = 2000, subbuild: int = 0) -> bytes:
+    """TDS PreLogin request; read-only and no Login7 is sent."""
+    version = struct.pack(">BBHH", major, minor, build, subbuild)
+    option_table = (
+        b"\x00" + struct.pack(">HH", 11, 6)
+        + b"\x01" + struct.pack(">HH", 17, 1)
+        + b"\xFF"
+    )
+    payload = option_table + version + b"\x00"
+    header = struct.pack(">BBHHBB", 0x12, 0x01, 8 + len(payload), 0, 1, 0)
+    return header + payload
+
+
+def parse_mssql_prelogin(data: bytes) -> Optional[ServiceInfo]:
+    """Parse a TDS PreLogin response; no login is attempted."""
+    if not isinstance(data, (bytes, bytearray)) or len(data) < 14:
+        return None
+    raw = bytes(data)
+    if raw[0] not in (0x04, 0x12):
+        return None
+    length = struct.unpack_from(">H", raw, 2)[0]
+    if length < 14 or length > len(raw):
+        return None
+    payload = raw[8:length]
+    options: Dict[int, bytes] = {}
+    pos = 0
+    while pos < len(payload):
+        token = payload[pos]
+        if token == 0xFF:
+            break
+        if pos + 5 > len(payload):
+            return None
+        offset, size = struct.unpack_from(">HH", payload, pos + 1)
+        pos += 5
+        if offset + size > len(payload):
+            return None
+        options[token] = payload[offset:offset + size]
+    version_data = options.get(0x00)
+    if version_data is None or len(version_data) < 6:
+        return None
+    (major, minor, build_hi, build_lo,
+     sub_hi, sub_lo) = version_data[:6]
+    if not 7 <= major <= 30:
+        return None
+    build = (build_hi << 8) | build_lo
+    subbuild = (sub_hi << 8) | sub_lo
+    version_raw = f"{major}.{minor}.{build}"
+    if subbuild:
+        version_raw += f".{subbuild}"
+    release = _MSSQL_RELEASES.get((major, minor), "")
+    details: Dict[str, Any] = {
+        "mssql_probe": "TDS PreLogin",
+        "mssql_build_version": version_raw,
+        "mssql_major": major,
+        "mssql_minor": minor,
+    }
+    encryption = options.get(0x01)
+    if encryption:
+        details["mssql_encryption"] = encryption[0]
+    evidence = f"TDS PreLogin response: server version {version_raw}"
+    if release:
+        details["mssql_release"] = release
+        evidence += f" (SQL Server {release})"
+    reason = (f"Microsoft SQL Server PreLogin response read (build "
+              f"{version_raw})")
+    if release:
+        reason = (f"Microsoft SQL Server PreLogin response read (build "
+                  f"{version_raw}, SQL Server {release})")
+    reason += "; no login attempted"
+    return ServiceInfo(
+        name="mssql",
+        product="Microsoft SQL Server",
+        version=release,
+        confidence=CONFIDENCE_HIGH,
+        version_confidence=CONFIDENCE_HIGH if release else CONFIDENCE_NONE,
+        reason=reason,
+        evidence=evidence[:240],
+        details=details,
+    )
+
+
+def probe_mssql(ip: str, port: int, timeout: float = 2.0,
+                limiter=None) -> Optional[ServiceInfo]:
+    sock = None
+    try:
+        sock = _connect(ip, port, timeout, limiter)
+        sock.sendall(build_mssql_prelogin())
+        head = _recv_exact(sock, 8)
+        if len(head) < 8:
+            return None
+        length = struct.unpack_from(">H", head, 2)[0]
+        if length < 14 or length > MAX_MSSQL_BYTES:
+            return None
+        body = _recv_exact(sock, length - 8)
+        if len(body) < length - 8:
+            return None
+        data = head + body
+    except (OSError, ssl.SSLError, ValueError):
+        return None
+    finally:
+        _close(sock)
+    return parse_mssql_prelogin(data)
+
+
+# --------------------------------------------------------------------------- #
+# Memcached
+# --------------------------------------------------------------------------- #
+def build_memcached_version_command() -> bytes:
+    return b"version\r\n"
+
+
+def parse_memcached_response(raw) -> Optional[ServiceInfo]:
+    """Parse a Memcached VERSION reply; only the read-only version line."""
+    lines = _banner_lines(raw)
+    if not lines:
+        return None
+    first = lines[0]
+    match = re.match(r"^VERSION\s+([0-9][0-9A-Za-z.+~_-]*)$", first)
+    if not match:
+        return None
+    version_raw = match.group(1)
+    version, suffix = _split_leading_version(version_raw)
+    if not version:
+        return None
+    details: Dict[str, Any] = {
+        "memcached_probe": "version",
+        "memcached_version_raw": version_raw,
+    }
+    if suffix:
+        details["comment"] = suffix
+    return ServiceInfo(
+        name="memcached",
+        product="Memcached",
+        version=version,
+        confidence=CONFIDENCE_HIGH,
+        version_confidence=CONFIDENCE_HIGH,
+        reason=(f"Memcached version command response read ({version_raw}); "
+                "no write command or login"),
+        evidence=first[:240],
+        details=details,
+    )
+
+
+def probe_memcached(ip: str, port: int, timeout: float = 2.0,
+                    limiter=None) -> Optional[ServiceInfo]:
+    sock = None
+    try:
+        sock = _connect(ip, port, timeout, limiter)
+        sock.sendall(build_memcached_version_command())
+        raw = _recv_line(sock, 256)
+    except (OSError, ssl.SSLError, ValueError):
+        return None
+    finally:
+        _close(sock)
+    return parse_memcached_response(raw)
+
+
+# --------------------------------------------------------------------------- #
+# Elasticsearch and Docker HTTP APIs
+# --------------------------------------------------------------------------- #
+def _read_http_all(sock, limit: int = MAX_HTTP_BODY_BYTES) -> bytes:
+    chunks = []
+    total = 0
+    while total < limit:
+        try:
+            data = sock.recv(min(4096, limit - total))
+        except (socket.timeout, TimeoutError, OSError, ssl.SSLError):
+            break
+        if not data:
+            break
+        chunks.append(data)
+        total += len(data)
+    return b"".join(chunks)[:limit]
+
+
+def _http_body(raw: bytes) -> bytes:
+    for sep in (b"\r\n\r\n", b"\n\n"):
+        pos = raw.find(sep)
+        if pos != -1:
+            return raw[pos + len(sep):]
+    return b""
+
+
+def _json_http_body(raw: bytes) -> Optional[Dict[str, Any]]:
+    body = _http_body(raw)
+    if not body:
+        return None
+    try:
+        data = json.loads(body.decode("utf-8", errors="replace"))
+    except (ValueError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def parse_elasticsearch_response(raw: bytes) -> Optional[ServiceInfo]:
+    if not isinstance(raw, (bytes, bytearray)) or not raw:
+        return None
+    data = bytes(raw)
+    obs = parse_http_response(data)
+    if obs is None:
+        return None
+    product_header = obs.header("x-elastic-product").strip()
+    server = obs.header("server").strip()
+    doc = _json_http_body(data)
+    version_data = doc.get("version") if isinstance(doc, dict) else None
+    version_number = ""
+    if isinstance(version_data, dict) \
+            and isinstance(version_data.get("number"), str):
+        version_number = version_data["number"].strip()
+    tagline = doc.get("tagline") if isinstance(doc, dict) else None
+    tagline_ok = (isinstance(tagline, str)
+                  and "you know, for search" in tagline.lower())
+    json_signature = bool(
+        isinstance(doc, dict) and version_number
+        and isinstance(version_data, dict)
+        and any(key in doc for key in ("cluster_name", "tagline", "name")))
+    header_signature = (product_header.lower() == "elasticsearch"
+                        or server.lower().startswith("elasticsearch/"))
+    if not (tagline_ok or json_signature or header_signature):
+        return None
+    cluster_name = ""
+    if isinstance(doc, dict) and isinstance(doc.get("cluster_name"), str):
+        cluster_name = doc["cluster_name"].strip()
+    details: Dict[str, Any] = {
+        "elasticsearch_probe": "GET /",
+        "http_status": obs.status,
+    }
+    if cluster_name:
+        details["elasticsearch_cluster_name"] = cluster_name
+    if tagline_ok and isinstance(tagline, str):
+        details["elasticsearch_tagline"] = tagline[:120]
+    if version_number:
+        details["elasticsearch_version_raw"] = version_number
+    version, suffix = (_split_leading_version(version_number)
+                       if version_number else ("", ""))
+    if suffix:
+        details["comment"] = suffix
+    if obs.status in (401, 403):
+        evidence = f"HTTP/{obs.version} {obs.status}"
+        if product_header:
+            evidence += f"; X-Elastic-Product: {product_header}"
+        return ServiceInfo(
+            name="elasticsearch",
+            product="Elasticsearch",
+            version="",
+            confidence=CONFIDENCE_HIGH,
+            version_confidence=CONFIDENCE_NONE,
+            reason=(f"Elasticsearch API responded with HTTP {obs.status} "
+                    "(authentication or authorization required); "
+                    "no login attempted"),
+            evidence=evidence[:240],
+            details=details,
+        )
+    if obs.status >= 400:
+        return None
+    if version_number:
+        reason = (f"Elasticsearch API GET / response read (version "
+                  f"{version_number}); no login or write request")
+    else:
+        reason = ("Elasticsearch API GET / response read; version not "
+                  "disclosed; no login or write request")
+    evidence = f"HTTP/{obs.version} {obs.status}"
+    if version_number:
+        evidence += f"; version.number={version_number}"
+    if cluster_name:
+        evidence += f"; cluster_name={cluster_name}"
+    return ServiceInfo(
+        name="elasticsearch",
+        product="Elasticsearch",
+        version=version,
+        confidence=CONFIDENCE_HIGH,
+        version_confidence=CONFIDENCE_HIGH if version else CONFIDENCE_NONE,
+        reason=reason,
+        evidence=evidence[:240],
+        details=details,
+    )
+
+
+def probe_elasticsearch(ip: str, port: int, hostname: str = "",
+                        timeout: float = 2.0,
+                        limiter=None) -> Optional[ServiceInfo]:
+    sock = None
+    try:
+        sock = _connect(ip, port, timeout, limiter)
+        sock.sendall(_http_request(_host_header(hostname, ip),
+                                   path="/", method="GET"))
+        raw = _read_http_all(sock)
+    except (OSError, ssl.SSLError, ValueError):
+        return None
+    finally:
+        _close(sock)
+    return parse_elasticsearch_response(raw)
+
+
+def parse_docker_response(raw: bytes) -> Optional[ServiceInfo]:
+    if not isinstance(raw, (bytes, bytearray)) or not raw:
+        return None
+    data = bytes(raw)
+    obs = parse_http_response(data)
+    if obs is None:
+        return None
+    server = obs.header("server").strip()
+    api_header = obs.header("api-version").strip()
+    doc = _json_http_body(data)
+    version_raw = ""
+    api_version = ""
+    os_name = ""
+    if isinstance(doc, dict):
+        if isinstance(doc.get("Version"), str):
+            version_raw = doc["Version"].strip()
+        if isinstance(doc.get("ApiVersion"), str):
+            api_version = doc["ApiVersion"].strip()
+        if isinstance(doc.get("Os"), str):
+            os_name = doc["Os"].strip()
+    docker_header = server.lower().startswith("docker/")
+    json_signature = bool(
+        isinstance(doc, dict)
+        and isinstance(doc.get("ApiVersion"), str)
+        and isinstance(doc.get("Version"), str)
+        and any(key in doc for key in
+                ("Os", "Arch", "GitCommit", "MinAPIVersion", "Platform")))
+    header_signature = (docker_header or bool(
+        api_header and isinstance(doc, dict)
+        and ("Version" in doc or "ApiVersion" in doc)))
+    if not (json_signature or header_signature):
+        return None
+    details: Dict[str, Any] = {
+        "docker_probe": "GET /version",
+        "http_status": obs.status,
+    }
+    if api_version or api_header:
+        details["docker_api_version"] = api_version or api_header
+    if os_name:
+        details["docker_os"] = os_name
+    if version_raw:
+        details["docker_version_raw"] = version_raw
+    version, suffix = (_split_leading_version(version_raw)
+                       if version_raw else ("", ""))
+    if suffix:
+        details["comment"] = suffix
+    if obs.status in (401, 403):
+        return ServiceInfo(
+            name="docker",
+            product="Docker Engine",
+            version="",
+            confidence=CONFIDENCE_HIGH,
+            version_confidence=CONFIDENCE_NONE,
+            reason=(f"Docker Engine API responded with HTTP {obs.status} "
+                    "(authentication required); no login attempted"),
+            evidence=f"HTTP/{obs.version} {obs.status}; {server}"[:240],
+            details=details,
+        )
+    if obs.status >= 400:
+        return None
+    reason = "Docker Engine API /version read"
+    if version_raw:
+        reason += f" (version {version_raw})"
+    if api_version:
+        reason += f"; API version {api_version}"
+    reason += "; read-only, no login"
+    evidence = f"HTTP/{obs.version} {obs.status}"
+    if server:
+        evidence += f"; Server: {server}"
+    if version_raw:
+        evidence += f"; Version={version_raw}"
+    if api_version:
+        evidence += f"; ApiVersion={api_version}"
+    return ServiceInfo(
+        name="docker",
+        product="Docker Engine",
+        version=version,
+        confidence=CONFIDENCE_HIGH,
+        version_confidence=CONFIDENCE_HIGH if version else CONFIDENCE_NONE,
+        reason=reason,
+        evidence=evidence[:240],
+        details=details,
+    )
+
+
+def probe_docker(ip: str, port: int, hostname: str = "",
+                 timeout: float = 2.0,
+                 limiter=None) -> Optional[ServiceInfo]:
+    sock = None
+    try:
+        sock = _connect(ip, port, timeout, limiter)
+        sock.sendall(_http_request(_host_header(hostname, ip),
+                                   path="/version", method="GET"))
+        raw = _read_http_all(sock)
+    except (OSError, ssl.SSLError, ValueError):
+        return None
+    finally:
+        _close(sock)
+    return parse_docker_response(raw)
+
+
+# --------------------------------------------------------------------------- #
 # SMB
 # --------------------------------------------------------------------------- #
 SMB_DIALECTS = {
@@ -1655,6 +2752,28 @@ def detect_service(ip: str, port: int, hostname: str = "",
             info = probe_mongodb(ip, port, timeout=timeout, limiter=limiter)
         elif selected_role == "vnc":
             info = probe_vnc(ip, port, timeout=timeout, limiter=limiter)
+        elif selected_role == "ftp":
+            info = probe_ftp(ip, port, timeout=timeout, limiter=limiter)
+        elif selected_role == "smtp":
+            info = probe_smtp(ip, port, timeout=timeout, limiter=limiter)
+        elif selected_role == "telnet":
+            info = probe_telnet(ip, port, timeout=timeout, limiter=limiter)
+        elif selected_role == "dns":
+            info = probe_dns(ip, port, timeout=timeout, limiter=limiter)
+        elif selected_role == "pop3":
+            info = probe_pop3(ip, port, timeout=timeout, limiter=limiter)
+        elif selected_role == "imap":
+            info = probe_imap(ip, port, timeout=timeout, limiter=limiter)
+        elif selected_role == "mssql":
+            info = probe_mssql(ip, port, timeout=timeout, limiter=limiter)
+        elif selected_role == "docker":
+            info = probe_docker(ip, port, hostname=hostname, timeout=timeout,
+                                limiter=limiter)
+        elif selected_role == "elasticsearch":
+            info = probe_elasticsearch(ip, port, hostname=hostname,
+                                       timeout=timeout, limiter=limiter)
+        elif selected_role == "memcached":
+            info = probe_memcached(ip, port, timeout=timeout, limiter=limiter)
         elif selected_role == "smb":
             info = probe_smb(ip, port, timeout=timeout, limiter=limiter)
         elif selected_role == "rdp":

@@ -76,6 +76,49 @@ REDIS = ProductRef(
 MONGODB = ProductRef(
     key="mongodb:mongodb", vendor="mongodb", product="mongodb",
     display="MongoDB")
+VSFTPD = ProductRef(
+    key="vsftpd_project:vsftpd", vendor="vsftpd_project",
+    product="vsftpd", display="vsftpd")
+PROFTPD = ProductRef(
+    key="proftpd:proftpd", vendor="proftpd", product="proftpd",
+    display="ProFTPD")
+PUREFTPD = ProductRef(
+    key="pureftpd:pure-ftpd", vendor="pureftpd", product="pure-ftpd",
+    display="Pure-FTPd")
+FILEZILLA_SERVER = ProductRef(
+    key="filezilla-project:filezilla_server", vendor="filezilla-project",
+    product="filezilla_server", display="FileZilla Server")
+POSTFIX = ProductRef(
+    key="postfix:postfix", vendor="postfix", product="postfix",
+    display="Postfix")
+EXIM = ProductRef(
+    key="exim:exim", vendor="exim", product="exim", display="Exim")
+SENDMAIL = ProductRef(
+    key="sendmail:sendmail", vendor="sendmail", product="sendmail",
+    display="Sendmail")
+DOVECOT = ProductRef(
+    key="dovecot:dovecot", vendor="dovecot", product="dovecot",
+    display="Dovecot")
+CYRUS_IMAP = ProductRef(
+    key="cmu:cyrus_imap_server", vendor="cmu", product="cyrus_imap_server",
+    display="Cyrus IMAP")
+BIND = ProductRef(
+    key="isc:bind", vendor="isc", product="bind", display="BIND")
+DNSMASQ = ProductRef(
+    key="thekelleys:dnsmasq", vendor="thekelleys", product="dnsmasq",
+    display="dnsmasq")
+UNBOUND = ProductRef(
+    key="nlnetlabs:unbound", vendor="nlnetlabs", product="unbound",
+    display="Unbound")
+MEMCACHED = ProductRef(
+    key="memcached:memcached", vendor="memcached", product="memcached",
+    display="Memcached")
+ELASTICSEARCH = ProductRef(
+    key="elastic:elasticsearch", vendor="elastic", product="elasticsearch",
+    display="Elasticsearch")
+MICROSOFT_SQL_SERVER = ProductRef(
+    key="microsoft:sql_server", vendor="microsoft", product="sql_server",
+    display="Microsoft SQL Server")
 
 _DISTRO_HINTS = (
     "ubuntu", "debian", "centos", "rhel", "red hat", "redhat", "fedora",
@@ -111,6 +154,47 @@ def products_for(service: ServiceInfo) -> List[ProductRef]:
         return [REDIS]
     if name == "mongodb" and product == "mongodb":
         return [MONGODB]
+    if name == "ftp":
+        if product == "vsftpd":
+            return [VSFTPD]
+        if product == "proftpd":
+            return [PROFTPD]
+        if product == "pure-ftpd":
+            return [PUREFTPD]
+        if product == "filezilla server":
+            return [FILEZILLA_SERVER]
+        return []
+    if name == "smtp":
+        if product == "postfix":
+            return [POSTFIX]
+        if product == "exim":
+            return [EXIM]
+        if product == "sendmail":
+            return [SENDMAIL]
+        return []
+    if name == "pop3" and product == "dovecot":
+        return [DOVECOT]
+    if name == "imap":
+        if product == "dovecot":
+            return [DOVECOT]
+        if product == "cyrus imap":
+            return [CYRUS_IMAP]
+        return []
+    if name == "dns":
+        if product == "bind":
+            return [BIND]
+        if product == "dnsmasq":
+            return [DNSMASQ]
+        if product == "unbound":
+            return [UNBOUND]
+        return []
+    if name == "memcached" and product == "memcached":
+        return [MEMCACHED]
+    if name == "elasticsearch" and product == "elasticsearch":
+        return [ELASTICSEARCH]
+    if name == "mssql" and product in ("microsoft sql server",
+                                        "microsoft sql server express"):
+        return [MICROSOFT_SQL_SERVER]
     if name not in ("http", "https"):
         return []
     if product == "nginx":
@@ -171,6 +255,9 @@ def unmatchable_reason(service: ServiceInfo) -> str:
         return (f"{label}: vnc probe only discloses the RFB protocol "
                 "version, not a server software version; version-based CVE "
                 "matching skipped")
+    if name == "telnet":
+        return (f"{label}: telnet probe only reads IAC option negotiation, "
+                "not a software version; version-based CVE matching skipped")
     if product == "microsoft-httpapi":
         return (f"{label}: Microsoft-HTTPAPI version is not a Windows "
                 "build version; version-based CVE matching skipped")

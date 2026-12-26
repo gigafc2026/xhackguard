@@ -310,3 +310,78 @@ def mongodb_handler(reply: bytes, requests=None):
             requests.append(head + body)
         conn.sendall(reply)
     return handler
+
+
+def dns_txt_response(text="9.18.24", *, rcode: int = 0,
+                     request_id: int = 0x5847, qtype: int = 16,
+                     qclass: int = 3, answer_name: bytes = b"\xc0\x0c"):
+    labels = b"".join(
+        bytes([len(part)]) + part.encode("ascii")
+        for part in ("version", "bind")) + b"\x00"
+    question = labels + struct.pack(">HH", qtype, qclass)
+    flags = 0x8000 | 0x0400 | (rcode & 0x0F)
+    if text is None or rcode != 0:
+        header = struct.pack(">HHHHHH", request_id, flags, 1, 0, 0, 0)
+        return header + question
+    raw = text.encode("latin-1")
+    rdata = bytes([len(raw)]) + raw
+    answer = (answer_name + struct.pack(">HHIH", 16, 3, 60, len(rdata))
+              + rdata)
+    header = struct.pack(">HHHHHH", request_id, flags, 1, 1, 0, 0)
+    return header + question + answer
+
+
+def dns_handler(reply: bytes, requests=None):
+    def handler(conn):
+        head = read_exact(conn, 2)
+        if len(head) < 2:
+            return
+        length = struct.unpack(">H", head)[0]
+        body = read_exact(conn, length)
+        if requests is not None:
+            requests.append(head + body)
+        conn.sendall(struct.pack(">H", len(reply)) + reply)
+    return handler
+
+
+def _tds_prelogin_payload(major: int, minor: int, build: int, subbuild: int,
+                          encryption: int) -> bytes:
+    version = struct.pack(">BBHH", major, minor, build, subbuild)
+    table = (b"\x00" + struct.pack(">HH", 11, 6)
+             + b"\x01" + struct.pack(">HH", 17, 1)
+             + b"\xFF")
+    return table + version + bytes([encryption])
+
+
+def mssql_prelogin_response(major: int = 15, minor: int = 0,
+                            build: int = 2000, subbuild: int = 0,
+                            encryption: int = 0,
+                            packet_type: int = 0x04) -> bytes:
+    payload = _tds_prelogin_payload(major, minor, build, subbuild,
+                                    encryption)
+    header = struct.pack(">BBHHBB", packet_type, 0x01, 8 + len(payload),
+                         0, 1, 0)
+    return header + payload
+
+
+def mssql_handler(reply: bytes, requests=None):
+    def handler(conn):
+        head = read_exact(conn, 8)
+        if len(head) < 8:
+            return
+        length = struct.unpack_from(">H", head, 2)[0]
+        body = read_exact(conn, max(0, length - 8))
+        if requests is not None:
+            requests.append(head + body)
+        conn.sendall(reply)
+    return handler
+
+
+def memcached_handler(response: bytes, requests=None):
+    def handler(conn):
+        data = read_exact(conn, len(b"version\r\n"))
+        if requests is not None:
+            requests.append(data)
+        if data:
+            conn.sendall(response)
+    return handler
