@@ -77,7 +77,7 @@ resolution probe. The limit defaults to 200 even for profiles with a higher
 budget, and 500 is the hard maximum. `--poc-dry-run` does not need the guard
 flags.
 
-The guard also covers the two other active senders:
+The guard also covers the other active senders:
 
 - **GUI `Replay`** uses the same ownership checkbox, `Scope file` and `Max req`
   fields. The selected finding or request URL must be allowed by the scope, and
@@ -86,6 +86,17 @@ The guard also covers the two other active senders:
   method, scope, request limit and the one planned request. Cancel sends
   nothing; OK sends exactly one request with a single-request client. The
   status line shows `replay refused` or `cancelled before replay`.
+- **GUI sqlmap follow-up** (`Tindak lanjut sqlmap`, `Otomatis`, picker picks
+  and `Dump`) uses the same ownership checkbox, `Scope file` and `Max req`
+  fields. The follow-up URL (`sqlmap_url` or the finding URL) must be allowed
+  by the scope, and the limit must be valid (empty means 200). A confirmation
+  dialog titled `Confirm sqlmap follow-up` shows an `Active PoC plan
+  (follow-up)` summary with the target, scope, request limit, action and the
+  planned step before sqlmap runs. Cancel sends nothing and sets the status to
+  `cancelled before follow-up`; a refused attempt sets `follow-up refused` and
+  shows an error dialog. The request limit is passed to the worker as a step
+  budget, so an automatic chain stops when the limit is reached. Each picker
+  step asks for confirmation again before it runs.
 - **Active `--poc-follow`** (every mode except `--poc-follow list` / `ls`) needs
   `--poc-confirm-owned`, `--scope FILE` and `--max-requests N` under the same
   rules. Every follow-up URL is checked against the scope before sqlmap runs;
@@ -539,6 +550,11 @@ The PoC tab mirrors the flags above and adds a Requests pane:
   valid `Max req`. The selected URL must be allowed by the scope, and a
   `Confirm replay` dialog shows the `Active PoC plan (replay)` summary before
   the one request is sent; Cancel sends nothing
+- `Tindak lanjut sqlmap` (and `Otomatis`, picker, `Dump`) uses the same guard
+  fields. The follow-up URL must be allowed by the scope, the request limit
+  caps the sqlmap steps, and a `Confirm sqlmap follow-up` dialog shows the
+  `Active PoC plan (follow-up)` summary before sqlmap runs; Cancel sends
+  nothing
 - `Open artifacts` and `Export JSON` act on the finished run
 - the status line reports `login via manual` or `login via discovered`
 - stored bodies are trimmed to 8 KB and the pane keeps the newest 1500 rows,

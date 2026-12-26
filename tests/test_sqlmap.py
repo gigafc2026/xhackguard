@@ -1100,6 +1100,22 @@ class AutoFollowTests(FakeSqlmapCase):
                          ["dbs"])
         self.assertFalse(result["steps"][0]["result"]["ok"])
 
+    def test_auto_follow_budget_stops_chain_and_counts_calls(self):
+        from poc.safety import RequestBudget
+        log = self.root / "sqlmap.log"
+        with self.env("auto", FAKE_SQLMAP_LOG=str(log)):
+            result = sqlmap.auto_follow(self.URL, outdir=self.outdir,
+                                        budget=RequestBudget(2))
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["limit_reached"])
+        self.assertEqual(result["error"], sqlmap.LIMIT_REACHED)
+        self.assertEqual([step["action"] for step in result["steps"]],
+                         ["dbs", "tables", "columns"])
+        self.assertTrue(result["steps"][-1]["result"]["limit_reached"])
+        calls = [line for line in log.read_text("utf-8").splitlines()
+                 if line.strip()]
+        self.assertEqual(len(calls), 2)
+
 
 class AutoFollowCliTests(FakeSqlmapCase):
     URL = "http://target/item?id=1"
@@ -2532,6 +2548,8 @@ class UiPickerTests(unittest.TestCase):
         filedialog = types.ModuleType("tkinter.filedialog")
         messagebox = types.ModuleType("tkinter.messagebox")
         messagebox.showinfo = lambda *a, **k: None
+        messagebox.showerror = lambda *a, **k: None
+        messagebox.askokcancel = lambda *a, **k: True
         tk.ttk = ttk
         tk.filedialog = filedialog
         tk.messagebox = messagebox
@@ -2550,6 +2568,8 @@ class UiPickerTests(unittest.TestCase):
         self.folder = Path(self.tmp.name) / "poc_out" / "target"
         self.outdir = self.folder / "sqlmap"
         self.outdir.mkdir(parents=True)
+        self.scope = Path(self.tmp.name) / "scope.txt"
+        self.scope.write_text("target\n", "utf-8")
         self.parent = make_finding(extra={"sqlmap_url": self.URL,
                                           "sqlmap_out": str(self.outdir)})
         self.report = PocReport(target="http://target/",
@@ -2583,6 +2603,9 @@ class UiPickerTests(unittest.TestCase):
         ext.var_sqlmap_random_agent = _FakeVar(False)
         ext.var_redact = _FakeVar(False)
         ext.var_cookie = _FakeVar("")
+        ext.var_confirm = _FakeVar(True)
+        ext.var_scope = _FakeVar(str(self.scope))
+        ext.var_max = _FakeVar("")
         ext.cmb_follow_pick = _FakeCombo()
         ext.btn_run = _FakeWidget()
         ext.btn_follow = _FakeWidget()
@@ -2706,7 +2729,7 @@ class UiPickerTests(unittest.TestCase):
         self.assertEqual(target, ext._follow_work)
         self.assertEqual(args[1], "tables")
         self.assertEqual(args[2], "app")
-        self.assertFalse(args[-1])
+        self.assertFalse(args[-2])
         self.assertTrue(ext._follow_busy)
 
         ext._follow_busy = False
@@ -2719,7 +2742,7 @@ class UiPickerTests(unittest.TestCase):
         _target, args = threads[1]
         self.assertEqual(args[1], "columns")
         self.assertEqual(args[2], "app.users")
-        self.assertFalse(args[-1])
+        self.assertFalse(args[-2])
 
         ext._follow_busy = False
         ext._set_pick("columns", "app.users", ["id", "name"])
@@ -2784,6 +2807,166 @@ class UiPickerTests(unittest.TestCase):
         self.assertEqual(ext._follow_pick_base, "")
         self.assertEqual(ext.cmb_follow_pick.values, [])
         self.assertEqual(ext.btn_follow_dump.state, "disabled")
+
+    def _boxes(self, confirm=True):
+        ask = mock.MagicMock(return_value=confirm)
+        err = mock.MagicMock()
+        for name, replacement in (("askokcancel", ask), ("showerror", err)):
+            patcher = mock.patch.object(self.module.messagebox, name,
+                                        replacement)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return ask, err
+
+    def _guarded_start(self, confirm=True, action="dbs", value="",
+                       auto=False, ext=None):
+        ext = ext or self.ext
+        threads = self._capture_threads()
+        ask, err = self._boxes(confirm=confirm)
+        started = ext._start_follow(self.parent, action, value, auto=auto)
+        return ext, started, threads, ask, err
+
+    def test_follow_guard_requires_ownership_confirmation(self):
+        self.ext.var_confirm.set(False)
+        ext, started, threads, ask, err = self._guarded_start()
+        self.assertFalse(started)
+        self.assertEqual(threads, [])
+        ask.assert_not_called()
+        err.assert_called_once()
+        self.assertEqual(err.call_args[0][0], "PoC safety")
+        self.assertIn("ownership confirmation is required",
+                      err.call_args[0][1])
+        self.assertEqual(ext.var_status.get(), "follow-up refused")
+        self.assertFalse(ext._follow_busy)
+
+    def test_follow_guard_requires_scope(self):
+        self.ext.var_scope.set("")
+        ext, started, threads, ask, err = self._guarded_start()
+        self.assertFalse(started)
+        self.assertEqual(threads, [])
+        ask.assert_not_called()
+        err.assert_called_once()
+        self.assertEqual(err.call_args[0][0], "PoC safety")
+        self.assertIn("scope allowlist is required", err.call_args[0][1])
+        self.assertFalse(ext._follow_busy)
+
+    def test_follow_guard_rejects_out_of_scope_target(self):
+        other = Path(self.tmp.name) / "other.txt"
+        other.write_text("other.example\n", "utf-8")
+        self.ext.var_scope.set(str(other))
+        ext, started, threads, ask, err = self._guarded_start()
+        self.assertFalse(started)
+        self.assertEqual(threads, [])
+        ask.assert_not_called()
+        err.assert_called_once()
+        self.assertIn("not allowed by scope", err.call_args[0][1])
+        self.assertFalse(ext._follow_busy)
+
+    def test_follow_guard_rejects_invalid_request_limit(self):
+        for value, expected in (("0", "at least 1"),
+                                ("501", "exceeds safety maximum"),
+                                ("abc", "whole number")):
+            with self.subTest(value=value):
+                ext = self._ext()
+                ext.var_max.set(value)
+                ext, started, threads, ask, err = self._guarded_start(ext=ext)
+                self.assertFalse(started)
+                self.assertEqual(threads, [])
+                ask.assert_not_called()
+                err.assert_called_once()
+                self.assertEqual(err.call_args[0][0], "PoC safety")
+                self.assertIn(expected, err.call_args[0][1])
+                self.assertFalse(ext._follow_busy)
+
+    def test_follow_guard_cancel_shows_plan_and_sends_nothing(self):
+        self.ext.var_max.set("5")
+        ext, started, threads, ask, err = self._guarded_start(confirm=False)
+        self.assertFalse(started)
+        self.assertEqual(threads, [])
+        err.assert_not_called()
+        ask.assert_called_once()
+        title, text = ask.call_args[0][:2]
+        self.assertEqual(title, "Confirm sqlmap follow-up")
+        self.assertIn("Active PoC plan (follow-up)", text)
+        self.assertIn(f"Target          : {self.URL}", text)
+        self.assertIn("Ownership       : confirmed", text)
+        self.assertIn(f"Scope           : 1 allow / 0 deny rule(s) from "
+                      f"{self.scope}", text)
+        self.assertIn("Request limit   : 5 (safety max 500)", text)
+        self.assertIn("Action          : dbs (Daftar database)", text)
+        self.assertIn("Planned requests: 1", text)
+        self.assertIn(f"sqlmap dbs {self.URL}", text)
+        self.assertIn("Start sqlmap follow-up?", text)
+        self.assertEqual(ext.var_status.get(), "cancelled before follow-up")
+        self.assertFalse(ext._follow_busy)
+        self.assertIsNone(ext._follow_cancel)
+
+    def test_follow_guard_confirm_starts_thread_with_budget(self):
+        from poc.safety import RequestBudget
+        self.ext.var_max.set("2")
+        ext, started, threads, ask, err = self._guarded_start(
+            confirm=True, action="dbs")
+        self.assertTrue(started)
+        err.assert_not_called()
+        ask.assert_called_once()
+        self.assertEqual(len(threads), 1)
+        target, args = threads[0]
+        self.assertEqual(target, ext._follow_work)
+        self.assertEqual(args[1], "dbs")
+        self.assertEqual(args[2], "")
+        self.assertFalse(args[-2])
+        budget = args[-1]
+        self.assertIsInstance(budget, RequestBudget)
+        self.assertEqual(budget.limit, 2)
+        self.assertTrue(ext._follow_busy)
+        self.assertIsNotNone(ext._follow_cancel)
+        self.assertTrue(ext.var_status.get().startswith(
+            "sqlmap tindak lanjut:"))
+
+    def test_follow_guard_auto_plan_and_budget_reach_worker(self):
+        self.ext.var_max.set("2")
+        ext, started, threads, ask, err = self._guarded_start(
+            confirm=True, action="auto", auto=True)
+        self.assertTrue(started)
+        err.assert_not_called()
+        text = ask.call_args[0][1]
+        self.assertIn("Action          : auto chain", text)
+        self.assertIn(f"sqlmap auto {self.URL}", text)
+        target, args = threads[0]
+        self.assertTrue(args[-2])
+        self.assertEqual(args[-1].limit, 2)
+
+    def test_follow_guard_refuses_invalid_mode_before_asking(self):
+        self.ext.var_confirm.set(False)
+        ext, started, threads, ask, err = self._guarded_start(
+            action="auto", auto=True)
+        self.assertFalse(started)
+        self.assertEqual(threads, [])
+        ask.assert_not_called()
+        err.assert_called_once()
+        self.assertIn("ownership confirmation is required",
+                      err.call_args[0][1])
+
+    def test_follow_work_passes_budget_to_sqlmap(self):
+        import queue
+        self.ext.var_max.set("2")
+        ext, started, threads, ask, err = self._guarded_start(
+            confirm=True, action="auto", auto=True)
+        self.assertTrue(started)
+        target, args = threads[0]
+        budget = args[-1]
+        ext.queue = queue.Queue()
+        result = {"ok": False, "error": sqlmap.LIMIT_REACHED,
+                  "timed_out": False, "cancelled": False, "steps": [],
+                  "url": self.URL, "limit_reached": True}
+        with mock.patch.object(sqlmap, "auto_follow",
+                               return_value=result) as called:
+            target(*args)
+        called.assert_called_once()
+        self.assertIs(called.call_args.kwargs.get("budget"), budget)
+        kind, payload = ext.queue.get_nowait()
+        self.assertEqual(kind, "follow_done")
+        self.assertEqual(payload[0], self.parent)
 
 
 if __name__ == "__main__":

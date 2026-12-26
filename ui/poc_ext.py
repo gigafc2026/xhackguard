@@ -9,6 +9,11 @@ menelusuri MRO melewati PocExt.
 
 Catatan debug ditulis ke debug_poc.log, bukan ke stdout, karena aplikasi bisa
 dijalankan tanpa jendela konsol.
+
+Setiap tombol tindak lanjut sqlmap memeriksa pagar pengaman aktif lebih dulu:
+konfirmasi kepemilikan, scope URL tujuan, batas request, dan ringkasan rencana
+yang dikonfirmasi pengguna. Batas request diteruskan ke pekerja sebagai
+RequestBudget, sehingga rantai otomatis berhenti saat batas tercapai.
 """
 
 from __future__ import annotations
@@ -24,6 +29,8 @@ from poc import auth, crawler, session_store
 from poc.plugins.sqlmap import (FOLLOW_ACTIONS, add_follow_finding,
                                 append_history, history_for, is_followable,
                                 make_follow_finding)
+from poc.safety import (GuardError, RequestBudget, follow_plan_summary,
+                        load_guard)
 
 LT = chr(60)
 GT = chr(62)
@@ -840,6 +847,38 @@ class PocExt:
     def _start_follow(self, finding, action, value, auto=False):
         if finding is None or self._follow_busy:
             return False
+        extra = getattr(finding, "extra", None) or {}
+        url = str(extra.get("sqlmap_url") or finding.url)
+        try:
+            guard = load_guard(
+                confirmed=bool(self.var_confirm.get()),
+                scope_path=self.var_scope.get().strip(),
+                max_requests=(self.var_max.get().strip() or None),
+                target=url)
+        except GuardError as exc:
+            messagebox.showerror("PoC safety", str(exc))
+            try:
+                self.var_status.set("follow-up refused")
+            except Exception as status_exc:
+                self._dbg("FOLLOW status " + repr(status_exc))
+            return False
+        if auto:
+            step = {"action": "auto", "value": "", "url": url}
+            action_label = "auto chain (dbs -> tables -> columns -> dump)"
+        else:
+            step = {"action": action, "value": value, "url": url}
+            action_label = (f"{action} "
+                            f"({FOLLOW_ACTIONS.get(action, action)})")
+        summary = follow_plan_summary(guard, [step], action_label)
+        if not messagebox.askokcancel(
+                "Confirm sqlmap follow-up",
+                summary + "\n\nStart sqlmap follow-up?"):
+            try:
+                self.var_status.set("cancelled before follow-up")
+            except Exception as status_exc:
+                self._dbg("FOLLOW status " + repr(status_exc))
+            return False
+        budget = RequestBudget(guard.max_requests)
         where = self.var_follow_where.get().strip()
         rows = self._follow_int(self.var_follow_rows.get())
         start = self._follow_int(self.var_follow_start.get())
@@ -850,8 +889,6 @@ class PocExt:
             self._report_env()
         except Exception as exc:
             self._dbg("FOLLOW env " + repr(exc))
-        extra = getattr(finding, "extra", None) or {}
-        url = str(extra.get("sqlmap_url") or finding.url)
         base = getattr(self, "artifacts_dir", None) or Path("poc_out")
         outdir = str(extra.get("sqlmap_out") or (Path(base) / "sqlmap"))
         options = self._last_options
@@ -883,12 +920,13 @@ class PocExt:
         threading.Thread(
             target=self._follow_work,
             args=(finding, action, value, url, outdir, cookie, headers,
-                  where, rows, start, auto),
+                  where, rows, start, auto, budget),
             name="sqlmap-follow", daemon=True).start()
         return True
 
     def _follow_work(self, finding, action, value, url, outdir, cookie,
-                     headers, where="", rows=0, start=0, auto=False):
+                     headers, where="", rows=0, start=0, auto=False,
+                     budget=None):
         try:
             from poc.plugins import sqlmap as sqlmap_plugin
             if auto:
@@ -896,13 +934,15 @@ class PocExt:
                     url, cookie=cookie, headers=headers, outdir=outdir,
                     where=where, rows=rows, start=start,
                     cancel=getattr(self, "_follow_cancel", None),
-                    log=lambda m: self.queue.put(("follow_log", m)))
+                    log=lambda m: self.queue.put(("follow_log", m)),
+                    budget=budget)
             else:
                 result = sqlmap_plugin.follow_up(
                     url, action, value, cookie=cookie, headers=headers,
                     outdir=outdir, where=where, rows=rows, start=start,
                     cancel=getattr(self, "_follow_cancel", None),
-                    log=lambda m: self.queue.put(("follow_log", m)))
+                    log=lambda m: self.queue.put(("follow_log", m)),
+                    budget=budget)
         except Exception as exc:
             self._dbg("FOLLOW error " + repr(exc))
             result = {"ok": False, "timed_out": False, "cancelled": False,
