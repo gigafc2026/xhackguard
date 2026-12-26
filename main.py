@@ -9,6 +9,7 @@ Usage
     python main.py --scan PATH --show-evidence
     python main.py --poc URL           # active PoC verification
     python main.py --hostscan HOST     # external host scan (stage 1)
+    python main.py --hostscan-diff OLD NEW  # compare two host scan reports
     python main.py --list-plugins      # show discovered modules
     python main.py --self-test         # verify the install works
 

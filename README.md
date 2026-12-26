@@ -30,6 +30,9 @@ standard library (`tkinter` ships with Python on Windows).
 python main.py                              # launch the GUI
 python main.py --scan C:\projects\mysite    # headless scan
 python main.py --scan . --html report.html
+python main.py --hostscan TARGET --hostscan-out host_out/scan1
+python main.py --hostscan TARGET --hostscan-cve --hostscan-cve-cache cve_cache
+python main.py --hostscan-diff host_out/old/host-report.json host_out/new/host-report.json --hostscan-out host_out/diff
 python main.py --list-plugins
 python main.py --self-test
 ```
@@ -72,12 +75,18 @@ artifact for each one.
 |---|---|
 | **Scan** | Target path, include/exclude globs, severity floor, per-module checkboxes, Run/Cancel |
 | **Findings** | Sortable, filterable list. Every row carries severity, title, `file:line`, category, CWE and confidence. Double-click for the full write-up |
+| **PoC** | Active verification against a running URL you own, with requests and artifacts |
+| **Host Scan** | External, read-only TCP connect scan and protocol banners. Optional CVE matching (NVD, CISA KEV, EPSS, vendor advisories) uses a local cache. Sub-tabs show **Open Ports**, **Jalur Masuk** cards (CVE and exposure for RDP, SMB, FTP, Telnet, databases and more), and the run log. Writes `host-report.json` and `host-report.md` to the chosen output folder or `host_out/` |
+| **Host Diff** | Compare two existing `host-report.json` files without network access. Shows added, removed and changed ports, services, CVE, KEV and EPSS; optionally writes `host-diff.json` and `host-diff.md` |
 | **Modules** | Every discovered plugin, its version, category and load status. This is where you confirm a new feature is installed |
 | **Log** | Raw engine log: files collected, per-plugin timing, errors |
 | **About** | What the tool does and where the plugin folder lives |
 
 The findings table colour-codes severity and the status bar keeps a running
 count of critical / high / medium / low / info.
+
+A short manual test list for the Host Scan and Host Diff tabs (on a machine
+with tkinter) is in `docs/CHECKLIST-HOSTSCAN-GUI.md`.
 
 ---
 

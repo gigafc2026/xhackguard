@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 BASE = Path(__file__).resolve().parents[1]
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
+import main  # noqa: E402
+from hostscan.cli import _print_entry_summary  # noqa: E402
 from hostscan.entrypath import build_entry_paths, summarize_entry_paths  # noqa: E402
 from hostscan.models import (  # noqa: E402
     CONFIDENCE_HIGH,
@@ -382,6 +387,7 @@ class EntryPathBuilderTests(unittest.TestCase):
             "kev": 3,
             "by_confidence": {"high": 3, "medium": 1, "low": 1},
         })
+        self.assertEqual(summary["by_kind"], {"cve": 5, "exposure": 0})
 
     def test_build_entry_paths_skips_services_without_findings(self):
         host = HostResult(target="example.test", host="example.test",
@@ -472,6 +478,7 @@ class EntryPathReportTests(unittest.TestCase):
         self.assertIn(
             "- Paths: 2; findings: 5; confidence high 3, medium 1, low 1; "
             "CISA KEV 3", md)
+        self.assertIn("- Findings by source: CVE 5, exposure 0", md)
         order = ["## Hosts", "## CVE matches", "## Jalur Masuk", "## Notes"]
         positions = [md.index(heading) for heading in order]
         self.assertEqual(positions, sorted(positions))
@@ -538,9 +545,438 @@ class EntryPathReportTests(unittest.TestCase):
             md = md_path.read_text(encoding="utf-8")
         self.assertIn("## Jalur Masuk", md)
         self.assertIn(
-            "No services with CVE matches were available for entry path cards.",
-            md)
+            "No services with CVE matches or exposure findings were available "
+            "for entry path cards.", md)
         self.assertNotIn("## CVE matches", md)
+
+
+class ExposureEntryPathTests(unittest.TestCase):
+    def _hint(self, name, port, **overrides):
+        data = {
+            "name": name,
+            "confidence": CONFIDENCE_LOW,
+            "version_confidence": "none",
+            "reason": (f"port {port}/tcp open; standard-port hint '{name}' "
+                       "only (no protocol probe for this port in stage 1)"),
+        }
+        data.update(overrides)
+        return ServiceInfo(**data)
+
+    def test_exposure_cards_for_risky_services_without_cve(self):
+        host = HostResult(target="vps.example.com", host="vps.example.com",
+                          ip="203.0.113.10")
+        ip = "203.0.113.10"
+        host.ports = [
+            PortResult(
+                ip=ip, port=445, service=ServiceInfo(
+                    name="smb", version="SMB 2.1",
+                    confidence=CONFIDENCE_HIGH,
+                    version_confidence=CONFIDENCE_HIGH,
+                    reason=("SMB2 NEGOTIATE response read (dialect SMB "
+                            "2.1); signing disabled"),
+                    evidence=("SMB2 NEGOTIATE response: dialect 0x0210 "
+                              "(SMB 2.1), security mode 0x0000"),
+                    details={"smb_dialect": "SMB 2.1",
+                             "smb_signing_enabled": False,
+                             "smb_signing_required": False})),
+            PortResult(
+                ip=ip, port=3389, service=ServiceInfo(
+                    name="rdp", product="RDP", version="TLS",
+                    confidence=CONFIDENCE_HIGH,
+                    version_confidence=CONFIDENCE_HIGH,
+                    reason=("RDP negotiation response (X.224 Connection "
+                            "Confirm): selected protocol TLS"),
+                    evidence=("X.224 Connection Confirm, RDP_NEG_RSP "
+                              "selectedProtocol=0x00000001 (TLS)"),
+                    details={"selected_protocol": "TLS"}),
+                cve=CveAssessment(checked=True, product="rdp:rdp",
+                                  version="TLS", matches=[])),
+            PortResult(
+                ip=ip, port=21, service=ServiceInfo(
+                    name="ftp", confidence=CONFIDENCE_LOW,
+                    version_confidence="none",
+                    reason=("port 21/tcp open; banner read, but the "
+                            "service is not recognised by stage 1"),
+                    evidence="220 (vsFTPd 3.5.3)")),
+            PortResult(ip=ip, port=23, service=self._hint("telnet", 23)),
+            PortResult(
+                ip=ip, port=3306, service=ServiceInfo(
+                    name="unknown", confidence=CONFIDENCE_LOW,
+                    version_confidence="none",
+                    reason=("port 3306/tcp open; no protocol response and "
+                            "no standard-port hint"))),
+            PortResult(ip=ip, port=5432,
+                       service=self._hint("postgresql", 5432)),
+            PortResult(ip=ip, port=6379, service=self._hint("redis", 6379)),
+            PortResult(ip=ip, port=27017,
+                       service=self._hint("mongodb", 27017)),
+            PortResult(
+                ip=ip, port=22, service=ServiceInfo(
+                    name="ssh", product="OpenSSH", version="9.6p1",
+                    confidence=CONFIDENCE_HIGH,
+                    version_confidence=CONFIDENCE_HIGH)),
+            PortResult(
+                ip=ip, port=8080, service=ServiceInfo(
+                    name="http", product="nginx", version="1.31.8",
+                    confidence=CONFIDENCE_HIGH,
+                    version_confidence=CONFIDENCE_HIGH),
+                cve=CveAssessment(checked=True, product="f5:nginx",
+                                  version="1.31.8", matches=[])),
+            PortResult(ip=ip, port=80),
+        ]
+        paths = build_entry_paths([host], observed_at=OBSERVED_AT)
+        # High-confidence SMB/RDP come first; low-confidence hints follow.
+        self.assertEqual(
+            [path["port"] for path in paths],
+            [445, 3389, 21, 23, 3306, 5432, 6379, 27017])
+        self.assertEqual([path["rank"] for path in paths],
+                         list(range(1, 9)))
+        by_port = {path["port"]: path for path in paths}
+
+        smb = by_port[445]
+        self.assertEqual(smb["service"], "smb SMB 2.1")
+        self.assertEqual(smb["confidence"], CONFIDENCE_HIGH)
+        finding = smb["findings"][0]
+        self.assertEqual(finding["kind"], "exposure")
+        self.assertEqual(finding["title"], "Exposed SMB file sharing")
+        self.assertEqual(finding["rule"], "smb")
+        self.assertNotIn("cve_id", finding)
+        self.assertEqual(finding["confidence"], CONFIDENCE_HIGH)
+        self.assertEqual(list(finding.keys())[:10], [
+            "kind", "title", "rule", "confidence", "confidence_reasons",
+            "entry_point", "conditions", "impact", "safe_evidence",
+            "remediation"])
+        entry = finding["entry_point"]
+        self.assertEqual(entry["status"], "candidate")
+        self.assertEqual(entry["target"], "smb://vps.example.com:445")
+        self.assertEqual(entry["advisory_focus"], "")
+        self.assertIn("exposure finding without a CVE match",
+                      entry["summary"])
+        self.assertIn("Not confirmed by login, authentication testing, or "
+                      "exploitation.", entry["note"])
+        condition_texts = " ".join(item["text"]
+                                  for item in finding["conditions"])
+        self.assertIn("SMB dialect: SMB 2.1", condition_texts)
+        self.assertIn("SMB signing: disabled", condition_texts)
+        self.assertIn("A CVE match is not required for this exposure finding",
+                      condition_texts)
+        self.assertEqual(
+            {item["status"] for item in finding["conditions"]},
+            {"observed", "unknown", "not_applicable"})
+        impact = finding["impact"]
+        self.assertIsNone(impact["cvss_score"])
+        self.assertIsNone(impact["kev"])
+        self.assertIsNone(impact["epss"])
+        self.assertEqual(impact["cwes"], [])
+        self.assertIn("Exposed SMB file sharing can leak files",
+                      impact["summary"])
+        self.assertIn("Exposure rule: SMB", impact["basis"])
+        self.assertIn("Observed: SMB dialect: SMB 2.1; SMB signing: disabled",
+                      impact["basis"])
+        self.assertIn("not on proof of exploitation", impact["note"])
+        evidence = _evidence_by_label(finding)
+        self.assertIn("Passive service evidence", evidence)
+        self.assertIn("SMB2 NEGOTIATE response",
+                      evidence["Passive service evidence"]["value"])
+        self.assertIn("confidence: high",
+                      evidence["Service identity"]["value"])
+        self.assertEqual(evidence["Protocol observation"]["value"],
+                         "SMB dialect: SMB 2.1; SMB signing: disabled")
+        self.assertTrue(evidence["Finding confidence"]["value"].startswith(
+            "high: "))
+        self.assertIn("Exposure rule", evidence)
+        self.assertIn("No exploit payload",
+                      evidence["Not performed"]["value"])
+        self.assertNotIn("Version match", evidence)
+        remediation = finding["remediation"]
+        self.assertTrue(any("Disable SMB on internet-facing interfaces"
+                            in item for item in remediation["permanent"]))
+        self.assertTrue(any("Block SMB ports 139 and 445" in item
+                            for item in remediation["mitigation"]))
+        self.assertEqual(len(remediation["verify"]), 3)
+        self.assertEqual(remediation["sources"], [])
+        self.assertEqual(remediation["kev_required_action"], "")
+        self.assertIn("No CVE is matched", remediation["note"])
+
+        rdp = by_port[3389]
+        self.assertEqual(rdp["rank"], 2)
+        rdp_finding = rdp["findings"][0]
+        self.assertEqual(rdp_finding["title"], "Exposed RDP service")
+        self.assertEqual(rdp_finding["confidence"], CONFIDENCE_HIGH)
+        self.assertEqual(rdp_finding["entry_point"]["target"],
+                         "rdp://vps.example.com:3389")
+        rdp_text = " ".join(item["text"]
+                            for item in rdp_finding["conditions"])
+        self.assertIn("RDP selected protocol: TLS", rdp_text)
+        self.assertTrue(any("Put RDP behind a VPN" in item
+                            for item in rdp_finding["remediation"]["permanent"]))
+
+        ftp = by_port[21]
+        self.assertEqual(ftp["rank"], 3)
+        self.assertEqual(ftp["confidence"], CONFIDENCE_LOW)
+        ftp_finding = ftp["findings"][0]
+        self.assertEqual(ftp_finding["kind"], "exposure")
+        self.assertEqual(ftp_finding["title"], "Exposed FTP service")
+        self.assertEqual(ftp_finding["confidence"], CONFIDENCE_LOW)
+        self.assertIn("low-confidence port hint",
+                      " ".join(ftp_finding["confidence_reasons"]))
+        self.assertEqual(ftp_finding["entry_point"]["target"],
+                         "ftp://vps.example.com:21")
+        self.assertIn("low-confidence port hint",
+                      ftp_finding["entry_point"]["summary"])
+        ftp_text = " ".join(item["text"]
+                            for item in ftp_finding["conditions"])
+        self.assertIn("service identity is low confidence", ftp_text)
+        self.assertIn("standard FTP port or hint", ftp_text)
+        self.assertIn("If confirmed, FTP sends credentials", ftp_text)
+        ftp_evidence = _evidence_by_label(ftp_finding)
+        self.assertIn("220 (vsFTPd 3.5.3)",
+                      ftp_evidence["Passive service evidence"]["value"])
+        self.assertIn("confidence: low",
+                      ftp_evidence["Service identity"]["value"])
+        self.assertIn("FTP sends credentials and files in clear text",
+                      ftp_finding["impact"]["summary"])
+        self.assertIn("Replace FTP with SFTP or FTPS",
+                      " ".join(ftp_finding["remediation"]["permanent"]))
+        self.assertTrue(ftp_finding["remediation"]["verify"][0].startswith(
+            "Confirm the service identity through an authorised"))
+
+        self.assertEqual(by_port[23]["findings"][0]["title"],
+                         "Exposed Telnet service")
+        self.assertEqual(by_port[23]["findings"][0]["entry_point"]["target"],
+                         "telnet://vps.example.com:23")
+        self.assertIn("Disable Telnet and use SSH",
+                      by_port[23]["findings"][0]["remediation"]["permanent"][0])
+        mysql_finding = by_port[3306]["findings"][0]
+        self.assertEqual(mysql_finding["title"], "Exposed MySQL service")
+        self.assertEqual(mysql_finding["rule"], "mysql")
+        self.assertEqual(mysql_finding["entry_point"]["target"],
+                         "mysql://vps.example.com:3306")
+        for port, title, target in (
+            (5432, "Exposed PostgreSQL service",
+             "postgresql://vps.example.com:5432"),
+            (6379, "Exposed Redis service",
+             "redis://vps.example.com:6379"),
+            (27017, "Exposed MongoDB service",
+             "mongodb://vps.example.com:27017"),
+        ):
+            card = by_port[port]
+            self.assertEqual(card["confidence"], CONFIDENCE_LOW)
+            self.assertEqual(card["findings"][0]["kind"], "exposure")
+            self.assertEqual(card["findings"][0]["title"], title)
+            self.assertEqual(card["findings"][0]["entry_point"]["target"],
+                             target)
+
+        summary = summarize_entry_paths(paths)
+        self.assertEqual(summary["totals"], {
+            "paths": 8,
+            "findings": 8,
+            "kev": 0,
+            "by_confidence": {"high": 2, "medium": 0, "low": 6},
+        })
+        self.assertEqual(summary["by_kind"], {"cve": 0, "exposure": 8})
+
+    def test_exposure_rule_skipped_when_cve_match_or_unchecked(self):
+        host = HostResult(target="vps.example.com", host="vps.example.com",
+                          ip="203.0.113.10")
+        ip = "203.0.113.10"
+        rdp = ServiceInfo(
+            name="rdp", product="RDP", version="TLS",
+            confidence=CONFIDENCE_HIGH, version_confidence=CONFIDENCE_HIGH,
+            reason="RDP negotiation response: selected protocol TLS",
+            details={"selected_protocol": "TLS"})
+        smb = ServiceInfo(
+            name="smb", version="SMB 2.1", confidence=CONFIDENCE_HIGH,
+            version_confidence=CONFIDENCE_HIGH,
+            reason="SMB2 NEGOTIATE response read")
+        host.ports = [
+            PortResult(
+                ip=ip, port=3389, service=rdp,
+                cve=CveAssessment(checked=True, product="rdp:rdp",
+                                  version="TLS",
+                                  matches=[_match("CVE-2099-0001")])),
+            PortResult(
+                ip=ip, port=445, service=smb,
+                cve=CveAssessment(checked=False, reason="feed missing")),
+        ]
+        paths = build_entry_paths([host], observed_at=OBSERVED_AT)
+        self.assertEqual([path["port"] for path in paths], [445, 3389])
+        by_port = {path["port"]: path for path in paths}
+        rdp_finding = by_port[3389]["findings"][0]
+        self.assertEqual(rdp_finding["cve_id"], "CVE-2099-0001")
+        self.assertNotEqual(rdp_finding.get("kind"), "exposure")
+        self.assertEqual(len(by_port[3389]["findings"]), 1)
+        smb_finding = by_port[445]["findings"][0]
+        self.assertEqual(smb_finding["kind"], "exposure")
+        self.assertEqual(smb_finding["title"], "Exposed SMB file sharing")
+        summary = summarize_entry_paths(paths)
+        self.assertEqual(summary["by_kind"], {"cve": 1, "exposure": 1})
+
+    def test_all_exposure_rules_build_cards_and_report(self):
+        expected = {
+            21: ("ftp", "Exposed FTP service", "ftp://vps.example.com:21"),
+            23: ("telnet", "Exposed Telnet service",
+                 "telnet://vps.example.com:23"),
+            445: ("smb", "Exposed SMB file sharing",
+                  "smb://vps.example.com:445"),
+            1433: ("mssql", "Exposed Microsoft SQL Server",
+                   "mssql://vps.example.com:1433"),
+            1521: ("oracle", "Exposed Oracle Database",
+                   "oracle://vps.example.com:1521"),
+            2049: ("nfs", "Exposed NFS service",
+                   "nfs://vps.example.com:2049"),
+            2375: ("docker", "Exposed Docker API",
+                   "docker://vps.example.com:2375"),
+            3306: ("mysql", "Exposed MySQL service",
+                   "mysql://vps.example.com:3306"),
+            3389: ("rdp", "Exposed RDP service",
+                   "rdp://vps.example.com:3389"),
+            5432: ("postgresql", "Exposed PostgreSQL service",
+                   "postgresql://vps.example.com:5432"),
+            5900: ("vnc", "Exposed VNC service",
+                   "vnc://vps.example.com:5900"),
+            6379: ("redis", "Exposed Redis service",
+                   "redis://vps.example.com:6379"),
+            9200: ("elasticsearch", "Exposed Elasticsearch service",
+                   "http://vps.example.com:9200/"),
+            11211: ("memcached", "Exposed Memcached service",
+                    "memcached://vps.example.com:11211"),
+            27017: ("mongodb", "Exposed MongoDB service",
+                    "mongodb://vps.example.com:27017"),
+        }
+        ip = "203.0.113.10"
+        host = HostResult(target="vps.example.com", host="vps.example.com",
+                          ip=ip)
+        for port, (name, _title, _target) in expected.items():
+            host.ports.append(PortResult(
+                ip=ip, port=port, service=self._hint(name, port)))
+        paths = build_entry_paths([host], observed_at=OBSERVED_AT)
+        self.assertEqual(len(paths), len(expected))
+        self.assertEqual(len(paths), 15)
+        by_port = {path["port"]: path for path in paths}
+        for port, (name, title, target) in expected.items():
+            card = by_port[port]
+            finding = card["findings"][0]
+            self.assertEqual(finding["kind"], "exposure")
+            self.assertEqual(finding["rule"], name)
+            self.assertEqual(finding["title"], title)
+            self.assertEqual(finding["entry_point"]["target"], target)
+            self.assertEqual(card["confidence"], CONFIDENCE_LOW)
+        summary = summarize_entry_paths(paths)
+        self.assertEqual(summary["totals"], {
+            "paths": 15, "findings": 15, "kev": 0,
+            "by_confidence": {"high": 0, "medium": 0, "low": 15},
+        })
+        self.assertEqual(summary["by_kind"], {"cve": 0, "exposure": 15})
+
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            _print_entry_summary(paths, summary)
+        printed = stdout.getvalue()
+        self.assertIn(
+            "Jalur Masuk: paths=15  findings=15  high=0 medium=0 low=15  "
+            "KEV=0  exposure=15", printed)
+        self.assertIn(
+            "#1 vps.example.com (203.0.113.10) 21/tcp ftp  "
+            "[confidence: low]  findings=1  top=Exposed FTP service",
+            printed)
+
+        report = HostScanReport(
+            target="vps.example.com", hosts=[host], entry_paths=paths,
+            entry_summary=summary, notes=["test note"])
+        payload = report.to_dict()
+        self.assertEqual(payload["entry_summary"]["by_kind"],
+                         {"cve": 0, "exposure": 15})
+        with tempfile.TemporaryDirectory() as tmp:
+            md_path = Path(tmp) / "report.md"
+            json_path = Path(tmp) / "report.json"
+            write_markdown(report, md_path)
+            write_json(report, json_path)
+            md = md_path.read_text(encoding="utf-8")
+            written = json.loads(json_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(written["entry_paths"]), 15)
+        self.assertIn("## Jalur Masuk", md)
+        self.assertIn("- Findings by source: CVE 0, exposure 15", md)
+        self.assertIn(
+            "### Jalur Masuk 1: vps.example.com (203.0.113.10) - "
+            "21/tcp ftp [confidence: low]", md)
+        self.assertIn(
+            "#### Exposed FTP service - finding confidence: low (rank 1)",
+            md)
+        self.assertIn("#### Exposed Elasticsearch service - finding confidence: low",
+                      md)
+        self.assertIn("- Target: `http://vps.example.com:9200/`", md)
+        self.assertIn(
+            "**not applicable**: A CVE match is not required for this "
+            "exposure finding", md)
+        self.assertIn("**Permanent fix**", md)
+        self.assertIn("**Temporary mitigation**", md)
+        self.assertIn("**Verify after fix**", md)
+        self.assertIn("Exposure rule", md)
+        self.assertIn("Not performed", md)
+        self.assertIn("No exploit payload", md)
+        self.assertNotIn("- CVSS:", md)
+        self.assertNotIn("## CVE matches", md)
+
+    def test_cli_without_cve_matching_builds_exposure_card(self):
+        def fake_scan(_scanner, hosts):
+            results = []
+            for entry in hosts:
+                result = HostResult(target=entry.target, host=entry.host,
+                                    ip=entry.ip)
+                result.ports.append(PortResult(
+                    ip=entry.ip, port=445, service=ServiceInfo(
+                        name="smb", version="SMB 2.1",
+                        confidence=CONFIDENCE_HIGH,
+                        version_confidence=CONFIDENCE_HIGH,
+                        reason=("SMB2 NEGOTIATE response read (dialect "
+                                "SMB 2.1); signing disabled"),
+                        evidence=("SMB2 NEGOTIATE response: dialect 0x0210 "
+                                  "(SMB 2.1), security mode 0x0000"),
+                        details={"smb_dialect": "SMB 2.1",
+                                 "smb_signing_enabled": False,
+                                 "smb_signing_required": False})))
+                results.append(result)
+            return results
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "scan"
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with mock.patch("hostscan.cli.HostScanner.scan", new=fake_scan):
+                with contextlib.redirect_stdout(stdout), \
+                        contextlib.redirect_stderr(stderr):
+                    code = main.main([
+                        "--hostscan", "127.0.0.1",
+                        "--hostscan-ports", "445",
+                        "--hostscan-out", str(out),
+                    ])
+            self.assertEqual(code, 0, stderr.getvalue())
+            data = json.loads(
+                (out / "host-report.json").read_text(encoding="utf-8"))
+            md = (out / "host-report.md").read_text(encoding="utf-8")
+            printed = stdout.getvalue()
+        self.assertNotIn("cve", data)
+        self.assertEqual(len(data["entry_paths"]), 1)
+        card = data["entry_paths"][0]
+        self.assertEqual(card["service"], "smb SMB 2.1")
+        self.assertEqual(card["confidence"], "high")
+        finding = card["findings"][0]
+        self.assertEqual(finding["kind"], "exposure")
+        self.assertEqual(finding["title"], "Exposed SMB file sharing")
+        self.assertEqual(finding["entry_point"]["target"],
+                         "smb://127.0.0.1:445")
+        self.assertEqual(data["entry_summary"]["by_kind"],
+                         {"cve": 0, "exposure": 1})
+        self.assertIn("## Jalur Masuk", md)
+        self.assertIn(
+            "#### Exposed SMB file sharing - finding confidence: high "
+            "(rank 1)", md)
+        self.assertIn("No exploit payload", md)
+        self.assertIn(
+            "Jalur Masuk: paths=1  findings=1  high=1 medium=0 low=0  "
+            "KEV=0  exposure=1", printed)
+        self.assertIn("top=Exposed SMB file sharing", printed)
 
 
 if __name__ == "__main__":

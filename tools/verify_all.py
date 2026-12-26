@@ -40,6 +40,9 @@ COMPILE_TARGETS = [
     os.path.join(ROOT, "poc", "creds.py"),
     os.path.join(ROOT, "poc", "exporters.py"),
     os.path.join(ROOT, "ui", "poc_tab.py"),
+    os.path.join(ROOT, "ui", "hostscan_tab.py"),
+    os.path.join(ROOT, "hostscan", "gui_backend.py"),
+    os.path.join(ROOT, "hostscan", "service.py"),
     os.path.join(ROOT, "tests", "fixtures", "poc_server.py"),
     os.path.join(ROOT, "tests", "fixtures", "safe_server.py"),
     os.path.join(ROOT, "tests", "fixtures", "soft_server.py"),
@@ -115,6 +118,8 @@ def main():
     print("All green. Manual check left: open main.py, PoC tab,")
     print("confirm Replay / Open artifacts / Export JSON sit at the")
     print("bottom and the Requests tab fills while a run is going.")
+    print("Also open Host Scan and Host Diff tabs and follow")
+    print("docs/CHECKLIST-HOSTSCAN-GUI.md on a machine with tkinter.")
     return 0
 
 

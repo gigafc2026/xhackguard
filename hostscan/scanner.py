@@ -99,7 +99,8 @@ class HostScanner:
                  timeout: float = DEFAULT_TIMEOUT,
                  workers: int = DEFAULT_WORKERS, probe: bool = True,
                  limiter: Optional[RateLimiter] = None, detector=None,
-                 on_open: Optional[Callable[[ResolvedHost, PortResult], None]] = None):
+                 on_open: Optional[Callable[[ResolvedHost, PortResult], None]] = None,
+                 cancel_event: Optional[threading.Event] = None):
         self.ports = [int(port) for port in ports]
         if not self.ports:
             raise ValueError("no ports to scan")
@@ -112,11 +113,25 @@ class HostScanner:
         self.detector = detector or detect_service
         self.on_open = on_open
         self._callback_lock = threading.Lock()
+        self._cancel_event = cancel_event or threading.Event()
+
+    @property
+    def cancelled(self) -> bool:
+        """True when cancellation was requested for this scan."""
+        return self._cancel_event.is_set()
+
+    def cancel(self) -> None:
+        """Ask queued and running work to stop as soon as possible."""
+        self._cancel_event.set()
 
     def _scan_port(self, host: ResolvedHost, port: int) -> tuple:
+        if self._cancel_event.is_set():
+            return "cancelled", "", None
         state, error = _probe_port(host.ip, port, self.timeout, self.limiter)
         if state != "open":
-            return state, error, None
+            return state, "", None
+        if self._cancel_event.is_set():
+            return "cancelled", "", None
         service = None
         if self.probe:
             try:
@@ -156,6 +171,8 @@ class HostScanner:
                     state, error, port_result = (
                         "filtered", f"{type(exc).__name__}: {exc}", None)
                 host_result = results[index]
+                if state == "cancelled":
+                    continue
                 if state == "open":
                     if port_result is not None:
                         host_result.ports.append(port_result)

@@ -32,9 +32,28 @@ standar (`tkinter` sudah termasuk di Python untuk Windows).
 |---|---|
 | **Scan** | Isi path target, filter file, pilih level keparahan minimum, centang modul yang mau dijalankan |
 | **Findings** | Daftar temuan. Bisa diurutkan dan difilter. Double-click untuk detail lengkap |
+| **PoC** | Verifikasi aktif ke URL yang Anda miliki, lengkap dengan request dan artefak |
+| **Host Scan** | Scan host eksternal (read-only): port TCP, banner protokol, CVE opsional, dan kartu Jalur Masuk (CVE dan paparan) |
+| **Host Diff** | Banding dua file `host-report.json` tanpa scan jaringan; bisa menyimpan `host-diff.json` dan `host-diff.md` |
 | **Modules** | Daftar semua plugin yang terpasang beserta versi dan statusnya |
 | **Log** | Catatan proses scan: jumlah file, waktu per modul, error |
 | **About** | Penjelasan singkat dan tombol buka folder plugin |
+
+### Host Scan dan Host Diff lewat GUI
+
+1. Buka tab **Host Scan**.
+2. Isi **Target** (hostname, IP, atau CIDR milik Anda). **Scope file** opsional.
+3. Kosongkan **Ports** untuk port TCP umum, atau isi daftar seperti `21,445,3389,3306`.
+4. Atur **Output folder** bila perlu. Kosong berarti `host_out/`.
+5. Centang **Match CVEs** untuk kartu CVE. **Offline cache only** memakai cache lokal tanpa unduhan. Kartu paparan (RDP, SMB, FTP, Telnet, database) tetap dibuat tanpa CVE.
+6. Klik **Run Host Scan**. Tombol **Stop** menghentikan scan dan menyimpan hasil sebagian.
+7. Lihat hasil di sub-tab **Open Ports** dan **Jalur Masuk**. Pilih baris untuk detail.
+8. Klik **Open output folder** atau **Open Markdown** untuk membuka `host-report.json` dan `host-report.md`.
+9. Untuk membandingkan, buka tab **Host Diff**, pilih laporan lama dan baru, isi folder output bila ingin menyimpan file diff, lalu klik **Compare Reports**.
+
+Scan host hanya boleh dijalankan ke host yang Anda miliki atau kelola. Tidak ada exploit, login, brute force, atau perubahan target.
+
+Daftar cek manual singkat untuk kedua tab ada di `docs/CHECKLIST-HOSTSCAN-GUI.md`.
 
 ---
 

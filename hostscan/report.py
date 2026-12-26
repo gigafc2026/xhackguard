@@ -235,23 +235,26 @@ def _entry_paths_section(report: HostScanReport) -> list:
     summary = report.entry_summary or {}
     totals = summary.get("totals") or {}
     by_conf = totals.get("by_confidence") or {}
+    by_kind = summary.get("by_kind") or {}
     lines = [
         "## Jalur Masuk",
         "",
         _cell(summary.get("note") or (
-            "Attacker-view entry paths from external scan evidence and CVE "
-            "data; no exploitation was performed."), 500),
+            "Attacker-view entry paths from external scan evidence, CVE "
+            "data, and exposure rules; no exploitation was performed."), 500),
         "",
         f"- Paths: {totals.get('paths', len(paths))}; findings: "
         f"{totals.get('findings', 0)}; confidence high "
         f"{by_conf.get('high', 0)}, medium {by_conf.get('medium', 0)}, low "
         f"{by_conf.get('low', 0)}; CISA KEV {totals.get('kev', 0)}",
+        f"- Findings by source: CVE {by_kind.get('cve', 0)}, exposure "
+        f"{by_kind.get('exposure', 0)}",
         "",
     ]
     if not paths:
         lines += [
-            "No services with CVE matches were available for entry path "
-            "cards.", ""]
+            "No services with CVE matches or exposure findings were "
+            "available for entry path cards.", ""]
         return lines
     for path in paths:
         heading = f"### Jalur Masuk {path.get('rank', '?')}: {path.get('host')}"
@@ -290,7 +293,8 @@ def _entry_paths_section(report: HostScanReport) -> list:
                 lines.append(f"- TLS: {_cell(tls_text, 240)}")
         lines.append("")
         for finding in path.get("findings") or []:
-            cve_id = finding.get("cve_id") or "CVE"
+            cve_id = (finding.get("cve_id") or finding.get("title")
+                      or "Exposure finding")
             finding_heading = (
                 f"#### {cve_id} - finding confidence: "
                 f"{finding.get('confidence', 'low')}")

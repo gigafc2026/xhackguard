@@ -62,9 +62,28 @@ def main() -> int:
     # --- tabs ----------------------------------------------------------- #
     tabs = [app.nb.tab(i, "text").strip() for i in range(app.nb.index("end"))]
     print(f"tabs               : {tabs}")
-    for wanted in ("Scan", "Findings", "Modules", "Log", "About"):
+    for wanted in ("Scan", "Findings", "PoC", "Host Scan", "Host Diff",
+                   "Modules", "Log", "About"):
         if wanted not in tabs:
             problems.append(f"missing tab: {wanted}")
+
+    # --- host scan widgets ---------------------------------------------- #
+    if app.hostscan_tab is None:
+        problems.append("Host Scan tab was not built")
+    else:
+        for name, widget in (
+                ("host target entry", app.hostscan_tab.entry_target),
+                ("host ports entry", app.hostscan_tab.entry_ports),
+                ("host port tree", app.hostscan_tab.port_tree),
+                ("jalur masuk tree", app.hostscan_tab.entry_tree),
+                ("host log text", app.hostscan_tab.log_text),
+        ):
+            if not widget.winfo_exists():
+                problems.append(f"{name} was not built")
+    if app.hostdiff_tab is None:
+        problems.append("Host Diff tab was not built")
+    elif not app.hostdiff_tab.tree.winfo_exists():
+        problems.append("host diff tree was not built")
 
     # --- interaction smoke ---------------------------------------------- #
     app._set_all_plugins(False)

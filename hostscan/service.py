@@ -1,0 +1,439 @@
+"""Shared host scan pipeline used by the CLI and the desktop GUI.
+
+One implementation owns input validation, scope expansion, scanning, optional
+CVE matching, Jalur Masuk entry paths, report building and report writing.
+The CLI and the GUI only collect input and present events, so both paths
+produce the same artifacts for the same options.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+
+from . import report as report_writer
+from .diff import (
+    diff_reports,
+    load_report,
+    write_json as write_diff_json,
+    write_markdown as write_diff_markdown,
+)
+from .entrypath import build_entry_paths, summarize_entry_paths
+from .models import CveAssessment, HostScanReport
+from .scanner import (
+    DEFAULT_JITTER,
+    DEFAULT_PORTS,
+    DEFAULT_RATE,
+    DEFAULT_TIMEOUT,
+    DEFAULT_WORKERS,
+    MAX_WORKERS,
+    HostScanner,
+    PortSpecError,
+    parse_ports,
+)
+from .scope import (
+    MAX_HOSTS_DEFAULT,
+    MAX_HOSTS_LIMIT,
+    HostScope,
+    HostScopeError,
+    ScopeViolation,
+    expand_target,
+)
+
+MIN_RATE = 0.01
+MAX_RATE = 1000.0
+MIN_TIMEOUT = 0.1
+MAX_TIMEOUT = 60.0
+MAX_JITTER = 5.0
+DEFAULT_CVE_CACHE = "cve_cache"
+DEFAULT_CVE_MAX_AGE_HOURS = 24.0
+MIN_CVE_MAX_AGE_HOURS = 0.01
+MAX_CVE_MAX_AGE_HOURS = 8760.0
+
+TARGET_REQUIRED = (
+    "Enter a target hostname, IP address, or CIDR range you own.")
+
+NOTES = (
+    "External view only: TCP connect scan and read-only protocol probes from "
+    "this machine.",
+    "No exploitation, authentication, brute force or state changes are "
+    "performed.",
+    "TLS certificates are not verified or inspected in stage 1; the TLS "
+    "handshake and protocol/HTTP banner are read.",
+    "Service and version labels carry confidence levels; low means a "
+    "standard-port hint only.",
+)
+
+CVE_NOTE = (
+    "CVE matches are based on banner versions and external feeds "
+    "(NVD, CISA KEV, FIRST EPSS, vendor advisories); they are not "
+    "proof of exploitability. Verify distribution backports before "
+    "acting."
+)
+
+# Event callback type: on_event(name, data) with one dict per event.
+EventCallback = Callable[[str, Dict[str, Any]], None]
+
+
+class ScanInputError(ValueError):
+    """Bad user input or local setup problem, with a stable field name.
+
+    ``field`` lets each frontend choose its own wording: the GUI shows
+    ``str(exc)``, the CLI maps the field to the matching command-line flag.
+    """
+
+    def __init__(self, message: str, *, field: str = "",
+                 detail: Optional[str] = None):
+        super().__init__(message)
+        self.field = field
+        self.detail = message if detail is None else detail
+
+
+@dataclass
+class ScanOptions:
+    target: str
+    scope_file: str = ""
+    ports: List[int] = field(default_factory=list)
+    rate: float = DEFAULT_RATE
+    jitter: float = DEFAULT_JITTER
+    timeout: float = DEFAULT_TIMEOUT
+    workers: int = DEFAULT_WORKERS
+    max_hosts: int = MAX_HOSTS_DEFAULT
+    out_dir: str = ""
+    cve_enabled: bool = False
+    cve_offline: bool = False
+    cve_cache: str = DEFAULT_CVE_CACHE
+    cve_max_age_hours: float = DEFAULT_CVE_MAX_AGE_HOURS
+    base_dir: Optional[Path] = None
+
+
+@dataclass
+class ScanOutcome:
+    report: HostScanReport
+    out_dir: Path
+    payload: Dict[str, Any]
+    entry_paths: List[Dict[str, Any]]
+    entry_summary: Dict[str, Any]
+    cve_summary: Optional[Dict[str, Any]] = None
+    cancelled: bool = False
+
+
+@dataclass
+class DiffOutcome:
+    data: Dict[str, Any]
+    out_dir: Optional[Path] = None
+    old_path: str = ""
+    new_path: str = ""
+
+
+# --------------------------------------------------------------------------- #
+# Input validation and path helpers
+# --------------------------------------------------------------------------- #
+def _parse_bounded(raw: Any, default, low: float, high: float, label: str,
+                   field_name: str, *, integer: bool = False):
+    text = str(raw if raw is not None else "").strip()
+    if not text:
+        return default
+    try:
+        value = int(text) if integer else float(text)
+    except (TypeError, ValueError):
+        noun = "an integer" if integer else "a number"
+        raise ScanInputError(
+            f"{label} must be {noun}", field=field_name,
+            detail=f"must be {noun}") from None
+    if not low <= value <= high:
+        detail = f"must be between {low:g} and {high:g}"
+        raise ScanInputError(
+            f"{label} {detail}", field=field_name, detail=detail)
+    return value
+
+
+def parse_scan_options(
+    *,
+    target: str,
+    scope_file: str = "",
+    ports_spec: Any = "",
+    rate: Any = None,
+    jitter: Any = None,
+    timeout: Any = None,
+    workers: Any = None,
+    max_hosts: Any = None,
+    out_dir: str = "",
+    cve_enabled: bool = False,
+    cve_offline: bool = False,
+    cve_cache: Any = "",
+    cve_max_age: Any = None,
+    base_dir: Any = None,
+) -> ScanOptions:
+    """Validate raw text/CLI values and return normalized ScanOptions."""
+    target_text = str(target or "").strip()
+    if not target_text:
+        raise ScanInputError(TARGET_REQUIRED, field="target")
+    ports_raw = str(ports_spec if ports_spec is not None else "").strip()
+    try:
+        ports = parse_ports(ports_raw) if ports_raw else list(DEFAULT_PORTS)
+    except PortSpecError as exc:
+        raise ScanInputError(
+            f"Ports: {exc}", field="ports", detail=str(exc)) from None
+
+    rate_value = _parse_bounded(
+        rate, DEFAULT_RATE, MIN_RATE, MAX_RATE, "Rate", "rate")
+    jitter_value = _parse_bounded(
+        jitter, DEFAULT_JITTER, 0.0, MAX_JITTER, "Jitter", "jitter")
+    timeout_value = _parse_bounded(
+        timeout, DEFAULT_TIMEOUT, MIN_TIMEOUT, MAX_TIMEOUT, "Timeout",
+        "timeout")
+    workers_value = _parse_bounded(
+        workers, DEFAULT_WORKERS, 1, MAX_WORKERS, "Workers", "workers",
+        integer=True)
+    max_hosts_value = _parse_bounded(
+        max_hosts, MAX_HOSTS_DEFAULT, 1, MAX_HOSTS_LIMIT, "Max hosts",
+        "max_hosts", integer=True)
+    cve_age_value = _parse_bounded(
+        cve_max_age, DEFAULT_CVE_MAX_AGE_HOURS, MIN_CVE_MAX_AGE_HOURS,
+        MAX_CVE_MAX_AGE_HOURS, "CVE max age", "cve_max_age")
+
+    base = Path(base_dir).expanduser() if base_dir else None
+    offline = bool(cve_offline)
+    return ScanOptions(
+        target=target_text,
+        scope_file=str(scope_file or "").strip(),
+        ports=ports,
+        rate=rate_value,
+        jitter=jitter_value,
+        timeout=timeout_value,
+        workers=workers_value,
+        max_hosts=max_hosts_value,
+        out_dir=str(out_dir or "").strip(),
+        cve_enabled=bool(cve_enabled or offline),
+        cve_offline=offline,
+        cve_cache=str(cve_cache or "").strip() or DEFAULT_CVE_CACHE,
+        cve_max_age_hours=cve_age_value,
+        base_dir=base,
+    )
+
+
+def safe_folder_name(text: Any) -> str:
+    cleaned = "".join(
+        ch if (ch.isalnum() or ch in "._-") else "_" for ch in str(text or ""))
+    return cleaned.strip("._")[:80] or "target"
+
+
+def resolve_against(base_dir: Optional[Path], raw: str) -> Path:
+    path = Path(raw).expanduser()
+    if not path.is_absolute() and base_dir is not None:
+        path = Path(base_dir) / path
+    return path
+
+
+def resolve_out_dir(out_dir: Any, base_dir: Any, target: str, *,
+                    now: Optional[float] = None) -> Path:
+    """Return the artifact folder: the typed folder or host_out/<target>-<ts>."""
+    raw = str(out_dir or "").strip()
+    base = Path(base_dir).expanduser() if base_dir else None
+    if raw:
+        return resolve_against(base, raw)
+    root = base if base is not None else Path(".")
+    stamp = int(time.time() if now is None else now)
+    return root / "host_out" / f"{safe_folder_name(target)}-{stamp}"
+
+
+def format_endpoint(ip: str, port: int) -> str:
+    if ":" in ip and not ip.startswith("["):
+        return f"[{ip}]:{port}"
+    return f"{ip}:{port}"
+
+
+# --------------------------------------------------------------------------- #
+# Scan and diff execution
+# --------------------------------------------------------------------------- #
+def execute_scan(
+    options: ScanOptions,
+    *,
+    on_event: Optional[EventCallback] = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> ScanOutcome:
+    """Run one external host scan and write host-report.json/.md.
+
+    Emits presentation-neutral events:
+    ``target``, ``scope``, ``ports``, ``cve_setup``, ``open``, ``cancelled``.
+    """
+    def emit(name: str, **data: Any) -> None:
+        if on_event is not None:
+            try:
+                on_event(name, data)
+            except Exception:
+                pass
+
+    cancel_event = cancel_event or threading.Event()
+    base_dir = options.base_dir
+    target = str(options.target or "").strip()
+    if not target:
+        raise ScanInputError(TARGET_REQUIRED, field="target")
+    ports = list(options.ports) if options.ports else list(DEFAULT_PORTS)
+
+    scope_file = ""
+    if options.scope_file:
+        scope_file = str(resolve_against(base_dir, options.scope_file))
+    try:
+        scope = (HostScope.from_file(scope_file) if scope_file
+                 else HostScope.for_target(target))
+    except HostScopeError as exc:
+        raise ScanInputError(
+            f"Scope: {exc}", field="scope", detail=str(exc)) from None
+    try:
+        expansion = expand_target(target, scope, max_hosts=options.max_hosts)
+    except (HostScopeError, ScopeViolation) as exc:
+        raise ScanInputError(
+            f"Scope: {exc}", field="scope", detail=str(exc)) from None
+
+    cve_engine = None
+    if options.cve_enabled:
+        cache_path = resolve_against(
+            base_dir, options.cve_cache or DEFAULT_CVE_CACHE)
+        try:
+            from .cve.matcher import CveEngine
+            cve_engine = CveEngine(
+                str(cache_path), offline=options.cve_offline,
+                max_age_hours=options.cve_max_age_hours)
+        except Exception as exc:
+            detail = f"{type(exc).__name__}: {exc}"
+            raise ScanInputError(
+                f"CVE setup failed: {detail}", field="cve",
+                detail=detail) from None
+
+    emit("target", target=target)
+    emit("scope", scope=scope, expansion=expansion)
+    emit("ports", ports=ports, rate=options.rate, jitter=options.jitter,
+         timeout=options.timeout, workers=options.workers)
+    if cve_engine is not None:
+        emit("cve_setup", cache=cache_path, offline=options.cve_offline,
+             max_age_hours=options.cve_max_age_hours)
+
+    def show_open(host, port_result) -> None:
+        emit("open", host=host, port_result=port_result)
+
+    scanner = HostScanner(
+        ports=ports, rate=options.rate, jitter=options.jitter,
+        timeout=options.timeout, workers=options.workers,
+        on_open=show_open, cancel_event=cancel_event)
+    started = time.time()
+    results = scanner.scan(expansion.hosts)
+    finished = time.time()
+    cancelled = bool(scanner.cancelled or cancel_event.is_set())
+    if cancelled:
+        emit("cancelled")
+
+    notes = list(NOTES)
+    cve_summary = None
+    if cve_engine is not None:
+        assessments = []
+        for host in results:
+            if cancel_event.is_set():
+                cancelled = True
+                break
+            for port_result in host.ports:
+                if cancel_event.is_set():
+                    cancelled = True
+                    break
+                if port_result.service is None:
+                    continue
+                try:
+                    assessment = cve_engine.assess_service(
+                        port_result.service)
+                except Exception as exc:
+                    assessment = CveAssessment(
+                        checked=False,
+                        reason=("CVE matching error: "
+                                f"{type(exc).__name__}: {exc}"))
+                port_result.cve = assessment
+                assessments.append(assessment)
+            if cancelled:
+                break
+        cve_summary = cve_engine.summary(assessments)
+        notes.append(CVE_NOTE)
+
+    entry_paths = build_entry_paths(results, observed_at=finished)
+    entry_summary = summarize_entry_paths(entry_paths)
+
+    report = HostScanReport(
+        target=target,
+        scope_summary=scope.describe(),
+        scope_rules=scope.rules_text(),
+        ports=ports,
+        rate=options.rate,
+        jitter=options.jitter,
+        timeout=options.timeout,
+        workers=options.workers,
+        max_hosts=options.max_hosts,
+        connections=scanner.limiter.count,
+        started_at=started,
+        finished_at=finished,
+        hosts=results,
+        skipped_hosts=expansion.skipped,
+        notes=notes,
+        cve_summary=cve_summary,
+        entry_paths=entry_paths,
+        entry_summary=entry_summary,
+    )
+    folder = resolve_out_dir(options.out_dir, base_dir, target, now=finished)
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        report_writer.write_json(report, folder / "host-report.json")
+        report_writer.write_markdown(report, folder / "host-report.md")
+    except OSError as exc:
+        raise ScanInputError(
+            f"Cannot write reports to {folder}: {exc}", field="output",
+            detail=str(exc)) from None
+
+    return ScanOutcome(
+        report=report,
+        out_dir=folder,
+        payload=report.to_dict(),
+        entry_paths=entry_paths,
+        entry_summary=entry_summary,
+        cve_summary=cve_summary,
+        cancelled=cancelled,
+    )
+
+
+def execute_diff(
+    old_path: Any,
+    new_path: Any,
+    *,
+    out_dir: Any = "",
+    base_dir: Any = None,
+) -> DiffOutcome:
+    """Compare two hostscan-report/1 files; optionally write diff reports."""
+    old_text = str(old_path or "").strip()
+    new_text = str(new_path or "").strip()
+    if not old_text or not new_text:
+        raise ScanInputError(
+            "Choose both the old and new host-report.json files.",
+            field="diff")
+    base = Path(base_dir).expanduser() if base_dir else None
+    old_file = resolve_against(base, old_text)
+    new_file = resolve_against(base, new_text)
+    old_report = load_report(old_file)
+    new_report = load_report(new_file)
+    data = diff_reports(
+        old_report, new_report, old_path=str(old_file),
+        new_path=str(new_file))
+    folder = None
+    raw_out = str(out_dir or "").strip()
+    if raw_out:
+        folder = resolve_against(base, raw_out)
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            write_diff_json(data, folder / "host-diff.json")
+            write_diff_markdown(data, folder / "host-diff.md")
+        except OSError as exc:
+            raise ScanInputError(
+                f"Cannot write diff reports to {folder}: {exc}",
+                field="output", detail=str(exc)) from None
+    return DiffOutcome(
+        data=data, out_dir=folder, old_path=str(old_file),
+        new_path=str(new_file))

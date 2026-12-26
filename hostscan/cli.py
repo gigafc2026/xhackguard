@@ -3,66 +3,56 @@
 from __future__ import annotations
 
 import sys
-import time
 from pathlib import Path
 
 from . import report as report_writer
-from .entrypath import build_entry_paths, summarize_entry_paths
-from .models import (
-    CONFIDENCE_HIGH,
-    CONFIDENCE_LOW,
-    CONFIDENCE_MEDIUM,
-    CveAssessment,
-    HostScanReport,
+from .diff import (
+    DIFF_AREAS,
+    DiffError,
+    describe_entry,
+    write_json as write_diff_json,
+    write_markdown as write_diff_markdown,
 )
+from .models import CONFIDENCE_HIGH, CONFIDENCE_LOW, CONFIDENCE_MEDIUM
 from .scanner import (
-    DEFAULT_JITTER,
-    DEFAULT_PORTS,
     DEFAULT_RATE,
     DEFAULT_TIMEOUT,
     DEFAULT_WORKERS,
     MAX_WORKERS,
     HostScanner,
-    PortSpecError,
-    parse_ports,
 )
-from .scope import (
-    MAX_HOSTS_DEFAULT,
-    MAX_HOSTS_LIMIT,
-    HostScope,
-    HostScopeError,
-    ScopeViolation,
-    expand_target,
+from .scope import MAX_HOSTS_DEFAULT, MAX_HOSTS_LIMIT
+from .service import (
+    DEFAULT_CVE_CACHE,
+    DEFAULT_CVE_MAX_AGE_HOURS,
+    MAX_CVE_MAX_AGE_HOURS,
+    MAX_JITTER,
+    MAX_RATE,
+    MAX_TIMEOUT,
+    MIN_CVE_MAX_AGE_HOURS,
+    MIN_RATE,
+    MIN_TIMEOUT,
+    NOTES,
+    ScanInputError,
+    execute_diff,
+    execute_scan,
+    format_endpoint,
+    parse_scan_options,
 )
 
-MIN_RATE = 0.01
-MAX_RATE = 1000.0
-MIN_TIMEOUT = 0.1
-MAX_TIMEOUT = 60.0
-MAX_JITTER = 5.0
-DEFAULT_CVE_CACHE = "cve_cache"
-DEFAULT_CVE_MAX_AGE_HOURS = 24.0
-MIN_CVE_MAX_AGE_HOURS = 0.01
-MAX_CVE_MAX_AGE_HOURS = 8760.0
+# HostScanner is re-exported here so tests can patch
+# hostscan.cli.HostScanner.scan; execute_scan() uses the same class object.
 
 HOSTSCAN_FLAGS = (
     "hostscan_scope", "hostscan_ports", "hostscan_rate", "hostscan_jitter",
     "hostscan_timeout", "hostscan_workers", "hostscan_max_hosts",
-    "hostscan_out", "hostscan_json", "hostscan_md",
+    "hostscan_out", "hostscan_json", "hostscan_md", "hostscan_diff",
     "hostscan_cve", "hostscan_cve_offline", "hostscan_cve_cache",
     "hostscan_cve_max_age",
 )
 
-NOTES = (
-    "External view only: TCP connect scan and read-only protocol probes from "
-    "this machine.",
-    "No exploitation, authentication, brute force or state changes are "
-    "performed.",
-    "TLS certificates are not verified or inspected in stage 1; the TLS "
-    "handshake and protocol/HTTP banner are read.",
-    "Service and version labels carry confidence levels; low means a "
-    "standard-port hint only.",
-)
+# Shared constants live in hostscan.service; the names above are re-exported
+# so existing CLI callers keep working.
 
 
 def add_arguments(parser) -> None:
@@ -94,12 +84,16 @@ def add_arguments(parser) -> None:
                        help="maximum hosts from a CIDR, 1-"
                             f"{MAX_HOSTS_LIMIT} (default {MAX_HOSTS_DEFAULT})")
     group.add_argument("--hostscan-out", metavar="DIR",
-                       help="artifact folder for host-report.json and "
-                            "host-report.md")
+                       help="artifact folder (host-report.* for a scan; "
+                            "host-diff.* for diff mode)")
     group.add_argument("--hostscan-json", metavar="FILE",
-                       help="write the host scan JSON report")
+                       help="write the host scan or diff JSON report")
     group.add_argument("--hostscan-md", metavar="FILE",
-                       help="write the host scan Markdown report")
+                       help="write the host scan or diff Markdown report")
+    group.add_argument("--hostscan-diff", nargs=2, metavar=("OLD", "NEW"),
+                       help="compare two host-report.json files (OLD -> NEW) "
+                            "without scanning; show new, removed and changed "
+                            "ports, services, CVE, KEV and EPSS")
     group.add_argument("--hostscan-cve", action="store_true",
                        help="match detected services/versions against external "
                             "CVE data (NVD, CISA KEV, EPSS, vendor advisories)")
@@ -131,43 +125,6 @@ def hostscan_requested(args) -> bool:
     return False
 
 
-def _bounded_float(value, default: float, low: float, high: float,
-                   label: str):
-    if value is None:
-        return default, ""
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None, f"{label} must be a number"
-    if not low <= number <= high:
-        return None, f"{label} must be between {low:g} and {high:g}"
-    return number, ""
-
-
-def _bounded_int(value, default: int, low: int, high: int, label: str):
-    if value is None:
-        return default, ""
-    try:
-        number = int(value)
-    except (TypeError, ValueError):
-        return None, f"{label} must be an integer"
-    if not low <= number <= high:
-        return None, f"{label} must be between {low} and {high}"
-    return number, ""
-
-
-def _endpoint(ip: str, port: int) -> str:
-    if ":" in ip and not ip.startswith("["):
-        return f"[{ip}]:{port}"
-    return f"{ip}:{port}"
-
-
-def _safe_folder_name(text: str) -> str:
-    cleaned = "".join(ch if (ch.isalnum() or ch in "._-") else "_"
-                      for ch in str(text or ""))
-    return cleaned.strip("._")[:80] or "target"
-
-
 def _print_cve_summary(results, summary) -> None:
     totals = summary.get("totals") or {}
     by_conf = totals.get("by_confidence") or {}
@@ -187,7 +144,7 @@ def _print_cve_summary(results, summary) -> None:
                 continue
             label = (port_result.service.label
                      if port_result.service else "unknown")
-            endpoint = f"{_endpoint(host.ip, port_result.port)}/tcp"
+            endpoint = f"{format_endpoint(host.ip, port_result.port)}/tcp"
             if not assessment.checked or not assessment.matches:
                 print(f"  {endpoint} {label}: {assessment.reason}")
                 continue
@@ -218,186 +175,192 @@ def _print_cve_summary(results, summary) -> None:
 def _print_entry_summary(paths, summary) -> None:
     totals = summary.get("totals") or {}
     by_conf = totals.get("by_confidence") or {}
+    by_kind = summary.get("by_kind") or {}
     print(f"\nJalur Masuk: paths={totals.get('paths', len(paths))}  "
           f"findings={totals.get('findings', 0)}  "
           f"high={by_conf.get('high', 0)} medium={by_conf.get('medium', 0)} "
-          f"low={by_conf.get('low', 0)}  KEV={totals.get('kev', 0)}")
+          f"low={by_conf.get('low', 0)}  KEV={totals.get('kev', 0)}  "
+          f"exposure={by_kind.get('exposure', 0)}")
     if not paths:
-        print("  no services with CVE matches; no entry path cards")
+        print("  no CVE or exposure findings; no entry path cards")
         return
     for path in paths:
         findings = path.get("findings") or []
         top = findings[0] if findings else {}
+        top_label = top.get("cve_id") or top.get("title") or "-"
         print(f"  #{path.get('rank', '?')} {path.get('host')} "
               f"({path.get('ip')}) {path.get('port')}/tcp "
               f"{path.get('service')}  [confidence: {path.get('confidence')}]  "
-              f"findings={len(findings)}  top={top.get('cve_id', '-')}")
+              f"findings={len(findings)}  top={top_label}")
+
+
+def _print_diff(diff_data) -> None:
+    old = diff_data.get("old") or {}
+    new = diff_data.get("new") or {}
+    print("Host scan diff")
+    print(f"Old    : {old.get('path') or '-'}  "
+          f"target={old.get('target') or '-'}  "
+          f"generated={old.get('generated_at') or '-'}")
+    print(f"New    : {new.get('path') or '-'}  "
+          f"target={new.get('target') or '-'}  "
+          f"generated={new.get('generated_at') or '-'}")
+    summary = diff_data.get("summary") or {}
+    has_changes = False
+    for key, label, kind in DIFF_AREAS:
+        counts = summary.get(key) or {}
+        added = counts.get("added", 0)
+        removed = counts.get("removed", 0)
+        changed = counts.get("changed", 0)
+        unchanged = counts.get("unchanged", 0)
+        if added or removed or changed:
+            has_changes = True
+        print(f"\n{label:<9}: +{added} -{removed} ~{changed}  "
+              f"unchanged={unchanged}")
+        area = diff_data.get(key) or {}
+        for status, marker in (("added", "+"), ("removed", "-"),
+                               ("changed", "~")):
+            for entry in area.get(status) or []:
+                print(f"  {marker} {describe_entry(kind, entry)}")
+    if not has_changes:
+        print("\nNo differences between the two reports.")
+
+
+_SCAN_ERROR_PREFIXES = {
+    "ports": "ports error",
+    "scope": "scope error",
+    "cve": "cve error",
+    "output": "report write failed",
+}
+
+
+def _scan_error_text(exc: ScanInputError) -> str:
+    """Map a shared ScanInputError field to the CLI error wording."""
+    if exc.field == "target":
+        return "--hostscan TARGET is required"
+    prefix = _SCAN_ERROR_PREFIXES.get(exc.field)
+    if prefix:
+        return f"{prefix}: {exc.detail}"
+    flag = "--hostscan-" + str(exc.field or "input").replace("_", "-")
+    return f"hostscan error: {flag} {exc.detail}"
+
+
+def _cmd_hostscan_diff(args, paths) -> int:
+    if getattr(args, "hostscan", None) is not None:
+        print("hostscan error: --hostscan-diff cannot be combined with "
+              "--hostscan", file=sys.stderr)
+        return 2
+    old_path, new_path = paths
+    try:
+        outcome = execute_diff(
+            old_path, new_path,
+            out_dir=getattr(args, "hostscan_out", None) or "",
+            base_dir=None)
+    except ScanInputError as exc:
+        if exc.field == "output":
+            print(f"diff write failed: {exc.detail}", file=sys.stderr)
+            return 1
+        print(f"diff error: {exc.detail}", file=sys.stderr)
+        return 2
+    except DiffError as exc:
+        print(f"diff error: {exc}", file=sys.stderr)
+        return 2
+    _print_diff(outcome.data)
+    if outcome.out_dir is not None:
+        print(f"Artifacts -> {outcome.out_dir}")
+    try:
+        if getattr(args, "hostscan_json", None):
+            write_diff_json(outcome.data, Path(args.hostscan_json))
+            print(f"JSON      -> {args.hostscan_json}")
+        if getattr(args, "hostscan_md", None):
+            write_diff_markdown(outcome.data, Path(args.hostscan_md))
+            print(f"MD        -> {args.hostscan_md}")
+    except OSError as exc:
+        print(f"diff write failed: {exc}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def cmd_hostscan(args) -> int:
+    diff_paths = getattr(args, "hostscan_diff", None)
+    if diff_paths:
+        return _cmd_hostscan_diff(args, diff_paths)
     target = str(getattr(args, "hostscan", None) or "").strip()
     if not target:
         print("hostscan error: --hostscan TARGET is required", file=sys.stderr)
         return 2
 
-    try:
-        ports = (parse_ports(args.hostscan_ports)
-                 if getattr(args, "hostscan_ports", None) else list(DEFAULT_PORTS))
-    except PortSpecError as exc:
-        print(f"ports error: {exc}", file=sys.stderr)
-        return 2
-
-    rate, problem = _bounded_float(
-        getattr(args, "hostscan_rate", None), DEFAULT_RATE,
-        MIN_RATE, MAX_RATE, "--hostscan-rate")
-    if problem:
-        print(f"hostscan error: {problem}", file=sys.stderr)
-        return 2
-    timeout, problem = _bounded_float(
-        getattr(args, "hostscan_timeout", None), DEFAULT_TIMEOUT,
-        MIN_TIMEOUT, MAX_TIMEOUT, "--hostscan-timeout")
-    if problem:
-        print(f"hostscan error: {problem}", file=sys.stderr)
-        return 2
-    jitter, problem = _bounded_float(
-        getattr(args, "hostscan_jitter", None), DEFAULT_JITTER,
-        0.0, MAX_JITTER, "--hostscan-jitter")
-    if problem:
-        print(f"hostscan error: {problem}", file=sys.stderr)
-        return 2
-    workers, problem = _bounded_int(
-        getattr(args, "hostscan_workers", None), DEFAULT_WORKERS,
-        1, MAX_WORKERS, "--hostscan-workers")
-    if problem:
-        print(f"hostscan error: {problem}", file=sys.stderr)
-        return 2
-    max_hosts, problem = _bounded_int(
-        getattr(args, "hostscan_max_hosts", None), MAX_HOSTS_DEFAULT,
-        1, MAX_HOSTS_LIMIT, "--hostscan-max-hosts")
-    if problem:
-        print(f"hostscan error: {problem}", file=sys.stderr)
-        return 2
-
-    cve_enabled = (
+    cve_requested = (
         bool(getattr(args, "hostscan_cve", False))
         or bool(getattr(args, "hostscan_cve_offline", False))
         or getattr(args, "hostscan_cve_cache", None) is not None
         or getattr(args, "hostscan_cve_max_age", None) is not None)
-    cve_offline = bool(getattr(args, "hostscan_cve_offline", False))
-    cve_cache_dir = str(getattr(args, "hostscan_cve_cache", None)
-                        or DEFAULT_CVE_CACHE).strip() or DEFAULT_CVE_CACHE
-    cve_max_age, problem = _bounded_float(
-        getattr(args, "hostscan_cve_max_age", None),
-        DEFAULT_CVE_MAX_AGE_HOURS, MIN_CVE_MAX_AGE_HOURS,
-        MAX_CVE_MAX_AGE_HOURS, "--hostscan-cve-max-age")
-    if problem:
-        print(f"hostscan error: {problem}", file=sys.stderr)
-        return 2
-    cve_engine = None
-    if cve_enabled:
-        try:
-            from .cve.matcher import CveEngine
-            cve_engine = CveEngine(
-                cve_cache_dir, offline=cve_offline,
-                max_age_hours=cve_max_age)
-        except Exception as exc:
-            print(f"cve error: {type(exc).__name__}: {exc}", file=sys.stderr)
-            return 2
-
     try:
-        if getattr(args, "hostscan_scope", None):
-            scope = HostScope.from_file(args.hostscan_scope)
-        else:
-            scope = HostScope.for_target(target)
-    except HostScopeError as exc:
-        print(f"scope error: {exc}", file=sys.stderr)
-        return 2
-    try:
-        expansion = expand_target(target, scope, max_hosts=max_hosts)
-    except (HostScopeError, ScopeViolation) as exc:
-        print(f"scope error: {exc}", file=sys.stderr)
+        options = parse_scan_options(
+            target=target,
+            scope_file=getattr(args, "hostscan_scope", None) or "",
+            ports_spec=getattr(args, "hostscan_ports", None),
+            rate=getattr(args, "hostscan_rate", None),
+            jitter=getattr(args, "hostscan_jitter", None),
+            timeout=getattr(args, "hostscan_timeout", None),
+            workers=getattr(args, "hostscan_workers", None),
+            max_hosts=getattr(args, "hostscan_max_hosts", None),
+            out_dir=getattr(args, "hostscan_out", None) or "",
+            cve_enabled=cve_requested,
+            cve_offline=bool(getattr(args, "hostscan_cve_offline", False)),
+            cve_cache=getattr(args, "hostscan_cve_cache", None),
+            cve_max_age=getattr(args, "hostscan_cve_max_age", None),
+            base_dir=None,
+        )
+    except ScanInputError as exc:
+        print(_scan_error_text(exc), file=sys.stderr)
         return 2
 
-    print(f"Target : {target}")
-    print(f"Scope  : {scope.describe()} -> {len(expansion.hosts)} host(s)")
-    if expansion.skipped:
-        print(f"Skipped: {len(expansion.skipped)} address(es) outside scope")
-    print(f"Ports  : {len(ports)} TCP  Rate: {rate:g}/s  "
-          f"Timeout: {timeout:g}s  Workers: {workers}")
-    if jitter:
-        print(f"Jitter : 0 to {jitter:g}s")
-    if cve_engine is not None:
-        print(f"CVE    : enabled  cache={cve_cache_dir}  "
-              f"offline={'yes' if cve_offline else 'no'}  "
-              f"max-age={cve_max_age:g}h")
+    def on_event(name, data) -> None:
+        if name == "target":
+            print(f"Target : {data['target']}")
+        elif name == "scope":
+            scope = data["scope"]
+            expansion = data["expansion"]
+            print(f"Scope  : {scope.describe()} -> {len(expansion.hosts)} "
+                  "host(s)")
+            if expansion.skipped:
+                print(f"Skipped: {len(expansion.skipped)} address(es) "
+                      "outside scope")
+        elif name == "ports":
+            print(f"Ports  : {len(data['ports'])} TCP  "
+                  f"Rate: {data['rate']:g}/s  Timeout: {data['timeout']:g}s  "
+                  f"Workers: {data['workers']}")
+            if data["jitter"]:
+                print(f"Jitter : 0 to {data['jitter']:g}s")
+        elif name == "cve_setup":
+            print(f"CVE    : enabled  cache={data['cache']}  "
+                  f"offline={'yes' if data['offline'] else 'no'}  "
+                  f"max-age={data['max_age_hours']:g}h")
+        elif name == "open":
+            host = data["host"]
+            port_result = data["port_result"]
+            service = port_result.service
+            suffix = ""
+            if service is not None:
+                suffix = (f"  {service.label}  "
+                          f"[confidence: {service.confidence}]")
+            print(f"  open  {format_endpoint(host.ip, port_result.port)}/tcp"
+                  f"{suffix}", flush=True)
 
-    def show_open(host, port_result) -> None:
-        service = port_result.service
-        suffix = ""
-        if service is not None:
-            suffix = f"  {service.label}  [confidence: {service.confidence}]"
-        print(f"  open  {_endpoint(host.ip, port_result.port)}/tcp{suffix}",
-              flush=True)
-
-    scanner = HostScanner(ports=ports, rate=rate, jitter=jitter,
-                          timeout=timeout, workers=workers, on_open=show_open)
-    started = time.time()
     try:
-        results = scanner.scan(expansion.hosts)
+        outcome = execute_scan(options, on_event=on_event)
+    except ScanInputError as exc:
+        print(_scan_error_text(exc), file=sys.stderr)
+        return 2
     except KeyboardInterrupt:
         print("\nhost scan: cancelled", file=sys.stderr)
         return 130
-    finished = time.time()
 
-    cve_summary = None
-    entry_paths = None
-    entry_summary = None
-    notes = list(NOTES)
-    if cve_engine is not None:
-        assessments = []
-        for host in results:
-            for port_result in host.ports:
-                if port_result.service is None:
-                    continue
-                try:
-                    assessment = cve_engine.assess_service(
-                        port_result.service)
-                except Exception as exc:
-                    assessment = CveAssessment(
-                        checked=False,
-                        reason=("CVE matching error: "
-                                f"{type(exc).__name__}: {exc}"))
-                port_result.cve = assessment
-                assessments.append(assessment)
-        cve_summary = cve_engine.summary(assessments)
-        entry_paths = build_entry_paths(results, observed_at=finished)
-        entry_summary = summarize_entry_paths(entry_paths)
-        notes.append(
-            "CVE matches are based on banner versions and external feeds "
-            "(NVD, CISA KEV, FIRST EPSS, vendor advisories); they are not "
-            "proof of exploitability. Verify distribution backports before "
-            "acting.")
-
-    report = HostScanReport(
-        target=target,
-        scope_summary=scope.describe(),
-        scope_rules=scope.rules_text(),
-        ports=ports,
-        rate=rate,
-        jitter=jitter,
-        timeout=timeout,
-        workers=workers,
-        max_hosts=max_hosts,
-        connections=scanner.limiter.count,
-        started_at=started,
-        finished_at=finished,
-        hosts=results,
-        skipped_hosts=expansion.skipped,
-        notes=notes,
-        cve_summary=cve_summary,
-        entry_paths=entry_paths,
-        entry_summary=entry_summary,
-    )
+    results = outcome.report.hosts
+    report = outcome.report
+    cve_summary = outcome.cve_summary
+    entry_paths = outcome.entry_paths
+    entry_summary = outcome.entry_summary
 
     counts = report.confidence_counts()
     print(f"\nHosts: {len(results)}  Open ports: {report.open_ports}  "
@@ -434,16 +397,6 @@ def cmd_hostscan(args) -> int:
     if entry_summary is not None:
         _print_entry_summary(entry_paths or [], entry_summary)
 
-    folder = (Path(args.hostscan_out) if getattr(args, "hostscan_out", None)
-              else Path("host_out") /
-              f"{_safe_folder_name(target)}-{int(time.time())}")
-    try:
-        folder.mkdir(parents=True, exist_ok=True)
-        report_writer.write_json(report, folder / "host-report.json")
-        report_writer.write_markdown(report, folder / "host-report.md")
-    except OSError as exc:
-        print(f"report write failed: {exc}", file=sys.stderr)
-        return 1
     if getattr(args, "hostscan_json", None):
         try:
             report_writer.write_json(report, Path(args.hostscan_json))
@@ -458,5 +411,5 @@ def cmd_hostscan(args) -> int:
             print(f"report write failed: {exc}", file=sys.stderr)
             return 1
         print(f"MD        -> {args.hostscan_md}")
-    print(f"Artifacts -> {folder}")
+    print(f"Artifacts -> {outcome.out_dir}")
     return 0

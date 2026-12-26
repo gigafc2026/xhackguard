@@ -30,12 +30,263 @@ _CONFIDENCE_RANK = {
 }
 ENTRY_SUMMARY_NOTE = (
     "Jalur Masuk (entry paths) summarize attacker-view steps from external "
-    "scan evidence to remediation. They use passive observations and public "
-    "CVE data; no exploitation was performed and a path is not proof of "
-    "exploitability.")
+    "scan evidence to remediation. They use passive observations, public CVE "
+    "data, and exposure rules; no exploitation was performed and a path is "
+    "not proof of exploitability.")
 SAFE_EVIDENCE_NOTE = (
     "No exploit payload, login attempt, brute force, or change to the target "
     "was made. This path uses passive scan evidence and public CVE data only.")
+EXPOSURE_SAFE_EVIDENCE_NOTE = (
+    "No exploit payload, login attempt, brute force, or change to the target "
+    "was made. This exposure path uses passive scan evidence only; no login "
+    "or configuration change was attempted.")
+
+
+def _db_rule(title: str, display: str, focus: str,
+             permanent: List[str]) -> Dict[str, Any]:
+    impact = (
+        f"Exposed {display} expands the attack surface. If authentication "
+        "is weak, default accounts remain, or network access is unrestricted, "
+        "an attacker could read, change, or delete data or interfere with "
+        "the service.")
+    if focus:
+        impact += " " + focus
+    return {
+        "title": title,
+        "display": display,
+        "basis": (f"{display} port or hint reachable from the scan point; "
+                  "no CVE match is required."),
+        "impact": impact,
+        "condition": (f"Strong authentication, least privilege, transport "
+                      f"encryption, and network restrictions protect "
+                      f"{display}; not tested."),
+        "permanent": list(permanent),
+        "mitigation": [
+            f"Block the {display} port from untrusted networks until access "
+            "is restricted."],
+    }
+
+
+_EXPOSURE_RULES: Dict[str, Dict[str, Any]] = {
+    "rdp": {
+        "title": "Exposed RDP service",
+        "display": "RDP",
+        "basis": ("Remote Desktop port reachable from the scan point; no CVE "
+                  "match is required."),
+        "impact": (
+            "Exposed RDP gives remote users a login surface that is commonly "
+            "targeted with password attacks and ransomware. If MFA or Network "
+            "Level Authentication is missing or credentials are weak, an "
+            "attacker could gain interactive access."),
+        "condition": (
+            "MFA, Network Level Authentication, account lockout, and network "
+            "restrictions block unauthorized logins; this scanner did not "
+            "test them."),
+        "permanent": [
+            "Put RDP behind a VPN, bastion host, or management network and "
+            "require MFA and Network Level Authentication (NLA).",
+            "Disable RDP if it is not needed on this host.",
+        ],
+        "mitigation": [
+            "Restrict RDP to trusted management sources with firewall rules.",
+        ],
+    },
+    "smb": {
+        "title": "Exposed SMB file sharing",
+        "display": "SMB",
+        "basis": ("SMB port reachable from the scan point; no CVE match is "
+                  "required."),
+        "impact": (
+            "Exposed SMB file sharing can leak files and enables lateral "
+            "movement or password attacks against the host. If signing is "
+            "disabled, shares are readable by anonymous users, or SMB 1 is "
+            "enabled, the risk increases."),
+        "condition": (
+            "File shares are not anonymously readable and SMB signing and "
+            "encryption are enforced; not tested."),
+        "permanent": [
+            "Disable SMB on internet-facing interfaces and restrict file "
+            "sharing to trusted internal networks.",
+            "Disable SMB 1/CIFS where present and require SMB signing and "
+            "encryption.",
+        ],
+        "mitigation": [
+            "Block SMB ports 139 and 445 from untrusted networks and require "
+            "VPN access for file sharing.",
+        ],
+    },
+    "ftp": {
+        "title": "Exposed FTP service",
+        "display": "FTP",
+        "basis": ("Standard FTP port or hint reachable from the scan point; "
+                  "no CVE match is required."),
+        "impact": (
+            "FTP sends credentials and files in clear text. If the port is "
+            "really FTP and anonymous login or weak accounts are enabled, an "
+            "attacker could read or modify files or capture credentials."),
+        "condition": (
+            "The service is confirmed as FTP, anonymous login is disabled, "
+            "and strong authentication is required; not tested."),
+        "permanent": [
+            "Replace FTP with SFTP or FTPS, or disable the FTP server if it "
+            "is not needed.",
+            "If FTP is required, restrict access to trusted sources and "
+            "disable anonymous login.",
+        ],
+        "mitigation": [
+            "Block the FTP port from untrusted networks until the service is "
+            "moved to SFTP/FTPS or disabled.",
+        ],
+    },
+    "telnet": {
+        "title": "Exposed Telnet service",
+        "display": "Telnet",
+        "basis": ("Standard Telnet port or hint reachable from the scan "
+                  "point; no CVE match is required."),
+        "impact": (
+            "Telnet sends credentials and session data in clear text. If the "
+            "port is really Telnet and it accepts logins, an attacker on the "
+            "path could capture credentials or gain a remote shell."),
+        "condition": (
+            "The service is confirmed as Telnet and accepts no unauthorized "
+            "access; not tested."),
+        "permanent": [
+            "Disable Telnet and use SSH with key-based authentication instead.",
+        ],
+        "mitigation": [
+            "Block the Telnet port from untrusted networks until the service "
+            "is disabled.",
+        ],
+    },
+    "mssql": _db_rule(
+        "Exposed Microsoft SQL Server", "Microsoft SQL Server", "",
+        ["Bind Microsoft SQL Server to a private interface, restrict access "
+         "with firewall rules or security groups, and require strong "
+         "authentication."]),
+    "oracle": _db_rule(
+        "Exposed Oracle Database", "Oracle Database", "",
+        ["Bind Oracle Database to a private interface, restrict access with "
+         "firewall rules, and require strong authentication."]),
+    "mysql": _db_rule(
+        "Exposed MySQL service", "MySQL", "",
+        ["Bind MySQL to a private interface, restrict access with firewall "
+         "rules, and require strong authentication."]),
+    "postgresql": _db_rule(
+        "Exposed PostgreSQL service", "PostgreSQL", "",
+        ["Bind PostgreSQL to a private interface, restrict access with "
+         "firewall rules, and require strong authentication."]),
+    "mongodb": _db_rule(
+        "Exposed MongoDB service", "MongoDB",
+        "MongoDB without authentication can expose entire databases.",
+        ["Enable authentication and TLS, bind MongoDB to a private "
+         "interface, and block public network access."]),
+    "redis": _db_rule(
+        "Exposed Redis service", "Redis",
+        "Redis without a password or with dangerous commands enabled can "
+        "allow data changes or code execution.",
+        ["Require authentication (ACL or requirepass), disable dangerous "
+         "commands, and bind Redis to a loopback or private interface."]),
+    "memcached": _db_rule(
+        "Exposed Memcached service", "Memcached",
+        "Unauthenticated Memcached can leak cached data or be abused for "
+        "traffic amplification.",
+        ["Disable UDP, bind Memcached to a loopback or private interface, and "
+         "restrict access with firewall rules or SASL."]),
+    "elasticsearch": _db_rule(
+        "Exposed Elasticsearch service", "Elasticsearch",
+        "Elasticsearch without authentication can expose indexed data or "
+        "allow changes through its API.",
+        ["Enable authentication and TLS, bind Elasticsearch to a private "
+         "interface, and disable public network access."]),
+    "docker": {
+        "title": "Exposed Docker API",
+        "display": "Docker API",
+        "basis": ("Docker API port or hint reachable from the scan point; no "
+                  "CVE match is required."),
+        "impact": (
+            "An unauthenticated Docker API allows control of containers and "
+            "often the host. If the API is reachable without TLS client "
+            "certificates, an attacker could start containers or access host "
+            "resources."),
+        "condition": (
+            "TLS client certificates and network restrictions protect the "
+            "Docker API; not tested."),
+        "permanent": [
+            "Disable the TCP Docker API or protect it with TLS client "
+            "certificates and network restrictions; prefer the local socket "
+            "or SSH.",
+        ],
+        "mitigation": [
+            "Block the Docker API port from untrusted networks immediately "
+            "and remove unauthenticated TCP exposure.",
+        ],
+    },
+    "vnc": {
+        "title": "Exposed VNC service",
+        "display": "VNC",
+        "basis": ("VNC port or hint reachable from the scan point; no CVE "
+                  "match is required."),
+        "impact": (
+            "Exposed VNC can allow remote desktop access. If authentication is "
+            "weak or absent, an attacker could view or control the desktop."),
+        "condition": (
+            "Strong VNC authentication and network restrictions block "
+            "unauthorized access; not tested."),
+        "permanent": [
+            "Require strong VNC authentication and tunnel VNC through a VPN "
+            "or SSH; block direct access.",
+        ],
+        "mitigation": [
+            "Block the VNC port from untrusted networks until access is "
+            "restricted.",
+        ],
+    },
+    "nfs": {
+        "title": "Exposed NFS service",
+        "display": "NFS",
+        "basis": ("NFS port or hint reachable from the scan point; no CVE "
+                  "match is required."),
+        "impact": (
+            "Exposed NFS can leak exported files or allow modification. If "
+            "exports allow broad host access or weak AUTH_SYS credentials, an "
+            "attacker could mount and change shared files."),
+        "condition": (
+            "NFS exports are restricted to trusted hosts and strong "
+            "authentication is enforced; not tested."),
+        "permanent": [
+            "Restrict NFS exports to trusted hosts, use NFSv4 with Kerberos "
+            "where possible, and block NFS from untrusted networks.",
+        ],
+        "mitigation": [
+            "Block NFS ports from untrusted networks until exports are "
+            "restricted.",
+        ],
+    },
+}
+
+_EXPOSURE_ALIASES = {
+    "netbios": "smb",
+    "sqlserver": "mssql",
+    "ms-sql": "mssql",
+    "postgres": "postgresql",
+    "mongo": "mongodb",
+}
+
+_EXPOSURE_PORTS = {
+    21: "ftp", 23: "telnet", 139: "smb", 445: "smb", 1433: "mssql",
+    1521: "oracle", 2049: "nfs", 2375: "docker", 2376: "docker",
+    3306: "mysql", 3389: "rdp", 5432: "postgresql", 5900: "vnc",
+    6379: "redis", 9200: "elasticsearch", 11211: "memcached",
+    27017: "mongodb",
+}
+
+_EXPOSURE_SCHEMES = {
+    "rdp": "rdp", "smb": "smb", "ftp": "ftp", "telnet": "telnet",
+    "mssql": "mssql", "oracle": "oracle", "mysql": "mysql",
+    "postgresql": "postgresql", "mongodb": "mongodb", "redis": "redis",
+    "memcached": "memcached", "elasticsearch": "http",
+    "docker": "docker", "vnc": "vnc", "nfs": "nfs",
+}
 
 
 def _one_line(value: Any) -> str:
@@ -77,7 +328,7 @@ def _endpoint(ip: str, port: int) -> str:
     return f"{ip}:{port}"
 
 
-def _target_url(host, port, service) -> str:
+def _host_for_url(host) -> str:
     hostname = str(getattr(host, "host", "") or getattr(host, "ip", "")
                    or "").strip()
     ip = str(getattr(host, "ip", "") or hostname).strip()
@@ -85,6 +336,11 @@ def _target_url(host, port, service) -> str:
         hostname = ip
     if ":" in hostname and not hostname.startswith("["):
         hostname = f"[{hostname}]"
+    return hostname
+
+
+def _target_url(host, port, service) -> str:
+    hostname = _host_for_url(host)
     name = str(getattr(service, "name", "") or "").strip().lower()
     details = service.details if isinstance(service.details, dict) else {}
     if name == "http":
@@ -484,6 +740,322 @@ def _build_remediation(service: ServiceInfo, match: CveMatch) -> Dict[str, Any]:
     }
 
 
+def _exposure_confidence(service: ServiceInfo) -> str:
+    confidence = service.confidence
+    return confidence if confidence in _CONFIDENCE_RANK else CONFIDENCE_LOW
+
+
+def _exposure_rule(service: ServiceInfo, port: int):
+    name = _one_line(service.name).lower()
+    key = _EXPOSURE_ALIASES.get(name, name)
+    if key in _EXPOSURE_RULES:
+        return key, _EXPOSURE_RULES[key]
+    if not name or name == "unknown":
+        try:
+            port_number = int(port)
+        except (TypeError, ValueError):
+            port_number = 0
+        key = _EXPOSURE_PORTS.get(port_number)
+        if key:
+            return key, _EXPOSURE_RULES[key]
+    return None, None
+
+
+def _exposure_target_url(host, port, rule_key: str) -> str:
+    hostname = _host_for_url(host)
+    scheme = _EXPOSURE_SCHEMES.get(rule_key, "tcp")
+    if scheme == "http":
+        return f"http://{hostname}:{port.port}/"
+    return f"{scheme}://{hostname}:{port.port}"
+
+
+def _exposure_facts(service: ServiceInfo, rule_key: str) -> List[str]:
+    details = service.details if isinstance(service.details, dict) else {}
+    facts: List[str] = []
+    if rule_key == "smb":
+        dialect = _one_line(details.get("smb_dialect") or (
+            service.version
+            if "smb" in str(service.version or "").lower() else ""))
+        if dialect:
+            facts.append(f"SMB dialect: {dialect}")
+        if "smb_signing_required" in details or "smb_signing_enabled" in details:
+            if details.get("smb_signing_required"):
+                signing = "required"
+            elif details.get("smb_signing_enabled"):
+                signing = "enabled"
+            else:
+                signing = "disabled"
+            facts.append(f"SMB signing: {signing}")
+        elif details.get("smb_security_mode"):
+            facts.append(f"SMB security mode: {details.get('smb_security_mode')}")
+    elif rule_key == "rdp":
+        selected = _one_line(details.get("selected_protocol"))
+        failure = _one_line(details.get("failure_code"))
+        if selected:
+            facts.append(f"RDP selected protocol: {selected}")
+        if failure:
+            facts.append(f"RDP negotiation failure: {failure}")
+        if not selected and not failure:
+            negotiation = _one_line(details.get("negotiation"))
+            if negotiation:
+                facts.append(f"RDP negotiation: {negotiation}")
+            elif service.version:
+                facts.append(f"RDP protocol label: {service.version}")
+    return facts
+
+
+def _exposure_confidence_reasons(service: ServiceInfo,
+                                 rule: Dict[str, Any]) -> List[str]:
+    confidence = _exposure_confidence(service)
+    reasons = [
+        f"Exposure rule for {rule['display']} (no CVE match is required).",
+    ]
+    reason = _clip(service.reason, 200)
+    if reason:
+        reasons.append(reason)
+    if confidence == CONFIDENCE_LOW:
+        reasons.append(
+            "Service identity is a low-confidence port hint; verify before "
+            "acting.")
+    return reasons
+
+
+def _exposure_entry_point(host, port, service: ServiceInfo, rule_key: str,
+                          rule: Dict[str, Any]) -> Dict[str, Any]:
+    target = _exposure_target_url(host, port, rule_key)
+    label = f"{rule['display']} on port {port.port}"
+    confidence = _exposure_confidence(service)
+    if confidence == CONFIDENCE_LOW:
+        summary = (
+            f"Candidate entry: {label} at {target}. This is an exposure "
+            "finding without a CVE match; the service identity is a "
+            "low-confidence port hint and must be verified.")
+    else:
+        summary = (
+            f"Candidate entry: {label} at {target}. This is an exposure "
+            "finding without a CVE match, based on the observed service "
+            "response. Public reachability and access controls are not "
+            "confirmed by exploitation.")
+    return {
+        "status": "candidate",
+        "label": label,
+        "target": target,
+        "advisory_focus": "",
+        "summary": summary,
+        "note": (
+            "Inferred from the observed port/service evidence. Not confirmed "
+            "by login, authentication testing, or exploitation."),
+    }
+
+
+def _exposure_conditions(service: ServiceInfo, rule_key: str,
+                         rule: Dict[str, Any],
+                         endpoint_text: str) -> List[Dict[str, str]]:
+    confidence = _exposure_confidence(service)
+    label = service.label or rule["display"]
+    conditions: List[Dict[str, str]] = [{
+        "status": "observed",
+        "text": f"{label} answered on {endpoint_text} from the scan point.",
+    }]
+    if confidence == CONFIDENCE_LOW:
+        conditions.append({
+            "status": "observed",
+            "text": (f"The open port matches a standard {rule['display']} "
+                     "port or hint, but the service identity is low "
+                     "confidence."),
+        })
+        conditions.append({
+            "status": "unknown",
+            "text": (f"The service on this port is confirmed as "
+                     f"{rule['display']} and not another service."),
+        })
+    else:
+        conditions.append({
+            "status": "observed",
+            "text": (f"Protocol evidence identifies the service as "
+                     f"{rule['display']} with {confidence} confidence."),
+        })
+    for fact in _exposure_facts(service, rule_key):
+        conditions.append({
+            "status": "observed",
+            "text": f"Protocol evidence reports {fact}.",
+        })
+    if rule_key in ("ftp", "telnet"):
+        conditions.append({
+            "status": "unknown",
+            "text": (f"If confirmed, {rule['display']} sends credentials and "
+                     "data without transport encryption."),
+        })
+    conditions.extend([
+        {
+            "status": "unknown",
+            "text": ("The service is reachable from the attacker's network "
+                     "position, not only from the scan point."),
+        },
+        {
+            "status": "unknown",
+            "text": rule["condition"],
+        },
+        {
+            "status": "not_applicable",
+            "text": ("A CVE match is not required for this exposure finding; "
+                     "patch-level matching is tracked separately."),
+        },
+    ])
+    return conditions
+
+
+def _exposure_impact(service: ServiceInfo, rule_key: str,
+                     rule: Dict[str, Any]) -> Dict[str, Any]:
+    basis = [f"Exposure rule: {rule['display']}"]
+    facts = _exposure_facts(service, rule_key)
+    if facts:
+        basis.append("Observed: " + "; ".join(facts))
+    if _exposure_confidence(service) == CONFIDENCE_LOW:
+        basis.append("Service identity is a low-confidence port hint")
+    return {
+        "summary": _clip(rule["impact"], 600),
+        "cvss_score": None,
+        "cvss_severity": "",
+        "cvss_vector": "",
+        "cvss_version": "",
+        "cwes": [],
+        "kev": None,
+        "epss": None,
+        "basis": basis,
+        "note": (
+            "Exposure impact is based on the service type and common "
+            "misconfiguration risks, not on proof of exploitation. No "
+            "authentication or exploit was attempted."),
+    }
+
+
+def _exposure_safe_evidence(service: ServiceInfo, rule_key: str,
+                            rule: Dict[str, Any], endpoint_text: str,
+                            observed_text: str, confidence_reasons: List[str]
+                            ) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    lines = [_one_line(line) for line in str(service.evidence or "").splitlines()
+             if _one_line(line)]
+    if lines:
+        items.append({
+            "kind": "banner",
+            "label": "Passive service evidence",
+            "value": _clip(" | ".join(lines[:4]), 500),
+            "source": "external probe",
+        })
+    tls = service.tls if isinstance(service.tls, dict) else {}
+    tls_bits = [f"{key}={tls.get(key)}" for key in ("version", "cipher", "alpn")
+                if tls.get(key)]
+    if tls_bits:
+        items.append({
+            "kind": "tls",
+            "label": "TLS observation",
+            "value": "; ".join(tls_bits),
+            "source": "TLS handshake",
+        })
+    items.append({
+        "kind": "exposure",
+        "label": "Reachable from the scan point",
+        "value": f"{endpoint_text} open at {observed_text or 'scan time'}",
+        "source": "host scan",
+    })
+    confidence = _exposure_confidence(service)
+    identity = service.label or rule["display"]
+    items.append({
+        "kind": "identity",
+        "label": "Service identity",
+        "value": _clip(
+            f"{identity} (confidence: {confidence}; "
+            f"{service.reason or 'no reason recorded'})", 400),
+        "source": "external probe",
+    })
+    facts = _exposure_facts(service, rule_key)
+    if facts:
+        items.append({
+            "kind": "protocol",
+            "label": "Protocol observation",
+            "value": _clip("; ".join(facts), 400),
+            "source": "external probe",
+        })
+    items.append({
+        "kind": "confidence",
+        "label": "Finding confidence",
+        "value": _clip(f"{confidence}: " + "; ".join(confidence_reasons),
+                       500),
+        "source": "XHackGuard",
+    })
+    items.append({
+        "kind": "rule",
+        "label": "Exposure rule",
+        "value": _clip(rule["basis"], 400),
+        "source": "XHackGuard",
+    })
+    items.append({
+        "kind": "safety",
+        "label": "Not performed",
+        "value": EXPOSURE_SAFE_EVIDENCE_NOTE,
+        "source": "XHackGuard",
+    })
+    return items
+
+
+def _exposure_remediation(service: ServiceInfo, rule_key: str,
+                          rule: Dict[str, Any]) -> Dict[str, Any]:
+    permanent = list(rule.get("permanent") or [])
+    mitigation = list(rule.get("mitigation") or [])
+    if not mitigation:
+        mitigation.append(
+            "Block this port from untrusted networks with firewall rules "
+            "until the service is hardened, moved, or disabled.")
+    verify = [
+        "Re-scan the host from the same scan point and confirm this port is "
+        "closed or reachable only from trusted networks.",
+        "Confirm the service requires strong authentication and is restricted "
+        "to the intended management or private network.",
+        "If the service is not needed, confirm it is disabled and removed "
+        "from the exposed interface.",
+    ]
+    if _exposure_confidence(service) == CONFIDENCE_LOW:
+        verify.insert(
+            0, "Confirm the service identity through an authorised "
+               "administrative check before changing it.")
+    return {
+        "permanent": permanent,
+        "mitigation": mitigation,
+        "verify": verify,
+        "sources": [],
+        "kev_required_action": "",
+        "note": ("No CVE is matched. This card is based on observed exposure; "
+                 "fixed version numbers do not apply."),
+    }
+
+
+def _build_exposure_finding(host: HostResult, port: PortResult,
+                            service: ServiceInfo, rule_key: str,
+                            rule: Dict[str, Any], observed_text: str,
+                            confidence_reasons: List[str]
+                            ) -> Dict[str, Any]:
+    ip = str(host.ip or port.ip or "")
+    endpoint_text = f"{_endpoint(ip, port.port)}/{port.protocol}"
+    return {
+        "kind": "exposure",
+        "title": rule["title"],
+        "rule": rule_key,
+        "confidence": _exposure_confidence(service),
+        "confidence_reasons": list(confidence_reasons),
+        "entry_point": _exposure_entry_point(
+            host, port, service, rule_key, rule),
+        "conditions": _exposure_conditions(
+            service, rule_key, rule, endpoint_text),
+        "impact": _exposure_impact(service, rule_key, rule),
+        "safe_evidence": _exposure_safe_evidence(
+            service, rule_key, rule, endpoint_text, observed_text,
+            confidence_reasons),
+        "remediation": _exposure_remediation(service, rule_key, rule),
+    }
+
+
 def _epss_score(epss: Any) -> float:
     if not isinstance(epss, dict):
         return 0.0
@@ -513,7 +1085,7 @@ def _finding_sort_key(finding: Dict[str, Any]) -> tuple:
         0 if impact.get("kev") else 1,
         -_cvss_value(impact.get("cvss_score")),
         -_epss_score(impact.get("epss")),
-        str(finding.get("cve_id") or ""),
+        str(finding.get("cve_id") or finding.get("title") or ""),
     )
 
 
@@ -593,23 +1165,33 @@ def _build_card(host: HostResult, port: PortResult, service: ServiceInfo,
 def build_entry_paths(hosts: Optional[List[HostResult]], *,
                       observed_at: Optional[float] = None
                       ) -> List[Dict[str, Any]]:
-    """Build sorted Jalur Masuk cards from CVE-matched server findings."""
+    """Build sorted Jalur Masuk cards from CVE and exposure findings.
+
+    CVE matches take precedence. Risky services without a CVE match become
+    exposure-only cards with honest confidence labels.
+    """
     timestamp = float(observed_at) if observed_at is not None else time.time()
     observed_text = iso_utc(timestamp)
     paths: List[Dict[str, Any]] = []
     for host in hosts or []:
         for port in getattr(host, "ports", None) or []:
             service = getattr(port, "service", None)
+            if service is None:
+                continue
+            findings: List[Dict[str, Any]] = []
             assessment = getattr(port, "cve", None)
-            if service is None or assessment is None:
-                continue
-            if not getattr(assessment, "checked", False):
-                continue
-            matches = list(getattr(assessment, "matches", None) or [])
-            findings = [
-                _build_finding(host, port, service, match, observed_text)
-                for match in matches if isinstance(match, CveMatch)
-            ]
+            if assessment is not None and getattr(assessment, "checked", False):
+                matches = list(getattr(assessment, "matches", None) or [])
+                findings = [
+                    _build_finding(host, port, service, match, observed_text)
+                    for match in matches if isinstance(match, CveMatch)
+                ]
+            if not findings:
+                rule_key, rule = _exposure_rule(service, port.port)
+                if rule is not None:
+                    findings = [_build_exposure_finding(
+                        host, port, service, rule_key, rule, observed_text,
+                        _exposure_confidence_reasons(service, rule))]
             if not findings:
                 continue
             findings.sort(key=_finding_sort_key)
@@ -636,6 +1218,10 @@ def summarize_entry_paths(paths: Optional[List[Dict[str, Any]]]) -> Dict[str, An
         by_confidence[level] += 1
     kev_count = sum(1 for finding in findings
                     if (finding.get("impact") or {}).get("kev"))
+    by_kind = {"cve": 0, "exposure": 0}
+    for finding in findings:
+        kind = "exposure" if finding.get("kind") == "exposure" else "cve"
+        by_kind[kind] += 1
     return {
         "enabled": True,
         "note": ENTRY_SUMMARY_NOTE,
@@ -645,4 +1231,5 @@ def summarize_entry_paths(paths: Optional[List[Dict[str, Any]]]) -> Dict[str, An
             "kev": kev_count,
             "by_confidence": by_confidence,
         },
+        "by_kind": by_kind,
     }

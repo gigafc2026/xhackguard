@@ -10,12 +10,16 @@ Layout
 +----------------------------------------------------------------------+
 | header: name + version | Scan | Cancel | Export | Reload Plugins     |
 +----------------------------------------------------------------------+
-| tabs: Scan (target) | Findings | PoC | Modules | Log | About         |
+| tabs: Scan | Findings | PoC | Host Scan | Host Diff | Modules | Log |   |
+|       About                                                          |
 |                                                                      |
 |  Scan tab:  target path / picker, filters, plugin checklist,         |
 |             severity floor, run button, live progress bar            |
 |  Findings:  sortable tree, severity colouring, double-click detail   |
 |  PoC:       active verification against a running URL + artifacts    |
+|  Host Scan: external read-only host scan, CVE matching, Jalur Masuk  |
+|             cards, and host-report.json/.md output                   |
+|  Host Diff: compare two host-report.json files without network access |
 |  Modules:   table of discovered plugins + versions + load errors     |
 |  Log:       raw engine log                                           |
 +----------------------------------------------------------------------+
@@ -25,7 +29,8 @@ literals, so angle brackets cannot be lost when the source is pasted around.
 
 Threading model: the engine runs in a worker thread; UI updates are marshalled
 through a queue that the Tk main loop drains every 80ms. Nothing touches Tk
-from the worker. The PoC tab owns its own queue and thread and follows the same
+from the worker. The PoC, Host Scan, and Host Diff tabs own their own
+queues/threads (Host Diff reads files on the UI thread) and follow the same
 rule.
 """
 
@@ -143,6 +148,8 @@ class XHackGuardApp:
         self._findings_by_iid: Dict[str, Finding] = {}
 
         self.poc_tab = None
+        self.hostscan_tab = None
+        self.hostdiff_tab = None
 
         self.var_target = StringVar()
         self.var_include = StringVar()
@@ -267,6 +274,7 @@ class XHackGuardApp:
         self._build_scan_tab()
         self._build_findings_tab()
         self._build_poc_tab()
+        self._build_hostscan_tabs()
         self._build_modules_tab()
         self._build_log_tab()
         self._build_about_tab()
@@ -402,6 +410,58 @@ class XHackGuardApp:
         self.nb.add(self.poc_tab, text="  PoC  ")
 
     # ------------------------------------------------------------------ #
+    def _build_hostscan_tabs(self):
+        """Add the external host scan and report diff tabs.
+
+        A broken import or widget build must not take the static scanner or
+        PoC tab down, so each tab is handled separately.
+        """
+        try:
+            from .hostscan_tab import HostDiffTab, HostScanTab
+        except Exception:
+            self.startup_errors.append(
+                "Host scan tabs unavailable:\n"
+                + traceback.format_exc(limit=3))
+            for title in ("  Host Scan  ", "  Host Diff  "):
+                frame = ttk.Frame(self.nb)
+                ttk.Label(
+                    frame,
+                    text="Host scan is not available - see the Log tab.",
+                    style="Dim.TLabel").pack(anchor="w", padx=16, pady=16)
+                self.nb.add(frame, text=title)
+            self.hostscan_tab = None
+            self.hostdiff_tab = None
+            return
+
+        try:
+            self.hostscan_tab = HostScanTab(self.nb, app=self)
+            self.nb.add(self.hostscan_tab, text="  Host Scan  ")
+        except Exception:
+            self.startup_errors.append(
+                "Host Scan tab unavailable:\n"
+                + traceback.format_exc(limit=3))
+            frame = ttk.Frame(self.nb)
+            ttk.Label(frame,
+                      text="Host Scan tab is not available - see the Log tab.",
+                      style="Dim.TLabel").pack(anchor="w", padx=16, pady=16)
+            self.nb.add(frame, text="  Host Scan  ")
+            self.hostscan_tab = None
+
+        try:
+            self.hostdiff_tab = HostDiffTab(self.nb, app=self)
+            self.nb.add(self.hostdiff_tab, text="  Host Diff  ")
+        except Exception:
+            self.startup_errors.append(
+                "Host Diff tab unavailable:\n"
+                + traceback.format_exc(limit=3))
+            frame = ttk.Frame(self.nb)
+            ttk.Label(frame,
+                      text="Host Diff tab is not available - see the Log tab.",
+                      style="Dim.TLabel").pack(anchor="w", padx=16, pady=16)
+            self.nb.add(frame, text="  Host Diff  ")
+            self.hostdiff_tab = None
+
+    # ------------------------------------------------------------------ #
     def _build_modules_tab(self):
         outer = ttk.Frame(self.nb)
         self.modules_tab = outer
@@ -482,6 +542,16 @@ class XHackGuardApp:
             "  URL always wins over discovery. Submitting the form is a POST, so it\n"
             "  happens even with --state-changing off. A captcha field is left empty,\n"
             "  so a session from such a form is reported as unproven rather than good.\n\n"
+            "Host scan and Host diff\n"
+            "  The Host Scan tab runs an external, read-only TCP connect scan and\n"
+            "  protocol banner check against hosts you own. Optional CVE matching\n"
+            "  uses NVD, CISA KEV, FIRST EPSS and vendor advisories with a local\n"
+            "  cache. The Jalur Masuk sub-tab shows CVE and exposure cards (RDP, SMB,\n"
+            "  FTP, Telnet, databases and more) with safe evidence and fixes.\n"
+            "  Reports are written as host-report.json and host-report.md in the\n"
+            "  chosen output folder or host_out/. The Host Diff tab compares two\n"
+            "  host-report.json files without network access and can write\n"
+            "  host-diff.json and host-diff.md.\n\n"
             "How features are added later\n"
             "  Every check is a plugin under plugins\\ (static) or poc\\plugins\\\n"
             "  (active). Each plugin is one Python package exposing a subclass. Add a\n"
