@@ -46,6 +46,13 @@ keduanya harus setara untuk opsi yang sama.
 - [ ] Isi **JSON report (optional)** dan **MD report (optional)** dengan path
       lain (mis. `laporan/scan.json` dan `laporan/scan.md`). Klik **Run Host
       Scan**. Kedua file tertulis dan path-nya muncul di Log.
+- [ ] Isi **SARIF report (optional)** (mis. `laporan/scan.sarif`) dan pilih
+      **Fail on** `any`. Bila ada kartu Jalur Masuk, status diawali `FAIL`,
+      Log memuat `FAIL: fail-on=any`, file SARIF tertulis, dan valid JSON
+      SARIF 2.1.0. Pilih `none` atau `high` pada scan paparan saja: status dan
+      Log memuat `PASS` atau tidak ada baris `FAIL`.
+- [ ] Jalankan CLI dengan `--hostscan-sarif` dan `--hostscan-fail-on`: exit
+      code `1` saat ambang terlampaui dan `0` saat tidak.
 - [ ] Pakai **Scope file** berisi host lain. Muncul pesan scope error dan tidak
       ada scan.
 - [ ] Bandingkan dengan CLI:
@@ -54,6 +61,17 @@ keduanya harus setara untuk opsi yang sama.
       path).
 - [ ] Jalankan CLI dengan `--hostscan-json` dan `--hostscan-md` ke path yang
       sama seperti langkah GUI di atas. Isi file harus setara.
+- [ ] Siapkan layanan TLS dengan sertifikat self-signed (mis. server HTTPS
+      lokal). Jalankan scan. Detail **Open Ports** menampilkan `TLS
+      certificate:` dan baris `TLS check ...`; **Jalur Masuk** memuat kartu
+      `Self-signed TLS certificate`. `host-report.json` dan `host-report.md`
+      memuat certificate, checks, dan findings TLS.
+- [ ] Bila tersedia, uji sertifikat kedaluwarsa, hostname tidak cocok, dan
+      server yang menerima TLS 1.0/1.1. Kartu Jalur Masuk dan laporan memuat
+      temuan `TLS certificate expired`, `TLS certificate hostname mismatch`,
+      dan `Weak TLS protocol supported`.
+- [ ] Jalankan CLI pada target TLS yang sama. Baris `TLS certificate:`,
+      `TLS check ...`, dan ringkasan Jalur Masuk setara dengan GUI.
 
 ## Host Diff
 

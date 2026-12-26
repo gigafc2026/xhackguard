@@ -1,7 +1,8 @@
 """Read-only service/version probes for the external host scanner (stage 1).
 
 Only passive banners and standard harmless protocol handshakes are used:
-SSH banner read, HTTP HEAD/GET, TLS handshake, SMB2 NEGOTIATE, RDP X.224
+SSH banner read, HTTP HEAD/GET, TLS handshake with certificate checks,
+SMB2 NEGOTIATE, RDP X.224
 Connection Request, WinRM GET /wsman, database read-only info commands,
 FTP/SMTP/POP3/IMAP banners, Telnet IAC read, DNS version.bind CH TXT,
 MSSQL TDS PreLogin, Memcached version, Elasticsearch GET / and Docker API
@@ -18,8 +19,9 @@ import socket
 import ssl
 import struct
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
+from . import tlscheck
 from .models import (
     CONFIDENCE_HIGH,
     CONFIDENCE_LOW,
@@ -457,13 +459,22 @@ def probe_http(ip: str, port: int, hostname: str = "", timeout: float = 2.0,
 # --------------------------------------------------------------------------- #
 # TLS
 # --------------------------------------------------------------------------- #
-def _tls_context() -> ssl.SSLContext:
+def _tls_context(*, legacy: bool = False) -> ssl.SSLContext:
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     try:
         ctx.minimum_version = ssl.TLSVersion.MINIMUM_SUPPORTED
+        if legacy:
+            ctx.maximum_version = ssl.TLSVersion.TLSv1_1
     except (AttributeError, ValueError):
+        pass
+    try:
+        # The probe reads what the server offers; SECLEVEL 0 lets the
+        # handshake reach legacy TLS 1.0/1.1 servers so weak protocols can
+        # be detected. No data is exchanged beyond the HTTP HEAD probe.
+        ctx.set_ciphers("ALL:@SECLEVEL=0" if legacy else "DEFAULT:@SECLEVEL=0")
+    except (AttributeError, ssl.SSLError):
         pass
     try:
         ctx.set_alpn_protocols(["http/1.1"])
@@ -472,23 +483,57 @@ def _tls_context() -> ssl.SSLContext:
     return ctx
 
 
-def _tls_wrap(sock, hostname: str, timeout: float):
-    ctx = _tls_context()
+def _tls_wrap(sock, hostname: str, timeout: float, *, legacy: bool = False):
+    ctx = _tls_context(legacy=legacy)
     server_hostname = (hostname if hostname and not _is_ip(hostname) else None)
     ssock = ctx.wrap_socket(sock, server_hostname=server_hostname)
     ssock.settimeout(timeout)
     return ssock
 
 
-def _tls_info(ssock) -> Dict[str, Any]:
+def _tls_info(ssock, expected_host: str = "",
+              now: Optional[float] = None) -> Dict[str, Any]:
     cipher = ssock.cipher() or ("", "", 0)
-    return {
+    info: Dict[str, Any] = {
         "version": ssock.version() or "",
         "cipher": cipher[0] or "",
         "protocol": cipher[1] or "",
         "bits": int(cipher[2]) if len(cipher) > 2 and cipher[2] else 0,
         "alpn": ssock.selected_alpn_protocol() or "",
     }
+    der = None
+    try:
+        der = ssock.getpeercert(binary_form=True)
+    except (ssl.SSLError, OSError, ValueError):
+        der = None
+    certificate = (tlscheck.inspect_certificate(
+        der, expected_host=expected_host, now=now) if der else None)
+    return tlscheck.finalize_tls(info, certificate, ())
+
+
+def _probe_weak_protocols(ip: str, port: int, hostname: str = "",
+                          timeout: float = 2.0, limiter=None,
+                          negotiated: str = "") -> List[str]:
+    """Return weak protocol labels negotiated or accepted by the server."""
+    weak: List[str] = []
+    canonical = tlscheck.canonical_weak_protocol(negotiated)
+    if canonical:
+        weak.append(canonical)
+        return weak
+    sock = None
+    ssock = None
+    try:
+        sock = _connect(ip, port, timeout, limiter)
+        ssock = _tls_wrap(sock, hostname or "", timeout, legacy=True)
+        canonical = tlscheck.canonical_weak_protocol(ssock.version() or "")
+        if canonical:
+            weak.append(canonical)
+    except (ssl.SSLError, OSError, ValueError, TimeoutError):
+        pass
+    finally:
+        _close(ssock)
+        _close(sock)
+    return weak
 
 
 def _tls_label(tls: Dict[str, Any]) -> str:
@@ -515,16 +560,18 @@ def _tls_only_service(tls: Dict[str, Any]) -> ServiceInfo:
 
 def probe_tls(ip: str, port: int, hostname: str = "", timeout: float = 2.0,
               limiter=None) -> Optional[ServiceInfo]:
+    expected_host = hostname or ip
     sock = None
+    tls: Optional[Dict[str, Any]] = None
+    raw = b""
     try:
         sock = _connect(ip, port, timeout, limiter)
         try:
             ssock = _tls_wrap(sock, hostname or "", timeout)
         except (ssl.SSLError, OSError, ValueError, TimeoutError):
             return None
-        tls = _tls_info(ssock)
-        raw = b""
         try:
+            tls = _tls_info(ssock, expected_host=expected_host)
             try:
                 ssock.sendall(_http_request(_host_header(hostname, ip),
                                             path="/", method="HEAD"))
@@ -537,6 +584,11 @@ def probe_tls(ip: str, port: int, hostname: str = "", timeout: float = 2.0,
         return None
     finally:
         _close(sock)
+    if tls is None:
+        return None
+    weak = _probe_weak_protocols(ip, port, hostname, timeout, limiter,
+                                 tls.get("version", ""))
+    tls = tlscheck.finalize_tls(tls, None, weak)
     obs = parse_http_response(raw)
     if obs is not None:
         info = service_from_http(obs, name="https", tls=tls)
@@ -2667,7 +2719,7 @@ def probe_winrm(ip: str, port: int, hostname: str = "", timeout: float = 2.0,
                 ssock = _tls_wrap(sock, hostname or "", timeout)
             except (ssl.SSLError, OSError, ValueError, TimeoutError):
                 return None
-            tls_info = _tls_info(ssock)
+            tls_info = _tls_info(ssock, expected_host=hostname or ip)
             conn = ssock
         else:
             conn = sock
@@ -2684,6 +2736,10 @@ def probe_winrm(ip: str, port: int, hostname: str = "", timeout: float = 2.0,
         return None
     finally:
         _close(sock)
+    if tls_info is not None:
+        weak = _probe_weak_protocols(ip, port, hostname, timeout, limiter,
+                                     tls_info.get("version", ""))
+        tls_info = tlscheck.finalize_tls(tls_info, None, weak)
     obs = parse_http_response(raw)
     if obs is None:
         if tls_info is not None:

@@ -70,6 +70,66 @@ def _mysql_service():
         evidence="J\x00\x00\x00\x0a8.0.36\x00")
 
 
+def _tls_service():
+    return ServiceInfo(
+        name="https", product="nginx", version="1.24.0",
+        confidence=CONFIDENCE_HIGH, version_confidence=CONFIDENCE_HIGH,
+        reason="TLS handshake succeeded (TLSv1.3); HTTP Server header: nginx/1.24.0",
+        evidence="TLS: TLSv1.3 / TLS_AES_256_GCM_SHA384\nHTTP/1.1 200 OK",
+        tls={
+            "version": "TLSv1.3",
+            "cipher": "TLS_AES_256_GCM_SHA384",
+            "alpn": "h2",
+            "certificate": {
+                "subject": "CN=localhost",
+                "issuer": "CN=localhost",
+                "subject_cn": "localhost",
+                "issuer_cn": "localhost",
+                "serial": "24015CAF3913AA05",
+                "sha256": "ab" * 32,
+                "not_before": "2020-01-01T00:00:00Z",
+                "not_after": "2021-01-01T00:00:00Z",
+                "san_dns": ["localhost"],
+                "san_ip": ["127.0.0.1"],
+                "self_signed": True,
+                "expired": True,
+                "days_until_expiry": -100,
+                "hostname": "127.0.0.1",
+                "hostname_matches": True,
+            },
+            "weak_protocols": ["TLSv1.1"],
+            "checks": [
+                {"id": "expired", "status": "issue",
+                 "detail": "Certificate expired at 2021-01-01T00:00:00Z."},
+                {"id": "self-signed", "status": "issue",
+                 "detail": "Certificate is self-signed."},
+                {"id": "hostname", "status": "ok",
+                 "detail": "Certificate names match 127.0.0.1."},
+                {"id": "weak-protocol", "status": "issue",
+                 "detail": "Server accepted weak TLS protocol(s): TLSv1.1."},
+            ],
+            "issues": [
+                {"rule": "tls-expired",
+                 "title": "TLS certificate expired",
+                 "detail": "Certificate expired at 2021-01-01T00:00:00Z.",
+                 "confidence": CONFIDENCE_HIGH,
+                 "check": "expired"},
+                {"rule": "tls-self-signed",
+                 "title": "Self-signed TLS certificate",
+                 "detail": "Certificate subject and issuer are both "
+                           "CN=localhost; it is self-signed.",
+                 "confidence": CONFIDENCE_HIGH,
+                 "check": "self-signed"},
+                {"rule": "tls-weak-protocol",
+                 "title": "Weak TLS protocol supported",
+                 "detail": "Server accepted weak TLS protocol(s): TLSv1.1.",
+                 "confidence": CONFIDENCE_HIGH,
+                 "check": "weak-protocol"},
+            ],
+        },
+        details={"server_header": "nginx/1.24.0"})
+
+
 def _cve_match(cve_id):
     return CveMatch(
         cve_id=cve_id,
@@ -185,6 +245,8 @@ class ParseScanRequestTests(unittest.TestCase):
         self.assertIn(2375, request.ports)
         self.assertEqual(request.json_path, "")
         self.assertEqual(request.md_path, "")
+        self.assertEqual(request.sarif_path, "")
+        self.assertEqual(request.fail_on, "")
         self.assertEqual(request.rate, 10.0)
         self.assertEqual(request.jitter, 0.0)
         self.assertEqual(request.timeout, 2.0)
@@ -200,11 +262,14 @@ class ParseScanRequestTests(unittest.TestCase):
             ports_spec="21, 445, 8000-8001", rate="5", jitter="0.5",
             timeout="1.5", workers="4", max_hosts="10", out_dir="out",
             json_path="reports/custom.json", md_path="reports/custom.md",
+            sarif_path="reports/custom.sarif", fail_on=" HIGH ",
             cve_enabled=False, cve_offline=True, cve_cache="my_cache",
             cve_max_age="12", base_dir="/tmp/project")
         self.assertEqual(request.ports, [21, 445, 8000, 8001])
         self.assertEqual(request.json_path, "reports/custom.json")
         self.assertEqual(request.md_path, "reports/custom.md")
+        self.assertEqual(request.sarif_path, "reports/custom.sarif")
+        self.assertEqual(request.fail_on, "high")
         self.assertEqual(request.rate, 5.0)
         self.assertEqual(request.jitter, 0.5)
         self.assertEqual(request.timeout, 1.5)
@@ -214,6 +279,10 @@ class ParseScanRequestTests(unittest.TestCase):
         self.assertTrue(request.cve_offline)
         self.assertEqual(request.cve_max_age_hours, 12.0)
         self.assertEqual(request.base_dir, Path("/tmp/project"))
+        none = parse_scan_request(target="127.0.0.1", fail_on="none")
+        self.assertEqual(none.fail_on, "")
+        any_hit = parse_scan_request(target="127.0.0.1", fail_on="ANY")
+        self.assertEqual(any_hit.fail_on, "any")
 
     def test_validation_errors(self):
         with self.assertRaises(HostScanInputError) as ctx:
@@ -242,6 +311,7 @@ class ParseScanRequestTests(unittest.TestCase):
             ({"target": "127.0.0.1", "workers": "0"}, "workers"),
             ({"target": "127.0.0.1", "max_hosts": "0"}, "max_hosts"),
             ({"target": "127.0.0.1", "cve_max_age": "0"}, "cve_max_age"),
+            ({"target": "127.0.0.1", "fail_on": "bogus"}, "fail_on"),
         )
         for kwargs, field in cases:
             with self.subTest(field=field):
@@ -392,6 +462,67 @@ class HostScanBackendTests(unittest.TestCase):
         self.assertIn("CVE: not enabled", text)
         self.assertIn("445/tcp  smb SMB 2.1  [confidence: high]", text)
         self.assertIn(f"Artifacts: {out_dir}", text)
+
+    def test_tls_checks_appear_in_gui_reports_logs_and_text(self):
+        fake_scan = _fake_scan_for({443: _tls_service()})
+        logs = []
+        with tempfile.TemporaryDirectory() as tmp:
+            request = parse_scan_request(
+                target="127.0.0.1", ports_spec="443", out_dir="scan-tls",
+                cve_enabled=False, base_dir=tmp)
+            with mock.patch.object(HostScanner, "scan", new=fake_scan):
+                result = run_host_scan(request, on_log=logs.append)
+            out_dir = Path(tmp) / "scan-tls"
+            payload = json.loads(
+                (out_dir / "host-report.json").read_text(encoding="utf-8"))
+            md = (out_dir / "host-report.md").read_text(encoding="utf-8")
+        self.assertEqual(payload["entry_summary"]["by_kind"],
+                         {"cve": 0, "exposure": 3})
+        tls = payload["hosts"][0]["ports"][0]["service"]["tls"]
+        self.assertTrue(tls["certificate"]["expired"])
+        self.assertEqual(tls["weak_protocols"], ["TLSv1.1"])
+        card = payload["entry_paths"][0]
+        self.assertEqual(
+            {finding["rule"] for finding in card["findings"]},
+            {"tls-expired", "tls-self-signed", "tls-weak-protocol"})
+        self.assertIn("- TLS certificate: subject=CN=localhost", md)
+        self.assertIn("- TLS check expired: **issue**", md)
+        self.assertIn("## Jalur Masuk", md)
+        self.assertTrue(any("exposure=3" in line for line in logs))
+        self.assertTrue(any("findings=3" in line for line in logs))
+
+        rows = build_port_rows(payload)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["port"], 443)
+        detail = format_port_detail(
+            rows[0]["host_entry"], rows[0]["port_entry"], rows[0]["path"])
+        self.assertIn("TLS: TLSv1.3 / TLS_AES_256_GCM_SHA384 / h2", detail)
+        self.assertIn("TLS certificate: subject=CN=localhost", detail)
+        self.assertIn("Weak TLS protocols: TLSv1.1", detail)
+        self.assertIn("TLS check expired: issue - Certificate expired at "
+                      "2021-01-01T00:00:00Z.", detail)
+        self.assertIn("TLS check weak-protocol: issue - Server accepted weak "
+                      "TLS protocol(s): TLSv1.1.", detail)
+
+        entry_rows = build_entry_rows(payload)
+        self.assertEqual(len(entry_rows), 1)
+        self.assertEqual(entry_rows[0]["top"],
+                         "Self-signed TLS certificate")
+        card_text = format_entry_card(entry_rows[0]["path"])
+        self.assertIn("  TLS certificate: subject=CN=localhost", card_text)
+        self.assertIn("  TLS check expired: issue - Certificate expired",
+                      card_text)
+        self.assertIn("TLS certificate expired - finding confidence: high",
+                      card_text)
+        self.assertIn("Self-signed TLS certificate - finding confidence: high",
+                      card_text)
+        self.assertIn("Weak TLS protocol supported - finding confidence: high",
+                      card_text)
+        summary_text = scan_summary_text(payload)
+        self.assertIn("exposure 3", summary_text)
+        text = format_scan_text(payload, out_dir=out_dir)
+        self.assertIn("      TLS issues: TLS certificate expired; Self-signed "
+                      "TLS certificate; Weak TLS protocol supported", text)
 
     def test_scan_with_unique_cve_cards_and_exposure_fallback(self):
         fake_scan = _fake_scan_for({445: _smb_service(),
@@ -545,15 +676,60 @@ class HostScanBackendTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             blocker = Path(tmp) / "blocker"
             blocker.write_text("not a folder", encoding="utf-8")
+            for field, name in (("json_path", "custom.json"),
+                                ("md_path", "custom.md"),
+                                ("sarif_path", "custom.sarif")):
+                with self.subTest(field=field):
+                    request = parse_scan_request(
+                        target="127.0.0.1", ports_spec="445",
+                        out_dir=f"scan-{field}",
+                        base_dir=tmp, **{field: f"blocker/{name}"})
+                    with mock.patch.object(
+                            HostScanner, "scan",
+                            new=_fake_scan_for({445: _smb_service()})):
+                        with self.assertRaises(HostScanInputError) as ctx:
+                            run_host_scan(request)
+                    self.assertEqual(ctx.exception.field, "output")
+                    self.assertIn("Cannot write reports",
+                                  str(ctx.exception))
+
+    def test_scan_sarif_and_fail_on_threshold(self):
+        fake_scan = _fake_scan_for({445: _smb_service()})
+        logs = []
+        with tempfile.TemporaryDirectory() as tmp:
             request = parse_scan_request(
                 target="127.0.0.1", ports_spec="445", out_dir="scan1",
-                json_path="blocker/custom.json", base_dir=tmp)
-            with mock.patch.object(HostScanner, "scan",
-                                   new=_fake_scan_for({445: _smb_service()})):
-                with self.assertRaises(HostScanInputError) as ctx:
-                    run_host_scan(request)
-        self.assertEqual(ctx.exception.field, "output")
-        self.assertIn("Cannot write reports", str(ctx.exception))
+                sarif_path="reports/scan.sarif", fail_on="any",
+                base_dir=tmp)
+            with mock.patch.object(HostScanner, "scan", new=fake_scan):
+                result = run_host_scan(request, on_log=logs.append)
+            sarif_file = Path(tmp) / "reports" / "scan.sarif"
+            self.assertEqual(result.sarif_path, sarif_file)
+            self.assertEqual(result.fail_on, "any")
+            self.assertTrue(result.threshold_exceeded)
+            self.assertEqual(result.threshold_hits, 1)
+            self.assertTrue(sarif_file.is_file())
+            data = json.loads(sarif_file.read_text(encoding="utf-8"))
+            run = data["runs"][0]
+            self.assertEqual(len(run["results"]), 1)
+            self.assertEqual(run["results"][0]["ruleId"],
+                             "hostscan:exposure:smb")
+            self.assertIn(f"SARIF: {sarif_file}", logs)
+            self.assertIn("FAIL: fail-on=any matched 1 finding(s)", logs)
+
+            pass_logs = []
+            request = parse_scan_request(
+                target="127.0.0.1", ports_spec="445", out_dir="scan2",
+                fail_on="high", base_dir=tmp)
+            with mock.patch.object(HostScanner, "scan", new=fake_scan):
+                result = run_host_scan(request, on_log=pass_logs.append)
+            self.assertEqual(result.fail_on, "high")
+            self.assertFalse(result.threshold_exceeded)
+            self.assertEqual(result.threshold_hits, 0)
+            self.assertIsNone(result.sarif_path)
+            self.assertIn(
+                "PASS: fail-on=high; no finding at or above threshold",
+                pass_logs)
 
 
 class HostDiffBackendTests(unittest.TestCase):

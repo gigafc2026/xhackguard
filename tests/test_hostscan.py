@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import io
 import json
 import socket
@@ -17,6 +18,7 @@ if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
 import main  # noqa: E402
+from hostscan import HOST_SCAN_VERSION  # noqa: E402
 from hostscan import report as report_writer  # noqa: E402
 from hostscan.models import (  # noqa: E402
     CONFIDENCE_HIGH,
@@ -28,7 +30,7 @@ from hostscan.models import (  # noqa: E402
     ServiceInfo,
 )
 from hostscan.ratelimit import RateLimiter  # noqa: E402
-from hostscan.probes import role_for_port  # noqa: E402
+from hostscan.probes import detect_service, role_for_port  # noqa: E402
 from hostscan.scanner import (  # noqa: E402
     DEFAULT_PORTS,
     HostScanner,
@@ -44,7 +46,11 @@ from hostscan.scope import (  # noqa: E402
     ScopeViolation,
     expand_target,
 )
-from tests.hostscan_support import RawTCPServer  # noqa: E402
+from tests.hostscan_support import (  # noqa: E402
+    RawTCPServer,
+    tls_context,
+    tls_http_handler,
+)
 
 
 def dead_port() -> int:
@@ -405,6 +411,258 @@ class ReportTests(unittest.TestCase):
         self.assertIn("Read-only stage 1.", text)
 
 
+class HostScanSarifTests(unittest.TestCase):
+    def _payload(self):
+        return {
+            "tool": "XHackGuard Host Scan",
+            "format": "hostscan-report/1",
+            "target": "vps.example.com",
+            "generated_at": "2026-12-26T10:00:00Z",
+            "entry_paths": [
+                {
+                    "id": "vps.example.com:443/tcp", "rank": 1,
+                    "host": "vps.example.com", "ip": "203.0.113.10",
+                    "port": 443, "protocol": "tcp",
+                    "service": "https nginx 1.31.8", "confidence": "high",
+                    "findings": [{
+                        "cve_id": "CVE-2099-0001", "confidence": "high",
+                        "rank": 1,
+                        "entry_point": {
+                            "status": "candidate",
+                            "label": "NGINX on port 443",
+                            "target": "https://vps.example.com:443/",
+                            "advisory_focus": "Use-after-free",
+                            "summary": "Candidate entry.",
+                            "note": "Not confirmed by exploitation.",
+                        },
+                        "impact": {
+                            "summary": ("A remote flaw allows an attacker to "
+                                        "read data."),
+                            "cvss_score": 9.8, "cvss_severity": "CRITICAL",
+                            "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+                            "cvss_version": "3.1", "cwes": ["CWE-416"],
+                            "kev": {"date_added": "2026-12-05",
+                                    "required_action": "Apply mitigations"},
+                            "epss": {"score": 0.42}, "basis": [],
+                            "note": "Not tested for exploitation.",
+                        },
+                        "remediation": {
+                            "permanent": ["Upgrade nginx 1.31.8"],
+                            "mitigation": ["Limit access"],
+                            "verify": ["Re-scan the host"],
+                            "note": "Verify backports before acting.",
+                        },
+                    }],
+                },
+                {
+                    "id": "vps.example.com:21/tcp", "rank": 2,
+                    "host": "vps.example.com", "ip": "203.0.113.10",
+                    "port": 21, "protocol": "tcp",
+                    "service": "ftp", "confidence": "low",
+                    "findings": [{
+                        "kind": "exposure",
+                        "title": "Exposed FTP service", "rule": "ftp",
+                        "confidence": "low", "rank": 1,
+                        "entry_point": {
+                            "status": "candidate",
+                            "label": "FTP on port 21",
+                            "target": "ftp://vps.example.com:21",
+                            "summary": "Candidate entry.",
+                            "note": "Not confirmed by login.",
+                        },
+                        "impact": {
+                            "summary": ("Exposed FTP expands the attack "
+                                        "surface."),
+                            "cvss_score": None, "cvss_severity": "",
+                            "cwes": [], "kev": None, "epss": None,
+                            "basis": [], "note": "Exposure only.",
+                        },
+                        "remediation": {
+                            "permanent": ["Disable FTP"],
+                            "mitigation": ["Block port 21"],
+                            "verify": ["Confirm FTP is closed"],
+                            "note": "No CVE is matched.",
+                        },
+                    }],
+                },
+            ],
+        }
+
+    def test_sarif_document_contains_rules_results_and_locations(self):
+        sarif = report_writer.build_sarif(self._payload())
+        self.assertEqual(sarif["$schema"],
+                         "https://json.schemastore.org/sarif-2.1.0.json")
+        self.assertEqual(sarif["version"], "2.1.0")
+        run = sarif["runs"][0]
+        driver = run["tool"]["driver"]
+        self.assertEqual(driver["name"], "XHackGuard Host Scan")
+        self.assertEqual(driver["version"], HOST_SCAN_VERSION)
+        self.assertEqual(driver["informationUri"],
+                         "https://github.com/gigafc2026/xhackguard")
+        self.assertEqual([rule["id"] for rule in driver["rules"]],
+                         ["CVE-2099-0001", "hostscan:exposure:ftp"])
+        self.assertEqual([item["ruleId"] for item in run["results"]],
+                         ["CVE-2099-0001", "hostscan:exposure:ftp"])
+        self.assertEqual([item["level"] for item in run["results"]],
+                         ["error", "note"])
+
+        cve = run["results"][0]
+        self.assertIn("CVE-2099-0001", cve["message"]["text"])
+        self.assertIn("vps.example.com:443/tcp", cve["message"]["text"])
+        self.assertIn("https nginx 1.31.8", cve["message"]["text"])
+        self.assertIn("A remote flaw allows", cve["message"]["text"])
+        location = cve["locations"][0]
+        self.assertEqual(
+            location["physicalLocation"]["artifactLocation"]["uri"],
+            "hostscan://vps.example.com/443/tcp")
+        self.assertEqual(location["logicalLocations"][0]["name"],
+                         "vps.example.com:443/tcp")
+        self.assertEqual(location["logicalLocations"][0]["kind"],
+                         "resource")
+        fingerprint = cve["partialFingerprints"][
+            "xhackguard/hostscan/v1"]
+        self.assertTrue(fingerprint)
+        self.assertNotEqual(
+            fingerprint,
+            run["results"][1]["partialFingerprints"][
+                "xhackguard/hostscan/v1"])
+        props = cve["properties"]
+        self.assertEqual(props["kind"], "cve")
+        self.assertEqual(props["cve_id"], "CVE-2099-0001")
+        self.assertEqual(props["confidence"], "high")
+        self.assertEqual(props["cvss_score"], 9.8)
+        self.assertEqual(props["cvss_severity"], "CRITICAL")
+        self.assertEqual(props["cwes"], ["CWE-416"])
+        self.assertTrue(props["kev"])
+        self.assertAlmostEqual(props["epss_score"], 0.42)
+        self.assertEqual(props["host"], "vps.example.com")
+        self.assertEqual(props["ip"], "203.0.113.10")
+        self.assertEqual(props["port"], 443)
+        self.assertEqual(props["target"], "https://vps.example.com:443/")
+
+        exposure = run["results"][1]
+        self.assertEqual(exposure["level"], "note")
+        self.assertIn("Exposed FTP service", exposure["message"]["text"])
+        self.assertEqual(exposure["properties"]["kind"], "exposure")
+        self.assertFalse(exposure["properties"]["kev"])
+        self.assertEqual(
+            exposure["locations"][0]["physicalLocation"]
+            ["artifactLocation"]["uri"],
+            "hostscan://vps.example.com/21/tcp")
+
+        cve_rule = driver["rules"][0]
+        self.assertEqual(cve_rule["defaultConfiguration"]["level"],
+                         "error")
+        self.assertEqual(cve_rule["properties"]["security-severity"],
+                         "9.8")
+        self.assertEqual(cve_rule["properties"]["tags"],
+                         ["hostscan", "cve", "CWE-416", "kev"])
+        self.assertIn("Permanent fix:", cve_rule["help"]["text"])
+        self.assertIn("- Upgrade nginx 1.31.8", cve_rule["help"]["text"])
+        self.assertIn("Verify backports before acting.",
+                      cve_rule["help"]["text"])
+        self.assertIn("Not confirmed by exploitation.",
+                      cve_rule["help"]["text"])
+        exposure_rule = driver["rules"][1]
+        self.assertEqual(
+            exposure_rule["defaultConfiguration"]["level"], "note")
+        self.assertNotIn("security-severity", exposure_rule["properties"])
+        self.assertIn("Disable FTP", exposure_rule["help"]["markdown"])
+        self.assertEqual(run["invocations"][0]["endTimeUtc"],
+                         "2026-12-26T10:00:00Z")
+        self.assertEqual(run["properties"], {
+            "target": "vps.example.com", "total_findings": 2,
+        })
+
+    def test_sarif_derives_severity_from_cvss_and_handles_ipv6(self):
+        payload = self._payload()
+        payload["entry_paths"] = [{
+            "rank": 1, "host": "2001:db8::1", "ip": "2001:db8::1",
+            "port": 22, "protocol": "tcp", "service": "ssh OpenSSH 9.6p1",
+            "confidence": "high",
+            "findings": [{
+                "cve_id": "CVE-2099-0002", "confidence": "high",
+                "rank": 1,
+                "impact": {"summary": "Remote flaw.", "cvss_score": 8.1,
+                           "cwes": [], "kev": None},
+                "remediation": {"permanent": ["Patch OpenSSH"]},
+            }],
+        }]
+        sarif = report_writer.build_sarif(payload)
+        run = sarif["runs"][0]
+        result = run["results"][0]
+        self.assertEqual(result["level"], "error")
+        self.assertEqual(result["ruleId"], "CVE-2099-0002")
+        self.assertIn("[2001:db8::1]:22/tcp", result["message"]["text"])
+        self.assertEqual(
+            result["locations"][0]["physicalLocation"]
+            ["artifactLocation"]["uri"],
+            "hostscan://[2001:db8::1]/22/tcp")
+        rule = run["tool"]["driver"]["rules"][0]
+        self.assertEqual(rule["properties"]["security-severity"], "8.1")
+        self.assertEqual(rule["defaultConfiguration"]["level"], "error")
+
+        empty = report_writer.build_sarif({
+            "target": "vps.example.com", "entry_paths": [],
+        })
+        empty_run = empty["runs"][0]
+        self.assertEqual(empty_run["results"], [])
+        self.assertEqual(empty_run["tool"]["driver"]["rules"], [])
+
+    def test_render_and_write_sarif(self):
+        payload = self._payload()
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "nested" / "scan.sarif"
+            report_writer.write_sarif(payload, target)
+            text = target.read_text(encoding="utf-8")
+        self.assertEqual(text, report_writer.render_sarif(payload))
+        self.assertTrue(text.endswith("\n"))
+        self.assertEqual(json.loads(text), report_writer.build_sarif(payload))
+
+    def test_fail_on_thresholds(self):
+        payload = self._payload()
+        none = report_writer.evaluate_fail_on(payload, "")
+        self.assertEqual(none, {
+            "threshold": "", "exceeded": False, "hits": 0,
+            "total_findings": 2,
+        })
+        for level in ("kev", "critical", "high", "medium", "low"):
+            with self.subTest(level=level):
+                result = report_writer.evaluate_fail_on(payload, level)
+                self.assertTrue(result["exceeded"])
+                self.assertEqual(result["hits"], 1)
+        any_hit = report_writer.evaluate_fail_on(payload, "any")
+        self.assertTrue(any_hit["exceeded"])
+        self.assertEqual(any_hit["hits"], 2)
+
+        exposure_only = copy.deepcopy(payload)
+        del exposure_only["entry_paths"][0]
+        any_exposure = report_writer.evaluate_fail_on(
+            exposure_only, "any")
+        self.assertTrue(any_exposure["exceeded"])
+        self.assertEqual(any_exposure["hits"], 1)
+        for level in ("kev", "critical", "high", "medium", "low"):
+            with self.subTest(exposure_level=level):
+                result = report_writer.evaluate_fail_on(
+                    exposure_only, level)
+                self.assertFalse(result["exceeded"])
+                self.assertEqual(result["hits"], 0)
+
+        medium = copy.deepcopy(payload)
+        impact = medium["entry_paths"][0]["findings"][0]["impact"]
+        impact["cvss_score"] = 5.5
+        impact["cvss_severity"] = "MEDIUM"
+        impact["kev"] = None
+        for level in ("medium", "low", "any"):
+            self.assertTrue(
+                report_writer.evaluate_fail_on(medium, level)["exceeded"])
+        for level in ("kev", "critical", "high"):
+            self.assertFalse(
+                report_writer.evaluate_fail_on(medium, level)["exceeded"])
+        with self.assertRaises(ValueError):
+            report_writer.evaluate_fail_on(payload, "bogus")
+
+
 class HostScanCliTests(unittest.TestCase):
     def test_end_to_end_ssh_banner_writes_reports(self):
         banner = b"SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5\r\n"
@@ -472,6 +730,134 @@ class HostScanCliTests(unittest.TestCase):
             self.assertIn("out of scope", stderr.getvalue())
             self.assertFalse(out.exists())
 
+    def test_cli_sarif_and_fail_threshold_for_exposure_finding(self):
+        def fake_scan(_scanner, hosts):
+            results = []
+            for entry in hosts:
+                result = HostResult(target=entry.target, host=entry.host,
+                                    ip=entry.ip)
+                result.ports.append(PortResult(
+                    ip=entry.ip, port=445, service=ServiceInfo(
+                        name="smb", version="SMB 2.1",
+                        confidence=CONFIDENCE_HIGH,
+                        version_confidence=CONFIDENCE_HIGH,
+                        reason=("SMB2 NEGOTIATE response read (dialect "
+                                "SMB 2.1); signing disabled"),
+                        evidence=("SMB2 NEGOTIATE response: dialect 0x0210 "
+                                  "(SMB 2.1), security mode 0x0000"),
+                        details={"smb_dialect": "SMB 2.1",
+                                 "smb_signing_enabled": False,
+                                 "smb_signing_required": False})))
+                results.append(result)
+            return results
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            out = tmp_path / "scan"
+            sarif_path = tmp_path / "reports" / "scan.sarif"
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with mock.patch("hostscan.cli.HostScanner.scan", new=fake_scan):
+                with contextlib.redirect_stdout(stdout), \
+                        contextlib.redirect_stderr(stderr):
+                    code = main.main([
+                        "--hostscan", "127.0.0.1",
+                        "--hostscan-ports", "445",
+                        "--hostscan-out", str(out),
+                        "--hostscan-sarif", str(sarif_path),
+                        "--hostscan-fail-on", "any",
+                    ])
+            self.assertEqual(code, 1, stderr.getvalue())
+            printed = stdout.getvalue()
+            self.assertIn(f"SARIF     -> {sarif_path}", printed)
+            self.assertIn(
+                "FAIL      : fail-on=any matched 1 finding(s)", printed)
+            self.assertTrue(sarif_path.is_file())
+            sarif = json.loads(sarif_path.read_text(encoding="utf-8"))
+            run = sarif["runs"][0]
+            self.assertEqual(len(run["results"]), 1)
+            result = run["results"][0]
+            self.assertEqual(result["ruleId"], "hostscan:exposure:smb")
+            self.assertEqual(result["level"], "warning")
+            self.assertEqual(result["properties"]["kind"], "exposure")
+            self.assertIn("Exposed SMB file sharing",
+                          result["message"]["text"])
+            self.assertEqual(run["properties"]["target"], "127.0.0.1")
+
+            pass_sarif = tmp_path / "reports" / "pass.sarif"
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with mock.patch("hostscan.cli.HostScanner.scan", new=fake_scan):
+                with contextlib.redirect_stdout(stdout), \
+                        contextlib.redirect_stderr(stderr):
+                    code = main.main([
+                        "--hostscan", "127.0.0.1",
+                        "--hostscan-ports", "445",
+                        "--hostscan-out", str(tmp_path / "scan2"),
+                        "--hostscan-sarif", str(pass_sarif),
+                        "--hostscan-fail-on", "high",
+                    ])
+            self.assertEqual(code, 0, stderr.getvalue())
+            self.assertIn(
+                "PASS      : fail-on=high; no finding at or above threshold",
+                stdout.getvalue())
+            self.assertTrue(pass_sarif.is_file())
+
+    def test_cli_tls_checks_appear_in_reports_and_entry_paths(self):
+        response = (b"HTTP/1.1 200 OK\r\nServer: nginx/1.24.0\r\n"
+                    b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+        server = RawTCPServer(tls_http_handler(tls_context(), response))
+        self.addCleanup(server.close)
+
+        def https_detector(ip, port, hostname="", timeout=2.0, limiter=None):
+            return detect_service(ip, port, hostname=hostname, timeout=timeout,
+                                  limiter=limiter, role="https")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "scan"
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with mock.patch("hostscan.scanner.detect_service",
+                            new=https_detector):
+                with contextlib.redirect_stdout(stdout), \
+                        contextlib.redirect_stderr(stderr):
+                    code = main.main([
+                        "--hostscan", "127.0.0.1",
+                        "--hostscan-ports", str(server.port),
+                        "--hostscan-rate", "50",
+                        "--hostscan-timeout", "1.5",
+                        "--hostscan-workers", "1",
+                        "--hostscan-out", str(out),
+                        "--hostscan-fail-on", "any",
+                    ])
+            self.assertEqual(code, 1, stderr.getvalue())
+            data = json.loads(
+                (out / "host-report.json").read_text(encoding="utf-8"))
+            md = (out / "host-report.md").read_text(encoding="utf-8")
+            printed = stdout.getvalue()
+        self.assertIn("FAIL      : fail-on=any matched 1 finding(s)", printed)
+        self.assertIn("top=Self-signed TLS certificate", printed)
+        self.assertIn("TLS certificate: subject=CN=localhost", printed)
+        self.assertIn("TLS check self-signed: issue", printed)
+        service = data["hosts"][0]["ports"][0]["service"]
+        self.assertEqual(service["name"], "https")
+        tls = service["tls"]
+        self.assertTrue(tls["certificate"]["self_signed"])
+        self.assertFalse(tls["certificate"]["expired"])
+        self.assertTrue(tls["certificate"]["hostname_matches"])
+        self.assertEqual(tls["weak_protocols"], [])
+        self.assertEqual({item["rule"] for item in tls["issues"]},
+                         {"tls-self-signed"})
+        card = data["entry_paths"][0]
+        self.assertEqual(card["findings"][0]["rule"], "tls-self-signed")
+        self.assertEqual(card["findings"][0]["kind"], "exposure")
+        self.assertEqual(data["entry_summary"]["by_kind"],
+                         {"cve": 0, "exposure": 1})
+        self.assertIn("TLS certificate:", md)
+        self.assertIn("TLS check self-signed: **issue**", md)
+        self.assertIn(
+            "#### Self-signed TLS certificate - finding confidence: high", md)
+
     def test_hostscan_option_without_target_is_an_error(self):
         stdout = io.StringIO()
         stderr = io.StringIO()
@@ -497,6 +883,8 @@ class HostScanCliTests(unittest.TestCase):
              "--hostscan-workers"),
             (["--hostscan", "127.0.0.1", "--hostscan-max-hosts", "99999"],
              "--hostscan-max-hosts"),
+            (["--hostscan", "127.0.0.1", "--hostscan-fail-on", "bogus"],
+             "--hostscan-fail-on"),
         ]
         for argv, needle in cases:
             stdout = io.StringIO()

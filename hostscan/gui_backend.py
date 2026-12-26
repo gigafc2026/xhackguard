@@ -24,6 +24,7 @@ from hostscan.service import (
     resolve_out_dir,
     safe_folder_name,
 )
+from hostscan.tlscheck import certificate_summary, check_summary
 
 # GUI-facing names; the shared implementation lives in hostscan/service.py.
 HostScanInputError = ScanInputError
@@ -48,6 +49,8 @@ def parse_scan_request(
     out_dir: str = "",
     json_path: str = "",
     md_path: str = "",
+    sarif_path: str = "",
+    fail_on: str = "",
     cve_enabled: bool = False,
     cve_offline: bool = False,
     cve_cache: str = "",
@@ -67,6 +70,8 @@ def parse_scan_request(
         out_dir=out_dir,
         json_path=json_path,
         md_path=md_path,
+        sarif_path=sarif_path,
+        fail_on=fail_on,
         cve_enabled=cve_enabled,
         cve_offline=cve_offline,
         cve_cache=cve_cache,
@@ -151,6 +156,15 @@ def run_host_scan(
         log("JSON: " + str(outcome.json_path))
     if outcome.md_path is not None:
         log("MD: " + str(outcome.md_path))
+    if outcome.sarif_path is not None:
+        log("SARIF: " + str(outcome.sarif_path))
+    if outcome.fail_on:
+        if outcome.threshold_exceeded:
+            log(f"FAIL: fail-on={outcome.fail_on} matched "
+                f"{outcome.threshold_hits} finding(s)")
+        else:
+            log(f"PASS: fail-on={outcome.fail_on}; no finding at or above "
+                "threshold")
     return outcome
 
 
@@ -440,6 +454,13 @@ def format_scan_text(payload: Dict[str, Any], out_dir: Any = None,
             lines.append(
                 f"    {port_entry.get('port', '?')}/"
                 f"{port_entry.get('protocol') or 'tcp'}  {label}{suffix}")
+            tls = service.get("tls") if isinstance(service, dict) else None
+            if isinstance(tls, dict) and isinstance(tls.get("issues"), list):
+                titles = [
+                    str(issue.get("title") or issue.get("rule") or "TLS")
+                    for issue in tls["issues"] if isinstance(issue, dict)]
+                if titles:
+                    lines.append("      TLS issues: " + "; ".join(titles))
     if out_dir:
         lines.append(f"Artifacts: {out_dir}")
     return "\n".join(lines)
@@ -452,6 +473,32 @@ def _fmt_num(value: Any) -> str:
         return f"{float(value):g}"
     except (TypeError, ValueError):
         return str(value)
+
+
+def _tls_detail_lines(tls: Any, prefix: str = "") -> List[str]:
+    if not isinstance(tls, dict) or not tls:
+        return []
+    lines: List[str] = []
+    base = " / ".join(
+        str(tls.get(key)) for key in ("version", "cipher", "alpn")
+        if tls.get(key))
+    if base:
+        lines.append(prefix + "TLS: " + base)
+    certificate = tls.get("certificate")
+    if isinstance(certificate, dict) and certificate:
+        lines.append(
+            prefix + "TLS certificate: " + certificate_summary(certificate))
+    weak = [str(item) for item in (tls.get("weak_protocols") or [])
+            if item]
+    if weak:
+        lines.append(prefix + "Weak TLS protocols: " + ", ".join(weak))
+    checks = tls.get("checks")
+    if isinstance(checks, list):
+        for check in checks:
+            if not isinstance(check, dict):
+                continue
+            lines.append(prefix + "TLS check " + check_summary(check))
+    return lines
 
 
 def format_port_detail(host: Dict[str, Any], port_entry: Dict[str, Any],
@@ -481,12 +528,7 @@ def format_port_detail(host: Dict[str, Any], port_entry: Dict[str, Any],
             lines.append("Banner/protocol evidence:")
             for line in str(evidence).strip().splitlines()[:12]:
                 lines.append("  " + line[:300])
-        tls = service.get("tls")
-        if isinstance(tls, dict) and tls:
-            bits = [f"{key}={value}" for key, value in tls.items()
-                    if value not in (None, "", [], {})]
-            if bits:
-                lines.append("TLS: " + ", ".join(bits[:8]))
+        lines += _tls_detail_lines(service.get("tls"))
         details = service.get("details")
         if isinstance(details, dict) and details:
             bits = [f"{key}={value}" for key, value in details.items()
@@ -581,13 +623,7 @@ def format_entry_card(path: Dict[str, Any]) -> str:
         lines.append(f"  Probe reason: {visible.get('reason')}")
     if visible.get("banner"):
         lines.append(f"  Banner/header evidence: {visible.get('banner')}")
-    tls = visible.get("tls")
-    if isinstance(tls, dict) and tls:
-        tls_text = " / ".join(
-            str(tls.get(key)) for key in ("version", "cipher", "alpn")
-            if tls.get(key))
-        if tls_text:
-            lines.append(f"  TLS: {tls_text}")
+    lines += _tls_detail_lines(visible.get("tls"), "  ")
     findings = path.get("findings")
     findings = findings if isinstance(findings, list) else []
     if not findings:

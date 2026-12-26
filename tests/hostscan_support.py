@@ -113,10 +113,11 @@ def http_handler(response: bytes, requests=None):
     return handler
 
 
-def tls_context() -> ssl.SSLContext:
+def tls_context(certfile=None, keyfile=None) -> ssl.SSLContext:
+    cert_path = Path(certfile) if certfile else FIXTURE_DIR / "cert.pem"
+    key_path = Path(keyfile) if keyfile else FIXTURE_DIR / "key.pem"
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.load_cert_chain(certfile=str(FIXTURE_DIR / "cert.pem"),
-                        keyfile=str(FIXTURE_DIR / "key.pem"))
+    ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
     return ctx
 
 

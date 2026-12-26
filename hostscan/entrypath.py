@@ -22,6 +22,7 @@ from .models import (
     ServiceInfo,
     iso_utc,
 )
+from .tlscheck import certificate_summary, check_summary
 
 _CONFIDENCE_RANK = {
     CONFIDENCE_LOW: 0,
@@ -31,8 +32,8 @@ _CONFIDENCE_RANK = {
 ENTRY_SUMMARY_NOTE = (
     "Jalur Masuk (entry paths) summarize attacker-view steps from external "
     "scan evidence to remediation. They use passive observations, public CVE "
-    "data, and exposure rules; no exploitation was performed and a path is "
-    "not proof of exploitability.")
+    "data, TLS certificate and protocol checks, and exposure rules; no "
+    "exploitation was performed and a path is not proof of exploitability.")
 SAFE_EVIDENCE_NOTE = (
     "No exploit payload, login attempt, brute force, or change to the target "
     "was made. This path uses passive scan evidence and public CVE data only.")
@@ -260,6 +261,94 @@ _EXPOSURE_RULES: Dict[str, Dict[str, Any]] = {
         "mitigation": [
             "Block NFS ports from untrusted networks until exports are "
             "restricted.",
+        ],
+    },
+}
+
+_TLS_RULES = {
+    "tls-expired": {
+        "title": "TLS certificate expired",
+        "display": "TLS certificate",
+        "impact": (
+            "An expired TLS certificate makes clients reject or distrust the "
+            "connection. If users bypass the warning, an attacker on the "
+            "path could impersonate the service and read or change traffic."),
+        "condition": (
+            "Clients verify that the certificate is currently valid; a "
+            "bypassed warning still exposes users to impersonation; not "
+            "tested."),
+        "permanent": [
+            "Install a renewed certificate that is valid at the current date "
+            "and covers every service hostname.",
+            "Monitor certificate expiry and automate renewal before it "
+            "expires.",
+        ],
+        "mitigation": [
+            "Restrict access to the service until the expired certificate is "
+            "replaced.",
+        ],
+    },
+    "tls-self-signed": {
+        "title": "Self-signed TLS certificate",
+        "display": "TLS certificate",
+        "impact": (
+            "A self-signed certificate is not trusted by clients. Users who "
+            "accept the warning or skip verification become open to "
+            "impersonation and traffic interception."),
+        "condition": (
+            "Clients trust the issuing CA and reject unknown self-signed "
+            "certificates; not tested."),
+        "permanent": [
+            "Replace the self-signed certificate with one issued by a "
+            "trusted CA, or by a private CA that clients already trust.",
+            "Remove the certificate trust exception from clients once the "
+            "trusted certificate is installed.",
+        ],
+        "mitigation": [
+            "Restrict access to the service until clients can validate the "
+            "certificate.",
+        ],
+    },
+    "tls-hostname-mismatch": {
+        "title": "TLS certificate hostname mismatch",
+        "display": "TLS certificate",
+        "impact": (
+            "The certificate names do not match the host being scanned. "
+            "Clients that validate the certificate reject the connection, "
+            "and users who ignore warnings are open to impersonation."),
+        "condition": (
+            "Clients connect to a name covered by the certificate and verify "
+            "the certificate chain and hostname; not tested."),
+        "permanent": [
+            "Reissue the certificate so its Subject Alternative Name includes "
+            "the exact hostname or IP address that clients use.",
+            "Use the matching hostname for the service and update DNS or "
+            "client configuration where needed.",
+        ],
+        "mitigation": [
+            "Restrict access to the service until the certificate matches the "
+            "service hostname.",
+        ],
+    },
+    "tls-weak-protocol": {
+        "title": "Weak TLS protocol supported",
+        "display": "TLS protocol",
+        "impact": (
+            "The server accepts TLS 1.0 or TLS 1.1, which are deprecated and "
+            "lack modern protections. An attacker on the path could "
+            "downgrade or weaken the connection where clients still allow "
+            "these protocols."),
+        "condition": (
+            "Clients require TLS 1.2 or newer and the server blocks TLS 1.0 "
+            "and TLS 1.1; not tested."),
+        "permanent": [
+            "Disable TLS 1.0 and TLS 1.1 and require TLS 1.2 or newer "
+            "(prefer TLS 1.3).",
+            "Review enabled cipher suites and apply a modern TLS policy.",
+        ],
+        "mitigation": [
+            "Temporarily restrict the service to trusted clients while "
+            "legacy protocols are disabled.",
         ],
     },
 }
@@ -1031,6 +1120,270 @@ def _exposure_remediation(service: ServiceInfo, rule_key: str,
     }
 
 
+def _tls_facts(service: ServiceInfo) -> List[str]:
+    tls = service.tls if isinstance(service.tls, dict) else {}
+    facts: List[str] = []
+    if tls.get("version"):
+        facts.append(f"TLS version: {_one_line(tls.get('version'))}")
+    if tls.get("cipher"):
+        facts.append(f"TLS cipher: {_one_line(tls.get('cipher'))}")
+    weak = [str(item) for item in (tls.get("weak_protocols") or []) if item]
+    if weak:
+        facts.append("Weak protocols: " + ", ".join(weak))
+    cert = tls.get("certificate")
+    if isinstance(cert, dict) and cert:
+        if cert.get("subject"):
+            facts.append(
+                f"Certificate subject: {_one_line(cert.get('subject'))}")
+        if cert.get("issuer"):
+            facts.append(
+                f"Certificate issuer: {_one_line(cert.get('issuer'))}")
+        if cert.get("not_after"):
+            facts.append(
+                f"Certificate not after: {_one_line(cert.get('not_after'))}")
+        if cert.get("hostname"):
+            matched = cert.get("hostname_matches")
+            verdict = ("match" if matched else "mismatch"
+                       if matched is False else "unknown")
+            facts.append(
+                f"Certificate hostname: {_one_line(cert.get('hostname'))} "
+                f"({verdict})")
+    return facts
+
+
+def _tls_conditions(issue: Dict[str, Any], service: ServiceInfo,
+                    rule: Dict[str, Any],
+                    endpoint_text: str) -> List[Dict[str, str]]:
+    label = service.label or rule["display"]
+    detail = _clip(issue.get("detail"), 300).rstrip(".")
+    return [
+        {
+            "status": "observed",
+            "text": (f"{label} answered TLS on {endpoint_text} from the "
+                     "scan point."),
+        },
+        {
+            "status": "observed",
+            "text": f"TLS check reported: {detail or rule['title']}.",
+        },
+        {
+            "status": "unknown",
+            "text": ("Clients reach this service and perform TLS validation "
+                     "like the scanner; the exact client path was not "
+                     "tested."),
+        },
+        {
+            "status": "unknown",
+            "text": rule["condition"],
+        },
+        {
+            "status": "not_applicable",
+            "text": ("A CVE match is not required for this TLS configuration "
+                     "finding; patch-level matching is tracked separately."),
+        },
+    ]
+
+
+def _tls_entry_point(host, port, service: ServiceInfo, rule: Dict[str, Any],
+                     issue: Dict[str, Any]) -> Dict[str, Any]:
+    target = _target_url(host, port, service)
+    label = f"{rule['display']} on port {port.port}"
+    detail = _clip(issue.get("detail"), 300)
+    summary = (
+        f"Candidate entry: {label} at {target}. TLS finding: {detail} "
+        "This is a TLS configuration finding without a CVE match, based on "
+        "the TLS handshake and certificate presented; no exploitation was "
+        "performed.")
+    return {
+        "status": "candidate",
+        "label": label,
+        "target": target,
+        "advisory_focus": "",
+        "summary": summary,
+        "note": (
+            "Inferred from the TLS handshake and certificate presented by "
+            "the service. Not confirmed by exploitation."),
+    }
+
+
+def _tls_impact(issue: Dict[str, Any], service: ServiceInfo,
+                rule: Dict[str, Any]) -> Dict[str, Any]:
+    basis = [f"TLS rule: {rule['display']}"]
+    detail = _clip(issue.get("detail"), 300)
+    if detail:
+        basis.append("Observed: " + detail)
+    facts = _tls_facts(service)
+    if facts:
+        basis.append("TLS evidence: " + "; ".join(facts))
+    return {
+        "summary": _clip(rule["impact"], 600),
+        "cvss_score": None,
+        "cvss_severity": "",
+        "cvss_vector": "",
+        "cvss_version": "",
+        "cwes": [],
+        "kev": None,
+        "epss": None,
+        "basis": basis,
+        "note": (
+            "TLS impact is based on the certificate and protocol observed "
+            "during the read-only handshake, not on proof of exploitation. "
+            "No login or configuration change was attempted."),
+    }
+
+
+def _tls_safe_evidence(service: ServiceInfo, issue: Dict[str, Any],
+                       rule: Dict[str, Any], endpoint_text: str,
+                       observed_text: str) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    lines = [_one_line(line) for line in str(service.evidence or "").splitlines()
+             if _one_line(line)]
+    if lines:
+        items.append({
+            "kind": "banner",
+            "label": "Passive service evidence",
+            "value": _clip(" | ".join(lines[:4]), 500),
+            "source": "external probe",
+        })
+    tls = service.tls if isinstance(service.tls, dict) else {}
+    tls_bits = [f"{key}={tls.get(key)}" for key in ("version", "cipher", "alpn")
+                if tls.get(key)]
+    if tls_bits:
+        items.append({
+            "kind": "tls",
+            "label": "TLS observation",
+            "value": "; ".join(tls_bits),
+            "source": "TLS handshake",
+        })
+    cert = tls.get("certificate")
+    if isinstance(cert, dict) and cert:
+        items.append({
+            "kind": "tls_certificate",
+            "label": "TLS certificate",
+            "value": _clip(certificate_summary(cert), 500),
+            "source": "TLS handshake",
+        })
+    checks = tls.get("checks")
+    if isinstance(checks, list) and checks:
+        items.append({
+            "kind": "tls_checks",
+            "label": "TLS checks",
+            "value": _clip("; ".join(
+                check_summary(check) for check in checks if check), 500),
+            "source": "TLS handshake",
+        })
+    detail = _clip(issue.get("detail"), 500)
+    items.append({
+        "kind": "tls_check",
+        "label": "TLS finding",
+        "value": _clip(
+            f"{issue.get('title') or rule['title']}: "
+            f"{detail or 'TLS check reported an issue'}", 500),
+        "source": "TLS handshake",
+    })
+    items.append({
+        "kind": "exposure",
+        "label": "Reachable from the scan point",
+        "value": f"{endpoint_text} open at {observed_text or 'scan time'}",
+        "source": "host scan",
+    })
+    items.append({
+        "kind": "rule",
+        "label": "TLS rule",
+        "value": _clip(rule["condition"], 400),
+        "source": "XHackGuard",
+    })
+    items.append({
+        "kind": "safety",
+        "label": "Not performed",
+        "value": EXPOSURE_SAFE_EVIDENCE_NOTE,
+        "source": "XHackGuard",
+    })
+    return items
+
+
+def _tls_remediation(service: ServiceInfo, issue: Dict[str, Any],
+                     rule: Dict[str, Any]) -> Dict[str, Any]:
+    permanent = list(rule.get("permanent") or [])
+    mitigation = list(rule.get("mitigation") or [])
+    if not mitigation:
+        mitigation.append(
+            "Restrict access to the service until the TLS configuration is "
+            "fixed.")
+    verify = [
+        "Re-scan the host and confirm this TLS check passes for the "
+        "service.",
+        "Confirm clients trust the certificate and the presented chain "
+        "covers the expected hostname.",
+        "Confirm the server refuses TLS 1.0 and TLS 1.1 and negotiates TLS "
+        "1.2 or newer.",
+    ]
+    return {
+        "permanent": permanent,
+        "mitigation": mitigation,
+        "verify": verify,
+        "sources": [],
+        "kev_required_action": "",
+        "note": ("No CVE is matched. This card is based on the observed TLS "
+                 "configuration; fixed version numbers do not apply."),
+    }
+
+
+def _build_tls_finding(host: HostResult, port: PortResult,
+                       service: ServiceInfo, issue: Dict[str, Any],
+                       rule_key: str, rule: Dict[str, Any],
+                       observed_text: str) -> Dict[str, Any]:
+    ip = str(host.ip or port.ip or "")
+    endpoint_text = f"{_endpoint(ip, port.port)}/{port.protocol}"
+    confidence = _one_line(issue.get("confidence")).lower()
+    if confidence not in _CONFIDENCE_RANK:
+        confidence = _exposure_confidence(service)
+    reasons = [
+        f"TLS rule for {rule['display']} (no CVE match is required).",
+    ]
+    detail = _clip(issue.get("detail"), 220)
+    if detail:
+        reasons.append(detail)
+    if service.reason:
+        reasons.append(_clip(service.reason, 200))
+    return {
+        "kind": "exposure",
+        "title": rule["title"],
+        "rule": rule_key,
+        "confidence": confidence,
+        "confidence_reasons": list(reasons),
+        "entry_point": _tls_entry_point(host, port, service, rule, issue),
+        "conditions": _tls_conditions(
+            issue, service, rule, endpoint_text),
+        "impact": _tls_impact(issue, service, rule),
+        "safe_evidence": _tls_safe_evidence(
+            service, issue, rule, endpoint_text, observed_text),
+        "remediation": _tls_remediation(service, issue, rule),
+    }
+
+
+def _tls_issue_findings(host: HostResult, port: PortResult,
+                        service: ServiceInfo, observed_text: str
+                        ) -> List[Dict[str, Any]]:
+    tls = service.tls if isinstance(service.tls, dict) else {}
+    issues = tls.get("issues")
+    if not isinstance(issues, list):
+        return []
+    findings: List[Dict[str, Any]] = []
+    seen = set()
+    for issue in issues:
+        if not isinstance(issue, dict):
+            continue
+        rule_key = _one_line(issue.get("rule")).lower()
+        rule = _TLS_RULES.get(rule_key)
+        if rule is None or rule_key in seen:
+            continue
+        seen.add(rule_key)
+        findings.append(_build_tls_finding(
+            host, port, service, issue, rule_key, rule, observed_text))
+    return findings
+
+
 def _build_exposure_finding(host: HostResult, port: PortResult,
                             service: ServiceInfo, rule_key: str,
                             rule: Dict[str, Any], observed_text: str,
@@ -1186,6 +1539,10 @@ def build_entry_paths(hosts: Optional[List[HostResult]], *,
                     _build_finding(host, port, service, match, observed_text)
                     for match in matches if isinstance(match, CveMatch)
                 ]
+            tls_findings = _tls_issue_findings(
+                host, port, service, observed_text)
+            if tls_findings:
+                findings.extend(tls_findings)
             if not findings:
                 rule_key, rule = _exposure_rule(service, port.port)
                 if rule is not None:

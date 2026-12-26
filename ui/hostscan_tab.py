@@ -23,7 +23,11 @@ from hostscan.diff import DiffError
 from hostscan.scanner import (DEFAULT_JITTER, DEFAULT_RATE, DEFAULT_TIMEOUT,
                                DEFAULT_WORKERS)
 from hostscan.scope import MAX_HOSTS_DEFAULT
-from hostscan.service import DEFAULT_CVE_CACHE, DEFAULT_CVE_MAX_AGE_HOURS
+from hostscan.service import (
+    DEFAULT_CVE_CACHE,
+    DEFAULT_CVE_MAX_AGE_HOURS,
+    FAIL_ON_CHOICES,
+)
 from hostscan.gui_backend import (
     HostScanInputError,
     build_entry_rows,
@@ -109,6 +113,8 @@ class HostScanTab(ttk.Frame):
         self.var_out = tk.StringVar()
         self.var_json = tk.StringVar()
         self.var_md = tk.StringVar()
+        self.var_sarif = tk.StringVar()
+        self.var_fail_on = tk.StringVar(value="none")
         self.var_cve = tk.BooleanVar(value=False)
         self.var_cve_offline = tk.BooleanVar(value=False)
         self.var_cve_cache = tk.StringVar(value=DEFAULT_CVE_CACHE)
@@ -170,7 +176,26 @@ class HostScanTab(ttk.Frame):
         self.entry_md.pack(side=LEFT, fill=X, expand=True, padx=(4, 4))
         ttk.Button(row, text="Browse...", command=self._pick_md).pack(side=LEFT)
 
-        # Row 5: CVE cache settings and hint.
+        # Row 5: optional SARIF report path and fail threshold.
+        row = ttk.Frame(self)
+        row.pack(fill=X, pady=(0, 5))
+        ttk.Label(row, text="SARIF report (optional)").pack(side=LEFT)
+        self.entry_sarif = ttk.Entry(row, textvariable=self.var_sarif,
+                                     width=30)
+        self.entry_sarif.pack(side=LEFT, fill=X, expand=True, padx=(4, 4))
+        ttk.Button(row, text="Browse...", command=self._pick_sarif).pack(
+            side=LEFT, padx=(0, 10))
+        ttk.Label(row, text="Fail on").pack(side=LEFT)
+        self.cmb_fail_on = ttk.Combobox(
+            row, textvariable=self.var_fail_on, values=FAIL_ON_CHOICES,
+            state="readonly", width=10)
+        self.cmb_fail_on.pack(side=LEFT, padx=(4, 10))
+        ttk.Label(
+            row,
+            text="kev = CISA KEV; critical..low = CVSS; any = CVE or exposure",
+            style="Dim.TLabel").pack(side=LEFT)
+
+        # Row 6: CVE cache settings and hint.
         row = ttk.Frame(self)
         row.pack(fill=X, pady=(0, 4))
         ttk.Label(row, text="CVE cache").pack(side=LEFT)
@@ -408,6 +433,14 @@ class HostScanTab(ttk.Frame):
         if path:
             self.var_md.set(path)
 
+    def _pick_sarif(self):
+        path = filedialog.asksaveasfilename(
+            title="Choose host scan SARIF report path",
+            defaultextension=".sarif",
+            filetypes=[("SARIF report", "*.sarif"), ("All files", "*.*")])
+        if path:
+            self.var_sarif.set(path)
+
     # ------------------------------------------------------------------ #
     # Run / stop / drain
     # ------------------------------------------------------------------ #
@@ -427,6 +460,8 @@ class HostScanTab(ttk.Frame):
                 out_dir=self.var_out.get(),
                 json_path=self.var_json.get(),
                 md_path=self.var_md.get(),
+                sarif_path=self.var_sarif.get(),
+                fail_on=self.var_fail_on.get(),
                 cve_enabled=bool(self.var_cve.get()),
                 cve_offline=bool(self.var_cve_offline.get()),
                 cve_cache=self.var_cve_cache.get(),
@@ -511,8 +546,14 @@ class HostScanTab(ttk.Frame):
         self.btn_copy.config(state="normal")
         self.progress.stop()
         self._populate_results(result)
-        self.var_status.set(
-            scan_summary_text(result.payload, cancelled=result.cancelled))
+        status = scan_summary_text(result.payload, cancelled=result.cancelled)
+        if result.fail_on:
+            if result.threshold_exceeded:
+                status = (f"FAIL (fail-on={result.fail_on}, "
+                          f"{result.threshold_hits} hit(s)) · " + status)
+            else:
+                status = f"PASS (fail-on={result.fail_on}) · " + status
+        self.var_status.set(status)
         if result.entry_paths:
             self.result_nb.select(self.entry_pane)
         elif result.payload.get("totals", {}).get("open_ports"):

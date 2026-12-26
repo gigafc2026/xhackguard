@@ -35,6 +35,7 @@ from .service import (
     format_endpoint,
     parse_scan_options,
 )
+from .tlscheck import certificate_summary, check_summary
 
 # HostScanner is re-exported here so tests can patch
 # hostscan.cli.HostScanner.scan; execute_scan() uses the same class object.
@@ -42,9 +43,9 @@ from .service import (
 HOSTSCAN_FLAGS = (
     "hostscan_scope", "hostscan_ports", "hostscan_rate", "hostscan_jitter",
     "hostscan_timeout", "hostscan_workers", "hostscan_max_hosts",
-    "hostscan_out", "hostscan_json", "hostscan_md", "hostscan_diff",
-    "hostscan_cve", "hostscan_cve_offline", "hostscan_cve_cache",
-    "hostscan_cve_max_age",
+    "hostscan_out", "hostscan_json", "hostscan_md", "hostscan_sarif",
+    "hostscan_fail_on", "hostscan_diff", "hostscan_cve",
+    "hostscan_cve_offline", "hostscan_cve_cache", "hostscan_cve_max_age",
 )
 
 # Shared constants live in hostscan.service; the names above are re-exported
@@ -86,6 +87,12 @@ def add_arguments(parser) -> None:
                        help="write the host scan or diff JSON report")
     group.add_argument("--hostscan-md", metavar="FILE",
                        help="write the host scan or diff Markdown report")
+    group.add_argument("--hostscan-sarif", metavar="FILE",
+                       help="write the host scan SARIF 2.1.0 report")
+    group.add_argument("--hostscan-fail-on", metavar="LEVEL",
+                       help="exit 1 when a host scan finding meets the level: "
+                            "kev, critical, high, medium, low or any "
+                            "(CVSS for critical..low; any = CVE or exposure)")
     group.add_argument("--hostscan-diff", nargs=2, metavar=("OLD", "NEW"),
                        help="compare two host-report.json files (OLD -> NEW) "
                             "without scanning; show new, removed and changed "
@@ -299,6 +306,8 @@ def cmd_hostscan(args) -> int:
             out_dir=getattr(args, "hostscan_out", None) or "",
             json_path=getattr(args, "hostscan_json", None) or "",
             md_path=getattr(args, "hostscan_md", None) or "",
+            sarif_path=getattr(args, "hostscan_sarif", None) or "",
+            fail_on=getattr(args, "hostscan_fail_on", None) or "",
             cve_enabled=cve_requested,
             cve_offline=bool(getattr(args, "hostscan_cve_offline", False)),
             cve_cache=getattr(args, "hostscan_cve_cache", None),
@@ -383,6 +392,26 @@ def cmd_hostscan(args) -> int:
                 if service.evidence:
                     for line in service.evidence.splitlines()[:2]:
                         print(f"         > {line[:160]}")
+                if service.tls:
+                    tls = service.tls
+                    base = " / ".join(
+                        str(tls.get(key)) for key in
+                        ("version", "cipher", "alpn") if tls.get(key))
+                    if base:
+                        print(f"         TLS: {base}")
+                    cert = tls.get("certificate")
+                    if isinstance(cert, dict) and cert:
+                        print("         TLS certificate: "
+                              + certificate_summary(cert))
+                    weak = [str(item) for item in
+                            (tls.get("weak_protocols") or []) if item]
+                    if weak:
+                        print("         Weak TLS protocols: "
+                              + ", ".join(weak))
+                    for check in tls.get("checks") or []:
+                        if isinstance(check, dict):
+                            print("         TLS check "
+                                  + check_summary(check))
         for error in host.errors:
             print(f"  error: {error}")
 
@@ -395,5 +424,14 @@ def cmd_hostscan(args) -> int:
         print(f"JSON      -> {outcome.json_path}")
     if outcome.md_path is not None:
         print(f"MD        -> {outcome.md_path}")
+    if outcome.sarif_path is not None:
+        print(f"SARIF     -> {outcome.sarif_path}")
+    if outcome.fail_on:
+        if outcome.threshold_exceeded:
+            print(f"FAIL      : fail-on={outcome.fail_on} matched "
+                  f"{outcome.threshold_hits} finding(s)")
+        else:
+            print(f"PASS      : fail-on={outcome.fail_on}; no finding at or "
+                  "above threshold")
     print(f"Artifacts -> {outcome.out_dir}")
-    return 0
+    return 1 if outcome.threshold_exceeded else 0

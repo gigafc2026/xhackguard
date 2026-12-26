@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import socket
+import ssl
 import struct
 import sys
 import unittest
@@ -13,7 +14,7 @@ BASE = Path(__file__).resolve().parents[1]
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-from hostscan import probes  # noqa: E402
+from hostscan import probes, tlscheck  # noqa: E402
 from hostscan.models import (  # noqa: E402
     CONFIDENCE_HIGH,
     CONFIDENCE_LOW,
@@ -21,6 +22,7 @@ from hostscan.models import (  # noqa: E402
     CONFIDENCE_NONE,
 )
 from tests.hostscan_support import (  # noqa: E402
+    FIXTURE_DIR,
     RawTCPServer,
     dns_handler,
     dns_txt_response,
@@ -51,6 +53,11 @@ def dead_port() -> int:
     port = sock.getsockname()[1]
     sock.close()
     return port
+
+
+def fixture_cert_der(name: str = "cert.pem") -> bytes:
+    pem = (FIXTURE_DIR / name).read_text(encoding="ascii")
+    return ssl.PEM_cert_to_DER_cert(pem)
 
 
 class RoleTests(unittest.TestCase):
@@ -290,6 +297,135 @@ class TlsTests(unittest.TestCase):
         self.assertEqual(info.product, "nginx")
         self.assertEqual(info.confidence, CONFIDENCE_HIGH)
 
+    def test_parse_certificate_fields_and_expiry(self):
+        der = fixture_cert_der()
+        cert = tlscheck.parse_certificate(der)
+        self.assertEqual(cert["subject"], "CN=localhost")
+        self.assertEqual(cert["issuer"], "CN=localhost")
+        self.assertEqual(cert["subject_cn"], "localhost")
+        self.assertEqual(cert["san_dns"], ["localhost"])
+        self.assertEqual(cert["san_ip"], ["127.0.0.1"])
+        self.assertTrue(cert["self_signed"])
+        self.assertTrue(cert["not_before"].endswith("Z"))
+        self.assertTrue(cert["not_after"].endswith("Z"))
+        self.assertRegex(cert["sha256"], r"^[0-9a-f]{64}$")
+        self.assertIsNone(tlscheck.parse_certificate(b"not a certificate"))
+
+        valid = tlscheck.inspect_certificate(
+            der, expected_host="localhost", now=0.0)
+        self.assertFalse(valid["expired"])
+        self.assertTrue(valid["hostname_matches"])
+        expired = tlscheck.inspect_certificate(
+            der, expected_host="localhost", now=5_000_000_000.0)
+        self.assertTrue(expired["expired"])
+        self.assertLess(expired["days_until_expiry"], 0)
+        mismatch = tlscheck.inspect_certificate(
+            der, expected_host="wrong.example.com", now=0.0)
+        self.assertFalse(mismatch["hostname_matches"])
+
+    def test_hostname_matching_wildcard_and_ip(self):
+        self.assertTrue(tlscheck.hostname_matches(
+            "www.example.com", ["*.example.com"], []))
+        self.assertFalse(tlscheck.hostname_matches(
+            "example.com", ["*.example.com"], []))
+        self.assertFalse(tlscheck.hostname_matches(
+            "a.b.example.com", ["*.example.com"], []))
+        self.assertTrue(tlscheck.hostname_matches(
+            "localhost", [], [], common_name="localhost"))
+        self.assertTrue(tlscheck.hostname_matches(
+            "127.0.0.1", ["localhost"], ["127.0.0.1"]))
+        self.assertFalse(tlscheck.hostname_matches(
+            "127.0.0.1", ["localhost"], []))
+
+    def test_probe_tls_reports_certificate_checks(self):
+        ctx = tls_context()
+        response = (b"HTTP/1.1 200 OK\r\nServer: nginx/1.24.0\r\n"
+                    b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+        with RawTCPServer(tls_http_handler(ctx, response)) as server:
+            info = probes.probe_tls("127.0.0.1", server.port,
+                                    hostname="localhost", timeout=1.5)
+        cert = info.tls["certificate"]
+        self.assertEqual(cert["subject"], "CN=localhost")
+        self.assertTrue(cert["self_signed"])
+        self.assertFalse(cert["expired"])
+        self.assertTrue(cert["hostname_matches"])
+        self.assertEqual(info.tls["weak_protocols"], [])
+        checks = {item["id"]: item for item in info.tls["checks"]}
+        self.assertEqual(checks["expired"]["status"], "ok")
+        self.assertEqual(checks["self-signed"]["status"], "issue")
+        self.assertEqual(checks["hostname"]["status"], "ok")
+        self.assertEqual(checks["weak-protocol"]["status"], "ok")
+        rules = {item["rule"] for item in info.tls["issues"]}
+        self.assertIn("tls-self-signed", rules)
+        self.assertNotIn("tls-expired", rules)
+        self.assertNotIn("tls-hostname-mismatch", rules)
+        self.assertNotIn("tls-weak-protocol", rules)
+
+    def test_probe_tls_flags_hostname_mismatch(self):
+        ctx = tls_context()
+        with RawTCPServer(tls_http_handler(
+                ctx, b"", close_after_handshake=True)) as server:
+            info = probes.probe_tls("127.0.0.1", server.port,
+                                    hostname="wrong.example.com", timeout=1.5)
+        cert = info.tls["certificate"]
+        self.assertFalse(cert["hostname_matches"])
+        self.assertEqual(cert["hostname"], "wrong.example.com")
+        checks = {item["id"]: item for item in info.tls["checks"]}
+        self.assertEqual(checks["hostname"]["status"], "issue")
+        self.assertIn("wrong.example.com", checks["hostname"]["detail"])
+        issues = {item["rule"]: item for item in info.tls["issues"]}
+        self.assertIn("tls-hostname-mismatch", issues)
+        self.assertIn("wrong.example.com", issues[
+            "tls-hostname-mismatch"]["detail"])
+
+    def test_probe_tls_flags_expired_certificate(self):
+        ctx = tls_context(FIXTURE_DIR / "expired_cert.pem",
+                          FIXTURE_DIR / "expired_key.pem")
+        with RawTCPServer(tls_http_handler(
+                ctx, b"", close_after_handshake=True)) as server:
+            info = probes.probe_tls("127.0.0.1", server.port,
+                                    hostname="localhost", timeout=1.5)
+        cert = info.tls["certificate"]
+        self.assertTrue(cert["expired"])
+        self.assertEqual(cert["not_after"], "2021-01-01T00:00:00Z")
+        self.assertLess(cert["days_until_expiry"], 0)
+        checks = {item["id"]: item for item in info.tls["checks"]}
+        self.assertEqual(checks["expired"]["status"], "issue")
+        self.assertIn("2021-01-01T00:00:00Z", checks["expired"]["detail"])
+        issues = {item["rule"] for item in info.tls["issues"]}
+        self.assertIn("tls-expired", issues)
+
+    def test_probe_tls_flags_weak_protocols(self):
+        modern_and_legacy = tls_context()
+        modern_and_legacy.minimum_version = ssl.TLSVersion.TLSv1
+        modern_and_legacy.set_ciphers("ALL:@SECLEVEL=0")
+        with RawTCPServer(tls_http_handler(
+                modern_and_legacy, b"",
+                close_after_handshake=True)) as server:
+            info = probes.probe_tls("127.0.0.1", server.port,
+                                    hostname="localhost", timeout=1.5)
+        self.assertTrue(info.tls["version"].startswith("TLS"))
+        self.assertEqual(info.tls["weak_protocols"], ["TLSv1.1"])
+        checks = {item["id"]: item for item in info.tls["checks"]}
+        self.assertEqual(checks["weak-protocol"]["status"], "issue")
+        self.assertIn("TLSv1.1", checks["weak-protocol"]["detail"])
+        issues = {item["rule"] for item in info.tls["issues"]}
+        self.assertIn("tls-weak-protocol", issues)
+
+        legacy_only = tls_context()
+        legacy_only.minimum_version = ssl.TLSVersion.TLSv1
+        legacy_only.maximum_version = ssl.TLSVersion.TLSv1_1
+        legacy_only.set_ciphers("ALL:@SECLEVEL=0")
+        with RawTCPServer(tls_http_handler(
+                legacy_only, b"", close_after_handshake=True)) as server:
+            legacy_info = probes.probe_tls(
+                "127.0.0.1", server.port, hostname="localhost",
+                timeout=1.5)
+        self.assertEqual(legacy_info.tls["version"], "TLSv1.1")
+        self.assertEqual(legacy_info.tls["weak_protocols"], ["TLSv1.1"])
+        self.assertIn("tls-weak-protocol",
+                      {item["rule"] for item in legacy_info.tls["issues"]})
+
 
 class SmbTests(unittest.TestCase):
     def test_build_smb2_negotiate(self):
@@ -445,6 +581,9 @@ class WinRmTests(unittest.TestCase):
         self.assertEqual(info.version, "2.0")
         self.assertTrue(info.tls.get("version", "").startswith("TLS"))
         self.assertIn("TLS", info.evidence)
+        self.assertTrue(info.tls["certificate"]["self_signed"])
+        self.assertIn("tls-self-signed",
+                      {item["rule"] for item in info.tls["issues"]})
 
 
 class MysqlTests(unittest.TestCase):

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional
 
+from . import HOST_SCAN_NAME, HOST_SCAN_VERSION
 from .models import (
     CONFIDENCE_HIGH,
     CONFIDENCE_LOW,
@@ -13,6 +15,25 @@ from .models import (
     HostScanReport,
     iso_utc,
 )
+from .tlscheck import certificate_summary
+
+FAIL_ON_LEVELS = ("kev", "critical", "high", "medium", "low", "any")
+FAIL_ON_CHOICES = ("none",) + FAIL_ON_LEVELS
+_SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
+_SARIF_INFO_URI = "https://github.com/gigafc2026/xhackguard"
+_SARIF_LEVEL = {
+    "critical": "error",
+    "high": "error",
+    "medium": "warning",
+    "low": "note",
+}
+_SEVERITY_ORDER = {"low": 1, "medium": 2, "high": 3, "critical": 4}
+_SECURITY_SEVERITY = {
+    "critical": "9.5",
+    "high": "8.0",
+    "medium": "5.5",
+    "low": "3.0",
+}
 
 
 def write_json(report: HostScanReport, path) -> None:
@@ -285,12 +306,7 @@ def _entry_paths_section(report: HostScanReport) -> list:
                 f"{_cell(visible.get('banner'), 400)}")
         tls = visible.get("tls") or {}
         if isinstance(tls, dict) and tls:
-            tls_text = " / ".join(
-                str(item) for item in (
-                    tls.get("version"), tls.get("cipher"),
-                    tls.get("alpn")) if item)
-            if tls_text:
-                lines.append(f"- TLS: {_cell(tls_text, 240)}")
+            lines += _tls_markdown_lines(tls)
         lines.append("")
         for finding in path.get("findings") or []:
             cve_id = (finding.get("cve_id") or finding.get("title")
@@ -403,6 +419,40 @@ def _entry_paths_section(report: HostScanReport) -> list:
     return lines
 
 
+def _tls_markdown_lines(tls: Dict[str, Any],
+                        prefix: str = "- ") -> List[str]:
+    if not isinstance(tls, dict) or not tls:
+        return []
+    lines: List[str] = []
+    tls_text = " / ".join(
+        str(item) for item in (
+            tls.get("version"), tls.get("cipher"),
+            tls.get("alpn")) if item)
+    if tls_text:
+        lines.append(f"{prefix}TLS: {_cell(tls_text, 240)}")
+    certificate = tls.get("certificate")
+    if isinstance(certificate, dict) and certificate:
+        lines.append(
+            f"{prefix}TLS certificate: "
+            f"{_cell(certificate_summary(certificate), 500)}")
+    weak = [str(item) for item in (tls.get("weak_protocols") or [])
+            if item]
+    if weak:
+        lines.append(
+            f"{prefix}Weak TLS protocols: {_cell(', '.join(weak), 200)}")
+    checks = tls.get("checks")
+    if isinstance(checks, list):
+        for check in checks:
+            if not isinstance(check, dict):
+                continue
+            check_id = _cell(check.get("id") or "check", 40)
+            status = _cell(check.get("status") or "unknown", 20)
+            detail = _cell(check.get("detail"), 300)
+            lines.append(
+                f"{prefix}TLS check {check_id}: **{status}** - {detail}")
+    return lines
+
+
 def write_markdown(report: HostScanReport, path) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -489,13 +539,7 @@ def write_markdown(report: HostScanReport, path) -> None:
                 f"- Reason: {_cell(service.reason, 400)}",
             ]
             if service.tls:
-                tls = service.tls
-                tls_text = " / ".join(
-                    str(item) for item in (
-                        tls.get("version"), tls.get("cipher"),
-                        tls.get("alpn")) if item)
-                if tls_text:
-                    lines.append(f"- TLS: {tls_text}")
+                lines += _tls_markdown_lines(service.tls)
             for key in ("selected_protocol", "failure_code", "smb_dialect",
                         "smb_security_mode", "ssh_protocol", "software"):
                 value = service.details.get(key) if service.details else None
@@ -517,3 +561,334 @@ def write_markdown(report: HostScanReport, path) -> None:
         lines += [f"- {note}" for note in report.notes]
         lines.append("")
     target.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+
+
+# --------------------------------------------------------------------------- #
+# SARIF and fail thresholds
+# --------------------------------------------------------------------------- #
+def _number(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _string_list(value: Any) -> List[str]:
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [str(item).strip() for item in value if str(item).strip()]
+
+
+def _cvss_severity(score: Any) -> str:
+    number = _number(score)
+    if number is None or number <= 0:
+        return ""
+    if number >= 9.0:
+        return "critical"
+    if number >= 7.0:
+        return "high"
+    if number >= 4.0:
+        return "medium"
+    return "low"
+
+
+def _finding_severity(finding: Dict[str, Any]) -> str:
+    impact = finding.get("impact")
+    if not isinstance(impact, dict):
+        return ""
+    severity = str(impact.get("cvss_severity") or "").strip().lower()
+    if severity in _SEVERITY_ORDER:
+        return severity
+    return _cvss_severity(impact.get("cvss_score"))
+
+
+def _finding_matches(finding: Dict[str, Any], threshold: str) -> bool:
+    impact = finding.get("impact")
+    if not isinstance(impact, dict):
+        impact = {}
+    if threshold == "any":
+        return True
+    if threshold == "kev":
+        return bool(impact.get("kev"))
+    rank = _SEVERITY_ORDER.get(threshold, 0)
+    severity = _finding_severity(finding)
+    return _SEVERITY_ORDER.get(severity, 0) >= rank > 0
+
+
+def evaluate_fail_on(payload: Dict[str, Any], fail_on: str) -> Dict[str, Any]:
+    """Count findings that meet the selected fail threshold."""
+    threshold = str(fail_on or "").strip().lower()
+    if threshold in ("", "none"):
+        threshold = ""
+    elif threshold not in FAIL_ON_LEVELS:
+        raise ValueError(
+            "fail-on must be one of: none, " + ", ".join(FAIL_ON_LEVELS))
+    hits = 0
+    total = 0
+    for path in payload.get("entry_paths") or []:
+        for finding in path.get("findings") or []:
+            total += 1
+            if threshold and _finding_matches(finding, threshold):
+                hits += 1
+    return {
+        "threshold": threshold,
+        "exceeded": bool(threshold and hits > 0),
+        "hits": hits,
+        "total_findings": total,
+    }
+
+
+def _finding_rule_id(finding: Dict[str, Any]) -> str:
+    cve_id = str(finding.get("cve_id") or "").strip()
+    if cve_id:
+        return cve_id
+    rule_key = str(finding.get("rule") or "").strip() or "exposure"
+    return f"hostscan:exposure:{rule_key}"
+
+
+def _finding_title(finding: Dict[str, Any]) -> str:
+    cve_id = str(finding.get("cve_id") or "").strip()
+    if cve_id:
+        return cve_id
+    return str(finding.get("title") or _finding_rule_id(finding)).strip()
+
+
+def _finding_kind(finding: Dict[str, Any]) -> str:
+    return "exposure" if finding.get("kind") == "exposure" else "cve"
+
+
+def _finding_impact(finding: Dict[str, Any]) -> Dict[str, Any]:
+    impact = finding.get("impact")
+    return impact if isinstance(impact, dict) else {}
+
+
+def _finding_security_severity(finding: Dict[str, Any],
+                               severity: str) -> str:
+    score = _number(_finding_impact(finding).get("cvss_score"))
+    if score is not None and score > 0:
+        return f"{score:.1f}"
+    return _SECURITY_SEVERITY.get(severity, "")
+
+
+def _finding_help(finding: Dict[str, Any]) -> str:
+    parts: List[str] = []
+    remediation = finding.get("remediation")
+    if isinstance(remediation, dict):
+        for label, key in (("Permanent fix", "permanent"),
+                           ("Temporary mitigation", "mitigation"),
+                           ("Verify after fix", "verify")):
+            items = _string_list(remediation.get(key))
+            if items:
+                parts.append(label + ":\n" + "\n".join(
+                    f"- {item}" for item in items))
+        note = str(remediation.get("note") or "").strip()
+        if note:
+            parts.append(note)
+    entry = finding.get("entry_point")
+    if isinstance(entry, dict):
+        note = str(entry.get("note") or "").strip()
+        if note:
+            parts.append("Note: " + note)
+    return "\n\n".join(parts) or "Review the finding."
+
+
+def _endpoint_label(path: Dict[str, Any]) -> str:
+    host = str(path.get("host") or path.get("ip") or "unknown").strip()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port = path.get("port")
+    protocol = str(path.get("protocol") or "tcp").strip().lower()
+    return f"{host}:{port}/{protocol}"
+
+
+def _artifact_uri(path: Dict[str, Any]) -> str:
+    host = str(path.get("host") or path.get("ip") or "unknown").strip()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port = path.get("port")
+    protocol = str(path.get("protocol") or "tcp").strip().lower()
+    return f"hostscan://{host}/{port}/{protocol}"
+
+
+def _finding_message(finding: Dict[str, Any], path: Dict[str, Any]) -> str:
+    endpoint = _endpoint_label(path)
+    service = str(path.get("service") or "service").strip()
+    confidence = str(finding.get("confidence") or "unknown").strip()
+    cve_id = str(finding.get("cve_id") or "").strip()
+    if cve_id:
+        summary = str(_finding_impact(finding).get("summary") or "").strip()
+        text = (f"{cve_id} matches {service} on {endpoint} "
+                f"(finding confidence: {confidence}).")
+        if summary:
+            text += " " + summary
+    else:
+        title = _finding_title(finding)
+        text = (f"{title} on {endpoint} ({service}) - "
+                f"finding confidence: {confidence}.")
+    return text[:2000]
+
+
+def _sarif_level(finding: Dict[str, Any], severity: str) -> str:
+    if severity in _SARIF_LEVEL:
+        return _SARIF_LEVEL[severity]
+    if _finding_kind(finding) == "exposure":
+        confidence = str(finding.get("confidence") or "").strip().lower()
+        return "note" if confidence == "low" else "warning"
+    return "warning"
+
+
+def _fingerprint(rule_id: str, path: Dict[str, Any]) -> str:
+    seed = "|".join(str(value) for value in (
+        path.get("host") or "", path.get("ip") or "", path.get("port") or "",
+        str(path.get("protocol") or "tcp").lower(), rule_id))
+    return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:32]
+
+
+def _rule_from_finding(finding: Dict[str, Any], rule_id: str) -> Dict[str, Any]:
+    severity = _finding_severity(finding)
+    impact = _finding_impact(finding)
+    kind = _finding_kind(finding)
+    level = _sarif_level(finding, severity)
+    title = _finding_title(finding)
+    description = (str(impact.get("summary") or "").strip()
+                   or str((finding.get("entry_point") or {}).get("summary")
+                          or "").strip()
+                   or title)
+    help_text = _finding_help(finding)[:4000]
+    cwes = _string_list(impact.get("cwes"))
+    tags = ["hostscan", kind] + cwes
+    if impact.get("kev"):
+        tags.append("kev")
+    name = title if title.startswith("CVE-") else "".join(
+        word.capitalize() for word in title.split()) or "Exposure"
+    properties: Dict[str, Any] = {
+        "tags": tags,
+        "severity": severity or ("exposure" if kind == "exposure" else "unknown"),
+    }
+    security = _finding_security_severity(finding, severity)
+    if security:
+        properties["security-severity"] = security
+    return {
+        "id": rule_id,
+        "name": name,
+        "shortDescription": {"text": title[:200]},
+        "fullDescription": {"text": description[:1000]},
+        "defaultConfiguration": {"level": level},
+        "help": {"text": help_text, "markdown": help_text},
+        "properties": properties,
+    }
+
+
+def _result_from_finding(finding: Dict[str, Any], path: Dict[str, Any],
+                         rule_id: str) -> Dict[str, Any]:
+    severity = _finding_severity(finding)
+    impact = _finding_impact(finding)
+    kind = _finding_kind(finding)
+    cve_id = str(finding.get("cve_id") or "").strip()
+    endpoint = _endpoint_label(path)
+    host = str(path.get("host") or path.get("ip") or "").strip()
+    ip = str(path.get("ip") or "").strip()
+    protocol = str(path.get("protocol") or "tcp").strip().lower()
+    properties: Dict[str, Any] = {
+        "kind": kind,
+        "confidence": str(finding.get("confidence") or ""),
+        "severity": severity or "",
+        "host": host,
+        "ip": ip,
+        "port": path.get("port"),
+        "protocol": protocol,
+        "service": str(path.get("service") or ""),
+        "entry_path_rank": path.get("rank"),
+        "finding_rank": finding.get("rank"),
+        "kev": bool(impact.get("kev")),
+    }
+    if cve_id:
+        properties["cve_id"] = cve_id
+    cwes = _string_list(impact.get("cwes"))
+    if cwes:
+        properties["cwes"] = cwes
+    score = _number(impact.get("cvss_score"))
+    if score is not None:
+        properties["cvss_score"] = score
+    cvss_severity = str(impact.get("cvss_severity") or "").strip()
+    if cvss_severity:
+        properties["cvss_severity"] = cvss_severity
+    epss = impact.get("epss")
+    if isinstance(epss, dict):
+        epss_score = _number(epss.get("score"))
+        if epss_score is not None:
+            properties["epss_score"] = epss_score
+    entry = finding.get("entry_point")
+    if isinstance(entry, dict) and entry.get("target"):
+        properties["target"] = str(entry.get("target"))
+    logical_name = endpoint
+    return {
+        "ruleId": rule_id,
+        "level": _sarif_level(finding, severity),
+        "message": {"text": _finding_message(finding, path)},
+        "locations": [{
+            "physicalLocation": {
+                "artifactLocation": {"uri": _artifact_uri(path)},
+            },
+            "logicalLocations": [{
+                "name": logical_name,
+                "kind": "resource",
+            }],
+        }],
+        "partialFingerprints": {
+            "xhackguard/hostscan/v1": _fingerprint(rule_id, path),
+        },
+        "properties": properties,
+    }
+
+
+def build_sarif(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Build a SARIF 2.1.0 document from a host scan report dictionary."""
+    rules: Dict[str, Dict[str, Any]] = {}
+    results: List[Dict[str, Any]] = []
+    for path in payload.get("entry_paths") or []:
+        for finding in path.get("findings") or []:
+            rule_id = _finding_rule_id(finding)
+            if rule_id not in rules:
+                rules[rule_id] = _rule_from_finding(finding, rule_id)
+            results.append(_result_from_finding(finding, path, rule_id))
+    invocation: Dict[str, Any] = {"executionSuccessful": True}
+    generated = str(payload.get("generated_at") or "").strip()
+    if generated:
+        invocation["endTimeUtc"] = generated
+    return {
+        "$schema": _SARIF_SCHEMA,
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {
+                "driver": {
+                    "name": str(payload.get("tool") or HOST_SCAN_NAME),
+                    "informationUri": _SARIF_INFO_URI,
+                    "version": HOST_SCAN_VERSION,
+                    "rules": list(rules.values()),
+                },
+            },
+            "results": results,
+            "invocations": [invocation],
+            "properties": {
+                "target": str(payload.get("target") or ""),
+                "total_findings": len(results),
+            },
+        }],
+    }
+
+
+def render_sarif(payload: Dict[str, Any]) -> str:
+    """Return the SARIF JSON text for a host scan report dictionary."""
+    return json.dumps(build_sarif(payload), indent=2, ensure_ascii=False) + "\n"
+
+
+def write_sarif(report: Any, path) -> None:
+    """Write a SARIF 2.1.0 report for a HostScanReport or payload dict."""
+    payload = (report.to_dict() if isinstance(report, HostScanReport)
+               else report)
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(render_sarif(payload), encoding="utf-8")

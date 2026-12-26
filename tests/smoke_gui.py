@@ -76,6 +76,8 @@ def main() -> int:
                 ("host ports entry", app.hostscan_tab.entry_ports),
                 ("host json path entry", app.hostscan_tab.entry_json),
                 ("host md path entry", app.hostscan_tab.entry_md),
+                ("host sarif path entry", app.hostscan_tab.entry_sarif),
+                ("host fail-on selector", app.hostscan_tab.cmb_fail_on),
                 ("host port tree", app.hostscan_tab.port_tree),
                 ("jalur masuk tree", app.hostscan_tab.entry_tree),
                 ("host log text", app.hostscan_tab.log_text),

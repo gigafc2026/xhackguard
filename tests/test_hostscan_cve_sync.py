@@ -460,6 +460,80 @@ class HostScanCveCliTests(unittest.TestCase):
         self.assertIn("top=CVE-2024-6387", printed)
         self.assertIn("Artifacts ->", printed)
 
+    def test_cli_sarif_and_fail_on_kev_threshold(self):
+        banner = b"SSH-2.0-OpenSSH_9.6p1\r\n"
+        server = RawTCPServer(lambda conn: conn.sendall(banner))
+        self.addCleanup(server.close)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cache_dir = tmp_path / "cve-cache"
+            prepare_cache(cache_dir, now=time.time())
+            out = tmp_path / "scan"
+            sarif_path = tmp_path / "reports" / "scan.sarif"
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(stdout), \
+                    contextlib.redirect_stderr(stderr):
+                code = main.main([
+                    "--hostscan", "127.0.0.1",
+                    "--hostscan-ports", str(server.port),
+                    "--hostscan-rate", "50",
+                    "--hostscan-timeout", "1",
+                    "--hostscan-workers", "2",
+                    "--hostscan-out", str(out),
+                    "--hostscan-sarif", str(sarif_path),
+                    "--hostscan-fail-on", "kev",
+                    "--hostscan-cve", "--hostscan-cve-offline",
+                    "--hostscan-cve-cache", str(cache_dir),
+                ])
+            self.assertEqual(code, 1, stderr.getvalue())
+            printed = stdout.getvalue()
+            self.assertIn(f"SARIF     -> {sarif_path}", printed)
+            self.assertIn(
+                "FAIL      : fail-on=kev matched 1 finding(s)", printed)
+            sarif = json.loads(sarif_path.read_text(encoding="utf-8"))
+            run = sarif["runs"][0]
+            self.assertEqual(len(run["results"]), 1)
+            result = run["results"][0]
+            self.assertEqual(result["ruleId"], "CVE-2024-6387")
+            self.assertEqual(result["level"], "error")
+            props = result["properties"]
+            self.assertTrue(props["kev"])
+            self.assertEqual(props["confidence"], "high")
+            self.assertEqual(props["cvss_score"], 8.1)
+            self.assertEqual(props["cwes"], ["CWE-362", "CWE-364"])
+            self.assertAlmostEqual(props["epss_score"], 0.97443,
+                                   places=5)
+            rule = run["tool"]["driver"]["rules"][0]
+            self.assertEqual(rule["id"], "CVE-2024-6387")
+            self.assertEqual(rule["properties"]["security-severity"],
+                             "8.1")
+            self.assertIn("kev", rule["properties"]["tags"])
+            self.assertIn("CISA KEV required action",
+                          rule["help"]["text"])
+            self.assertIn("Upgrade or patch OpenSSH 9.6p1",
+                          rule["help"]["text"])
+
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(stdout), \
+                    contextlib.redirect_stderr(stderr):
+                code = main.main([
+                    "--hostscan", "127.0.0.1",
+                    "--hostscan-ports", str(server.port),
+                    "--hostscan-rate", "50",
+                    "--hostscan-timeout", "1",
+                    "--hostscan-workers", "2",
+                    "--hostscan-out", str(tmp_path / "scan2"),
+                    "--hostscan-fail-on", "critical",
+                    "--hostscan-cve", "--hostscan-cve-offline",
+                    "--hostscan-cve-cache", str(cache_dir),
+                ])
+            self.assertEqual(code, 0, stderr.getvalue())
+            self.assertIn(
+                "PASS      : fail-on=critical; no finding at or above "
+                "threshold", stdout.getvalue())
+
     def test_cli_offline_missing_cache_prints_feed_warning(self):
         banner = b"SSH-2.0-OpenSSH_9.6p1\r\n"
         server = RawTCPServer(lambda conn: conn.sendall(banner))

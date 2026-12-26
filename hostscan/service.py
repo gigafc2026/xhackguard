@@ -52,6 +52,8 @@ DEFAULT_CVE_CACHE = "cve_cache"
 DEFAULT_CVE_MAX_AGE_HOURS = 24.0
 MIN_CVE_MAX_AGE_HOURS = 0.01
 MAX_CVE_MAX_AGE_HOURS = 8760.0
+FAIL_ON_LEVELS = report_writer.FAIL_ON_LEVELS
+FAIL_ON_CHOICES = report_writer.FAIL_ON_CHOICES
 
 TARGET_REQUIRED = (
     "Enter a target hostname, IP address, or CIDR range you own.")
@@ -61,8 +63,9 @@ NOTES = (
     "this machine.",
     "No exploitation, authentication, brute force or state changes are "
     "performed.",
-    "TLS certificates are not verified or inspected in stage 1; the TLS "
-    "handshake and protocol/HTTP banner are read.",
+    "TLS certificates are inspected from the handshake (expiry, self-signed, "
+    "hostname match, weak protocol support); no trust chain verification or "
+    "target change is performed.",
     "Service and version labels carry confidence levels; low means a "
     "standard-port hint only.",
 )
@@ -105,6 +108,8 @@ class ScanOptions:
     out_dir: str = ""
     json_path: str = ""
     md_path: str = ""
+    sarif_path: str = ""
+    fail_on: str = ""
     cve_enabled: bool = False
     cve_offline: bool = False
     cve_cache: str = DEFAULT_CVE_CACHE
@@ -123,6 +128,10 @@ class ScanOutcome:
     cancelled: bool = False
     json_path: Optional[Path] = None
     md_path: Optional[Path] = None
+    sarif_path: Optional[Path] = None
+    fail_on: str = ""
+    threshold_exceeded: bool = False
+    threshold_hits: int = 0
 
 
 @dataclass
@@ -170,6 +179,8 @@ def parse_scan_options(
     out_dir: str = "",
     json_path: Any = "",
     md_path: Any = "",
+    sarif_path: Any = "",
+    fail_on: Any = "",
     cve_enabled: bool = False,
     cve_offline: bool = False,
     cve_cache: Any = "",
@@ -203,6 +214,15 @@ def parse_scan_options(
     cve_age_value = _parse_bounded(
         cve_max_age, DEFAULT_CVE_MAX_AGE_HOURS, MIN_CVE_MAX_AGE_HOURS,
         MAX_CVE_MAX_AGE_HOURS, "CVE max age", "cve_max_age")
+    fail_raw = str(fail_on or "").strip().lower()
+    if fail_raw in ("", "none"):
+        fail_on_value = ""
+    elif fail_raw in FAIL_ON_LEVELS:
+        fail_on_value = fail_raw
+    else:
+        detail = "must be one of: none, " + ", ".join(FAIL_ON_LEVELS)
+        raise ScanInputError(
+            f"Fail on {detail}", field="fail_on", detail=detail) from None
 
     base = Path(base_dir).expanduser() if base_dir else None
     offline = bool(cve_offline)
@@ -218,6 +238,8 @@ def parse_scan_options(
         out_dir=str(out_dir or "").strip(),
         json_path=str(json_path or "").strip(),
         md_path=str(md_path or "").strip(),
+        sarif_path=str(sarif_path or "").strip(),
+        fail_on=fail_on_value,
         cve_enabled=bool(cve_enabled or offline),
         cve_offline=offline,
         cve_cache=str(cve_cache or "").strip() or DEFAULT_CVE_CACHE,
@@ -394,6 +416,8 @@ def execute_scan(
                    if options.json_path else None)
     custom_md = (resolve_against(base_dir, options.md_path)
                  if options.md_path else None)
+    custom_sarif = (resolve_against(base_dir, options.sarif_path)
+                    if options.sarif_path else None)
     write_target = folder
     try:
         folder.mkdir(parents=True, exist_ok=True)
@@ -405,21 +429,30 @@ def execute_scan(
         if custom_md is not None:
             write_target = custom_md
             report_writer.write_markdown(report, custom_md)
+        if custom_sarif is not None:
+            write_target = custom_sarif
+            report_writer.write_sarif(report, custom_sarif)
     except OSError as exc:
         raise ScanInputError(
             f"Cannot write reports to {write_target}: {exc}", field="output",
             detail=str(exc)) from None
 
+    payload = report.to_dict()
+    threshold = report_writer.evaluate_fail_on(payload, options.fail_on)
     return ScanOutcome(
         report=report,
         out_dir=folder,
-        payload=report.to_dict(),
+        payload=payload,
         entry_paths=entry_paths,
         entry_summary=entry_summary,
         cve_summary=cve_summary,
         cancelled=cancelled,
         json_path=custom_json,
         md_path=custom_md,
+        sarif_path=custom_sarif,
+        fail_on=options.fail_on,
+        threshold_exceeded=bool(threshold.get("exceeded")),
+        threshold_hits=int(threshold.get("hits") or 0),
     )
 
 

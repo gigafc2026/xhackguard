@@ -550,6 +550,229 @@ class EntryPathReportTests(unittest.TestCase):
         self.assertNotIn("## CVE matches", md)
 
 
+class TlsEntryPathTests(unittest.TestCase):
+    def _issues(self):
+        return [
+            {
+                "rule": "tls-expired",
+                "title": "TLS certificate expired",
+                "detail": ("Certificate expired at 2021-01-01T00:00:00Z."),
+                "confidence": CONFIDENCE_HIGH,
+                "check": "expired",
+            },
+            {
+                "rule": "tls-self-signed",
+                "title": "Self-signed TLS certificate",
+                "detail": ("Certificate subject and issuer are both "
+                           "CN=localhost; it is self-signed."),
+                "confidence": CONFIDENCE_HIGH,
+                "check": "self-signed",
+            },
+            {
+                "rule": "tls-hostname-mismatch",
+                "title": "TLS certificate hostname mismatch",
+                "detail": ("Certificate names (DNS:localhost, IP:127.0.0.1) "
+                           "do not match vps.example.com."),
+                "confidence": CONFIDENCE_HIGH,
+                "check": "hostname",
+            },
+            {
+                "rule": "tls-weak-protocol",
+                "title": "Weak TLS protocol supported",
+                "detail": "Server accepted weak TLS protocol(s): TLSv1.1.",
+                "confidence": CONFIDENCE_HIGH,
+                "check": "weak-protocol",
+            },
+        ]
+
+    def _service(self, issues=None):
+        return ServiceInfo(
+            name="https", product="nginx", version="1.24.0",
+            confidence=CONFIDENCE_HIGH, version_confidence=CONFIDENCE_HIGH,
+            reason=("TLS handshake succeeded (TLSv1.3 / TLS_AES_256_GCM_SHA384); "
+                    "HTTP 1.1 response read (status 200); Server header: "
+                    "nginx/1.24.0"),
+            evidence=("TLS: TLSv1.3 / TLS_AES_256_GCM_SHA384\n"
+                      "HTTP/1.1 200 OK\nServer: nginx/1.24.0"),
+            tls={
+                "version": "TLSv1.3",
+                "cipher": "TLS_AES_256_GCM_SHA384",
+                "alpn": "h2",
+                "certificate": {
+                    "subject": "CN=localhost",
+                    "issuer": "CN=localhost",
+                    "subject_cn": "localhost",
+                    "issuer_cn": "localhost",
+                    "serial": "24015CAF3913AA05",
+                    "sha256": "ab" * 32,
+                    "not_before": "2020-01-01T00:00:00Z",
+                    "not_after": "2021-01-01T00:00:00Z",
+                    "san_dns": ["localhost"],
+                    "san_ip": ["127.0.0.1"],
+                    "self_signed": True,
+                    "expired": True,
+                    "days_until_expiry": -100,
+                    "hostname": "vps.example.com",
+                    "hostname_matches": False,
+                },
+                "weak_protocols": ["TLSv1.1"],
+                "checks": [
+                    {"id": "expired", "status": "issue",
+                     "detail": "Certificate expired at 2021-01-01T00:00:00Z."},
+                    {"id": "self-signed", "status": "issue",
+                     "detail": "Certificate is self-signed."},
+                    {"id": "hostname", "status": "issue",
+                     "detail": "Certificate hostname does not match."},
+                    {"id": "weak-protocol", "status": "issue",
+                     "detail": ("Server accepted weak TLS protocol(s): "
+                                "TLSv1.1.")},
+                ],
+                "issues": self._issues() if issues is None else issues,
+            },
+            details={"server_header": "nginx/1.24.0"},
+        )
+
+    def test_tls_issues_build_entry_path_findings_and_report(self):
+        host = HostResult(target="vps.example.com", host="vps.example.com",
+                          ip="203.0.113.10")
+        host.ports = [PortResult(
+            ip="203.0.113.10", port=443,
+            service=self._service())]
+        paths = build_entry_paths([host], observed_at=OBSERVED_AT)
+        summary = summarize_entry_paths(paths)
+
+        self.assertEqual(len(paths), 1)
+        card = paths[0]
+        self.assertEqual(card["port"], 443)
+        self.assertEqual(card["service"], "https nginx 1.24.0")
+        self.assertEqual(card["confidence"], CONFIDENCE_HIGH)
+        findings = card["findings"]
+        self.assertEqual(len(findings), 4)
+        by_rule = {finding["rule"]: finding for finding in findings}
+        self.assertEqual(set(by_rule), {
+            "tls-expired", "tls-self-signed", "tls-hostname-mismatch",
+            "tls-weak-protocol",
+        })
+        for rule_key, finding in by_rule.items():
+            self.assertEqual(finding["kind"], "exposure")
+            self.assertNotIn("cve_id", finding)
+            self.assertEqual(finding["confidence"], CONFIDENCE_HIGH)
+            entry = finding["entry_point"]
+            self.assertEqual(entry["status"], "candidate")
+            self.assertEqual(entry["target"],
+                             "https://vps.example.com:443/")
+            self.assertIn("TLS finding", entry["summary"])
+            self.assertIn("without a CVE match", entry["summary"])
+            self.assertIn("Not confirmed by exploitation", entry["note"])
+            statuses = [item["status"] for item in finding["conditions"]]
+            self.assertEqual(statuses.count("observed"), 2)
+            self.assertEqual(statuses.count("unknown"), 2)
+            self.assertEqual(statuses.count("not_applicable"), 1)
+            texts = " ".join(item["text"]
+                             for item in finding["conditions"])
+            self.assertIn("TLS check reported:", texts)
+            self.assertNotIn("..", texts)
+            impact = finding["impact"]
+            self.assertIsNone(impact["cvss_score"])
+            self.assertIsNone(impact["kev"])
+            self.assertIsNone(impact["epss"])
+            self.assertIn("Observed:", " ".join(impact["basis"]))
+            self.assertIn("TLS evidence: TLS version: TLSv1.3",
+                          " ".join(impact["basis"]))
+            self.assertIn("read-only handshake", impact["note"])
+            evidence = _evidence_by_label(finding)
+            self.assertIn("TLS observation", evidence)
+            self.assertIn("TLS certificate", evidence)
+            self.assertIn("CN=localhost", evidence["TLS certificate"]["value"])
+            self.assertIn("TLS checks", evidence)
+            self.assertIn("TLS finding", evidence)
+            self.assertIn("No exploit payload",
+                          evidence["Not performed"]["value"])
+            self.assertNotIn("Version match", evidence)
+            remediation = finding["remediation"]
+            self.assertTrue(remediation["permanent"])
+            self.assertTrue(remediation["mitigation"])
+            self.assertEqual(len(remediation["verify"]), 3)
+            self.assertEqual(remediation["sources"], [])
+            self.assertIn("No CVE is matched", remediation["note"])
+        self.assertIn("Install a renewed certificate",
+                      " ".join(by_rule["tls-expired"]["remediation"][
+                          "permanent"]))
+        self.assertIn("Replace the self-signed certificate",
+                      " ".join(by_rule["tls-self-signed"]["remediation"][
+                          "permanent"]))
+        self.assertIn("Reissue the certificate",
+                      " ".join(by_rule["tls-hostname-mismatch"]
+                               ["remediation"]["permanent"]))
+        self.assertIn("Disable TLS 1.0 and TLS 1.1",
+                      " ".join(by_rule["tls-weak-protocol"]
+                               ["remediation"]["permanent"]))
+        self.assertEqual(summary["totals"], {
+            "paths": 1, "findings": 4, "kev": 0,
+            "by_confidence": {"high": 4, "medium": 0, "low": 0},
+        })
+        self.assertEqual(summary["by_kind"], {"cve": 0, "exposure": 4})
+
+        report = HostScanReport(
+            target="vps.example.com", hosts=[host], entry_paths=paths,
+            entry_summary=summary, notes=["test note"],
+            started_at=90.0, finished_at=OBSERVED_AT)
+        payload = report.to_dict()
+        self.assertEqual(payload["entry_summary"]["by_kind"],
+                         {"cve": 0, "exposure": 4})
+        service_tls = payload["hosts"][0]["ports"][0]["service"]["tls"]
+        self.assertTrue(service_tls["certificate"]["expired"])
+        self.assertEqual(len(service_tls["issues"]), 4)
+        card_tls = payload["entry_paths"][0]["visible"]["tls"]
+        self.assertEqual(len(card_tls["checks"]), 4)
+        with tempfile.TemporaryDirectory() as tmp:
+            md_path = Path(tmp) / "report.md"
+            write_markdown(report, md_path)
+            md = md_path.read_text(encoding="utf-8")
+        self.assertIn("## Jalur Masuk", md)
+        self.assertIn(
+            "- Findings by source: CVE 0, exposure 4", md)
+        self.assertIn("- TLS certificate: subject=CN=localhost", md)
+        self.assertIn("- Weak TLS protocols: TLSv1.1", md)
+        self.assertIn(
+            "- TLS check expired: **issue** - Certificate expired at "
+            "2021-01-01T00:00:00Z.", md)
+        self.assertIn(
+            "#### TLS certificate expired - finding confidence: high", md)
+        self.assertIn(
+            "#### Self-signed TLS certificate - finding confidence: high", md)
+        self.assertIn(
+            "#### TLS certificate hostname mismatch - finding confidence: "
+            "high", md)
+        self.assertIn(
+            "#### Weak TLS protocol supported - finding confidence: high", md)
+        self.assertIn("https://vps.example.com:443/", md)
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            _print_entry_summary(paths, summary)
+        printed = stdout.getvalue()
+        self.assertIn("exposure=4", printed)
+        self.assertIn("findings=4", printed)
+
+    def test_tls_issue_is_added_alongside_cve_match(self):
+        host = HostResult(target="vps.example.com", host="vps.example.com",
+                          ip="203.0.113.10")
+        service = self._service(issues=[self._issues()[1]])
+        host.ports = [PortResult(
+            ip="203.0.113.10", port=443, service=service,
+            cve=CveAssessment(
+                checked=True, product="f5:nginx", version="1.24.0",
+                matches=[_match("CVE-2099-0100")]))]
+        paths = build_entry_paths([host], observed_at=OBSERVED_AT)
+        summary = summarize_entry_paths(paths)
+        self.assertEqual(len(paths), 1)
+        findings = paths[0]["findings"]
+        self.assertEqual(len(findings), 2)
+        self.assertEqual(findings[0].get("cve_id"), "CVE-2099-0100")
+        self.assertEqual(findings[1]["rule"], "tls-self-signed")
+        self.assertEqual(summary["by_kind"], {"cve": 1, "exposure": 1})
+
+
 class ExposureEntryPathTests(unittest.TestCase):
     def _hint(self, name, port, **overrides):
         data = {
