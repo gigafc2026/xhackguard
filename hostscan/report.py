@@ -213,6 +213,192 @@ def _cve_section(report: HostScanReport) -> list:
     return lines
 
 
+def _fmt_num(value: Any) -> str:
+    try:
+        return f"{float(value):g}"
+    except (TypeError, ValueError):
+        return "-"
+
+
+_STATUS_LABELS = {
+    "observed": "observed",
+    "unknown": "unknown",
+    "not_applicable": "not applicable",
+}
+
+
+def _entry_paths_section(report: HostScanReport) -> list:
+    """Markdown lines for Jalur Masuk (entry paths)."""
+    paths = report.entry_paths
+    if paths is None:
+        return []
+    summary = report.entry_summary or {}
+    totals = summary.get("totals") or {}
+    by_conf = totals.get("by_confidence") or {}
+    lines = [
+        "## Jalur Masuk",
+        "",
+        _cell(summary.get("note") or (
+            "Attacker-view entry paths from external scan evidence and CVE "
+            "data; no exploitation was performed."), 500),
+        "",
+        f"- Paths: {totals.get('paths', len(paths))}; findings: "
+        f"{totals.get('findings', 0)}; confidence high "
+        f"{by_conf.get('high', 0)}, medium {by_conf.get('medium', 0)}, low "
+        f"{by_conf.get('low', 0)}; CISA KEV {totals.get('kev', 0)}",
+        "",
+    ]
+    if not paths:
+        lines += [
+            "No services with CVE matches were available for entry path "
+            "cards.", ""]
+        return lines
+    for path in paths:
+        heading = f"### Jalur Masuk {path.get('rank', '?')}: {path.get('host')}"
+        if path.get("ip") and path.get("ip") != path.get("host"):
+            heading += f" ({path.get('ip')})"
+        heading += (
+            f" - {path.get('port')}/{path.get('protocol', 'tcp')} "
+            f"{path.get('service')} [confidence: {path.get('confidence')}]")
+        lines += [heading, ""]
+        visible = path.get("visible") or {}
+        lines += [
+            "#### 1. Visible from the internet",
+            "",
+            f"- Summary: {_cell(visible.get('summary'), 400)}",
+            f"- Endpoint: `{visible.get('endpoint') or '-'}`",
+            f"- Service: {_cell(path.get('service'))} (service confidence: "
+            f"{visible.get('service_confidence', '-')}; version confidence: "
+            f"{visible.get('version_confidence', '-')})",
+        ]
+        if visible.get("observed_at"):
+            lines.append(f"- Observed at: {visible.get('observed_at')}")
+        if visible.get("reason"):
+            lines.append(
+                f"- Probe reason: {_cell(visible.get('reason'), 300)}")
+        if visible.get("banner"):
+            lines.append(
+                f"- Banner/header evidence: "
+                f"{_cell(visible.get('banner'), 400)}")
+        tls = visible.get("tls") or {}
+        if isinstance(tls, dict) and tls:
+            tls_text = " / ".join(
+                str(item) for item in (
+                    tls.get("version"), tls.get("cipher"),
+                    tls.get("alpn")) if item)
+            if tls_text:
+                lines.append(f"- TLS: {_cell(tls_text, 240)}")
+        lines.append("")
+        for finding in path.get("findings") or []:
+            cve_id = finding.get("cve_id") or "CVE"
+            finding_heading = (
+                f"#### {cve_id} - finding confidence: "
+                f"{finding.get('confidence', 'low')}")
+            if finding.get("rank") is not None:
+                finding_heading += f" (rank {finding.get('rank')})"
+            lines += [finding_heading, ""]
+            entry_point = finding.get("entry_point") or {}
+            lines += [
+                "##### 2. Entry point",
+                "",
+                f"- Status: {_cell(entry_point.get('status') or 'candidate')}",
+                f"- Target: `{entry_point.get('target') or '-'}`",
+                f"- Summary: {_cell(entry_point.get('summary'), 400)}",
+            ]
+            if entry_point.get("advisory_focus"):
+                lines.append(
+                    "- Advisory focus: "
+                    f"{_cell(entry_point.get('advisory_focus'), 220)}")
+            if entry_point.get("note"):
+                lines.append(
+                    f"- Note: {_cell(entry_point.get('note'), 300)}")
+            lines += ["", "##### 3. Conditions for success", ""]
+            for condition in finding.get("conditions") or []:
+                status = condition.get("status") or "unknown"
+                label = _STATUS_LABELS.get(status, status)
+                lines.append(
+                    f"- **{label}**: {_cell(condition.get('text'), 320)}")
+            lines.append("")
+            impact = finding.get("impact") or {}
+            lines += [
+                "##### 4. Impact",
+                "",
+                _cell(impact.get("summary")
+                      or "No impact description is available.", 700),
+                "",
+            ]
+            if impact.get("cvss_score") is not None:
+                cvss = f"- CVSS: {_fmt_num(impact.get('cvss_score'))}"
+                if impact.get("cvss_severity"):
+                    cvss += f" {impact.get('cvss_severity')}"
+                if impact.get("cvss_version"):
+                    cvss += f" (v{impact.get('cvss_version')})"
+                if impact.get("cvss_vector"):
+                    cvss += f" - `{impact.get('cvss_vector')}`"
+                lines.append(cvss)
+            if impact.get("cwes"):
+                lines.append(
+                    f"- CWE: {', '.join(impact.get('cwes') or [])}")
+            kev = impact.get("kev") or {}
+            if isinstance(kev, dict) and kev:
+                kev_bits = []
+                if kev.get("date_added"):
+                    kev_bits.append(f"added {kev['date_added']}")
+                if kev.get("due_date"):
+                    kev_bits.append(f"due {kev['due_date']}")
+                if kev.get("ransomware"):
+                    kev_bits.append(f"ransomware: {kev['ransomware']}")
+                lines.append(
+                    "- CISA KEV: "
+                    + (_cell(", ".join(kev_bits), 240) if kev_bits
+                       else "listed"))
+            epss = impact.get("epss") or {}
+            if isinstance(epss, dict) and epss:
+                lines.append(
+                    f"- EPSS: {_fmt_float(epss.get('score'))} "
+                    f"(percentile {_fmt_float(epss.get('percentile'))}, "
+                    f"date {epss.get('date') or '-'})")
+            if impact.get("basis"):
+                lines.append(
+                    "- Basis: "
+                    + _cell("; ".join(impact.get("basis") or []), 300))
+            if impact.get("note"):
+                lines.append(f"- Note: {_cell(impact.get('note'), 300)}")
+            lines += ["", "##### 5. Safe evidence", ""]
+            for item in finding.get("safe_evidence") or []:
+                label = item.get("label") or item.get("kind") or "evidence"
+                if item.get("kind") == "link" and item.get("url"):
+                    lines.append(
+                        f"- **{_cell(label, 100)}**: "
+                        f"{_md_link(item.get('url'), item.get('url'))}")
+                else:
+                    lines.append(
+                        f"- **{_cell(label, 100)}**: "
+                        f"{_cell(item.get('value'), 500)}")
+            lines.append("")
+            remediation = finding.get("remediation") or {}
+            lines += ["##### 6. Remediation", ""]
+            for title, key in (("Permanent fix", "permanent"),
+                               ("Temporary mitigation", "mitigation"),
+                               ("Verify after fix", "verify")):
+                values = remediation.get(key) or []
+                if not values:
+                    continue
+                lines += [f"**{title}**", ""]
+                lines += [f"- {_cell(value, 400)}" for value in values]
+                lines.append("")
+            sources = [str(url) for url in (remediation.get("sources") or [])
+                       if url]
+            if sources:
+                links = ", ".join(_md_link(url, url) for url in sources)
+                lines.append(f"- Sources: {links}")
+            if remediation.get("note"):
+                lines.append(
+                    f"- Note: {_cell(remediation.get('note'), 300)}")
+            lines.append("")
+    return lines
+
+
 def write_markdown(report: HostScanReport, path) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -318,6 +504,9 @@ def write_markdown(report: HostScanReport, path) -> None:
 
     if report.cve_summary:
         lines += _cve_section(report)
+
+    if report.entry_paths is not None:
+        lines += _entry_paths_section(report)
 
     if report.notes:
         lines += ["## Notes", ""]

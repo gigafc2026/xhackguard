@@ -183,6 +183,8 @@ class HostScanReport:
     skipped_hosts: List[str] = field(default_factory=list)
     notes: List[str] = field(default_factory=list)
     cve_summary: Optional[Dict[str, Any]] = None
+    entry_paths: Optional[List[Dict[str, Any]]] = None
+    entry_summary: Optional[Dict[str, Any]] = None
 
     @property
     def open_ports(self) -> int:
@@ -241,4 +243,8 @@ class HostScanReport:
         }
         if self.cve_summary is not None:
             payload["cve"] = self.cve_summary
+        if self.entry_paths is not None:
+            payload["entry_paths"] = self.entry_paths
+        if self.entry_summary is not None:
+            payload["entry_summary"] = self.entry_summary
         return payload

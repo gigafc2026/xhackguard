@@ -386,6 +386,78 @@ class HostScanCveCliTests(unittest.TestCase):
         self.assertIn("KEV", printed)
         self.assertIn("EPSS 0.974", printed)
         self.assertIn("CVSS 8.1", printed)
+
+        # Jalur Masuk (entry paths) arrives in the same artifacts.
+        entry_paths = data["entry_paths"]
+        self.assertEqual(len(entry_paths), 1)
+        self.assertEqual(
+            data["entry_summary"]["totals"],
+            {"paths": 1, "findings": 1, "kev": 1,
+             "by_confidence": {"high": 1, "medium": 0, "low": 0}})
+        card = entry_paths[0]
+        self.assertEqual(card["rank"], 1)
+        self.assertEqual(card["host"], "127.0.0.1")
+        self.assertEqual(card["port"], server.port)
+        self.assertEqual(card["service"], "ssh OpenSSH 9.6p1")
+        self.assertEqual(card["confidence"], "high")
+        self.assertEqual(card["visible"]["endpoint"],
+                         f"127.0.0.1:{server.port}/tcp")
+        finding = card["findings"][0]
+        self.assertEqual(finding["cve_id"], "CVE-2024-6387")
+        self.assertEqual(finding["confidence"], "high")
+        self.assertEqual(
+            list(finding.keys())[:8],
+            ["cve_id", "confidence", "confidence_reasons", "entry_point",
+             "conditions", "impact", "safe_evidence", "remediation"])
+        self.assertEqual(finding["entry_point"]["status"], "candidate")
+        self.assertEqual(finding["entry_point"]["target"],
+                         f"ssh://127.0.0.1:{server.port}")
+        statuses = {item["status"] for item in finding["conditions"]}
+        self.assertEqual(statuses, {"observed", "unknown", "not_applicable"})
+        evidence = {item["label"]: item
+                    for item in finding["safe_evidence"]}
+        self.assertIn("No exploit payload",
+                      evidence["Not performed"]["value"])
+        self.assertIn("CISA KEV", evidence)
+        self.assertEqual(evidence["Vendor advisory (openbsd.org)"]["url"],
+                         "https://www.openbsd.org/errata74.html")
+        self.assertIn("not tested for exploitation",
+                      finding["impact"]["note"])
+        self.assertTrue(finding["remediation"]["permanent"][0].startswith(
+            "CISA KEV required action: Apply mitigations per vendor"))
+        self.assertTrue(any(
+            "Upgrade or patch OpenSSH 9.6p1" in item
+            for item in finding["remediation"]["permanent"]))
+        self.assertIn("## Jalur Masuk", md)
+        self.assertIn(
+            f"### Jalur Masuk 1: 127.0.0.1 - {server.port}/tcp "
+            "ssh OpenSSH 9.6p1 [confidence: high]", md)
+        section = md[md.index("## Jalur Masuk"):]
+        self.assertIn("#### 1. Visible from the internet", section)
+        steps = [
+            "##### 2. Entry point",
+            "##### 3. Conditions for success",
+            "##### 4. Impact",
+            "##### 5. Safe evidence",
+            "##### 6. Remediation",
+        ]
+        step_positions = [section.index(step) for step in steps]
+        self.assertEqual(step_positions, sorted(step_positions))
+        self.assertIn("**observed**:", section)
+        self.assertIn("**unknown**:", section)
+        self.assertIn("**not applicable**:", section)
+        self.assertIn("**Permanent fix**", section)
+        self.assertIn("**Temporary mitigation**", section)
+        self.assertIn("**Verify after fix**", section)
+        self.assertIn("Not performed", section)
+        self.assertIn("No exploit payload", section)
+        self.assertIn(
+            "[https://www.openbsd.org/errata74.html]"
+            "(https://www.openbsd.org/errata74.html)", section)
+        self.assertIn(
+            "Jalur Masuk: paths=1  findings=1  high=1 medium=0 low=0  KEV=1",
+            printed)
+        self.assertIn("top=CVE-2024-6387", printed)
         self.assertIn("Artifacts ->", printed)
 
     def test_bad_cve_max_age_is_rejected(self):

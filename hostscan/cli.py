@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 from . import report as report_writer
+from .entrypath import build_entry_paths, summarize_entry_paths
 from .models import (
     CONFIDENCE_HIGH,
     CONFIDENCE_LOW,
@@ -214,6 +215,25 @@ def _print_cve_summary(results, summary) -> None:
                     print(f"      {first_line}")
 
 
+def _print_entry_summary(paths, summary) -> None:
+    totals = summary.get("totals") or {}
+    by_conf = totals.get("by_confidence") or {}
+    print(f"\nJalur Masuk: paths={totals.get('paths', len(paths))}  "
+          f"findings={totals.get('findings', 0)}  "
+          f"high={by_conf.get('high', 0)} medium={by_conf.get('medium', 0)} "
+          f"low={by_conf.get('low', 0)}  KEV={totals.get('kev', 0)}")
+    if not paths:
+        print("  no services with CVE matches; no entry path cards")
+        return
+    for path in paths:
+        findings = path.get("findings") or []
+        top = findings[0] if findings else {}
+        print(f"  #{path.get('rank', '?')} {path.get('host')} "
+              f"({path.get('ip')}) {path.get('port')}/tcp "
+              f"{path.get('service')}  [confidence: {path.get('confidence')}]  "
+              f"findings={len(findings)}  top={top.get('cve_id', '-')}")
+
+
 def cmd_hostscan(args) -> int:
     target = str(getattr(args, "hostscan", None) or "").strip()
     if not target:
@@ -330,6 +350,8 @@ def cmd_hostscan(args) -> int:
     finished = time.time()
 
     cve_summary = None
+    entry_paths = None
+    entry_summary = None
     notes = list(NOTES)
     if cve_engine is not None:
         assessments = []
@@ -348,6 +370,8 @@ def cmd_hostscan(args) -> int:
                 port_result.cve = assessment
                 assessments.append(assessment)
         cve_summary = cve_engine.summary(assessments)
+        entry_paths = build_entry_paths(results, observed_at=finished)
+        entry_summary = summarize_entry_paths(entry_paths)
         notes.append(
             "CVE matches are based on banner versions and external feeds "
             "(NVD, CISA KEV, FIRST EPSS, vendor advisories); they are not "
@@ -371,6 +395,8 @@ def cmd_hostscan(args) -> int:
         skipped_hosts=expansion.skipped,
         notes=notes,
         cve_summary=cve_summary,
+        entry_paths=entry_paths,
+        entry_summary=entry_summary,
     )
 
     counts = report.confidence_counts()
@@ -405,6 +431,8 @@ def cmd_hostscan(args) -> int:
 
     if cve_summary is not None:
         _print_cve_summary(results, cve_summary)
+    if entry_summary is not None:
+        _print_entry_summary(entry_paths or [], entry_summary)
 
     folder = (Path(args.hostscan_out) if getattr(args, "hostscan_out", None)
               else Path("host_out") /
