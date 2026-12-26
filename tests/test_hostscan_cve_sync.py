@@ -460,6 +460,43 @@ class HostScanCveCliTests(unittest.TestCase):
         self.assertIn("top=CVE-2024-6387", printed)
         self.assertIn("Artifacts ->", printed)
 
+    def test_cli_offline_missing_cache_prints_feed_warning(self):
+        banner = b"SSH-2.0-OpenSSH_9.6p1\r\n"
+        server = RawTCPServer(lambda conn: conn.sendall(banner))
+        self.addCleanup(server.close)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            empty_cache = tmp_path / "empty-cache"
+            out = tmp_path / "scan"
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(stdout), \
+                    contextlib.redirect_stderr(stderr):
+                code = main.main([
+                    "--hostscan", "127.0.0.1",
+                    "--hostscan-ports", str(server.port),
+                    "--hostscan-rate", "50",
+                    "--hostscan-timeout", "1",
+                    "--hostscan-workers", "2",
+                    "--hostscan-out", str(out),
+                    "--hostscan-cve", "--hostscan-cve-offline",
+                    "--hostscan-cve-cache", str(empty_cache),
+                ])
+            self.assertEqual(code, 0, stderr.getvalue())
+            data = json.loads(
+                (out / "host-report.json").read_text(encoding="utf-8"))
+            md = (out / "host-report.md").read_text(encoding="utf-8")
+            printed = stdout.getvalue()
+            self.assertFalse(empty_cache.exists())
+        self.assertIn(
+            "warning: NVD data unavailable for openbsd:openssh", printed)
+        self.assertIn(
+            "offline and no cached NVD data for openbsd:openssh", printed)
+        self.assertTrue(data["cve"]["warnings"])
+        self.assertEqual(data["cve"]["totals"]["services_checked"], 0)
+        self.assertIn("**Feed warnings**", md)
+        self.assertIn("offline and no cached NVD data for openbsd:openssh", md)
+
     def test_bad_cve_max_age_is_rejected(self):
         stdout = io.StringIO()
         stderr = io.StringIO()

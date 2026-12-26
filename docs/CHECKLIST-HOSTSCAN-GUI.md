@@ -32,8 +32,9 @@ keduanya harus setara untuk opsi yang sama.
       kartu paparan. Bila tidak ada kartu, panel Jalur Masuk menjelaskan
       "no CVE or exposure findings".
 - [ ] Centang **Match CVEs** + **Offline cache only** dengan cache terisi.
-      Ringkasan CVE muncul. Tanpa cache, error CVE tampil jelas tanpa
-      traceback panjang.
+      Ringkasan CVE muncul. Tanpa cache, Log menampilkan peringatan feed yang
+      hilang (mis. `warning: NVD data unavailable ...`) tanpa traceback
+      panjang.
 - [ ] Klik **Stop** saat scan berjalan. Status "Stopping...", scan berhenti,
       laporan hasil sebagian tetap tersimpan, dan status memuat
       `STOPPED: partial results`.

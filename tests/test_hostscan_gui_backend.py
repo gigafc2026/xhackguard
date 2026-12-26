@@ -444,6 +444,38 @@ class HostScanBackendTests(unittest.TestCase):
                       format_scan_text(payload))
         self.assertTrue(any("CVE: checked=2/2" in line for line in logs))
 
+    def test_offline_missing_cache_logs_clear_feed_warnings(self):
+        nginx = ServiceInfo(
+            name="http", product="nginx", version="1.24.0",
+            confidence=CONFIDENCE_HIGH,
+            version_confidence=CONFIDENCE_HIGH,
+            reason="HTTP Server header",
+            details={"server_header": "nginx/1.24.0"})
+        fake_scan = _fake_scan_for({8000: nginx})
+        logs = []
+        with tempfile.TemporaryDirectory() as tmp:
+            request = parse_scan_request(
+                target="127.0.0.1", ports_spec="8000", out_dir="miss",
+                cve_enabled=True, cve_offline=True, cve_cache="empty-cache",
+                base_dir=tmp)
+            with mock.patch.object(HostScanner, "scan", new=fake_scan):
+                result = run_host_scan(request, on_log=logs.append)
+            out = Path(tmp) / "miss"
+            md = (out / "host-report.md").read_text(encoding="utf-8")
+            self.assertFalse((Path(tmp) / "empty-cache").exists())
+        warnings = "\n".join(
+            line for line in logs if line.startswith("warning:"))
+        self.assertIn("NVD data unavailable for f5:nginx", warnings)
+        self.assertIn("offline and no cached NVD data for f5:nginx",
+                      warnings)
+        self.assertIn("Vendor advisory data unavailable for nginx", warnings)
+        self.assertIn("offline and no cached vendor advisory data (nginx)",
+                      warnings)
+        self.assertTrue(result.payload["cve"]["warnings"])
+        self.assertEqual(result.payload["cve"]["totals"]["services_checked"], 0)
+        self.assertIn("**Feed warnings**", md)
+        self.assertIn("offline and no cached NVD data for f5:nginx", md)
+
     def test_cancelled_scan_keeps_partial_results(self):
         def fake_scan(scanner_self, hosts):
             entry = hosts[0]

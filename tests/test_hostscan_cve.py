@@ -415,6 +415,10 @@ class EngineOfflineTests(unittest.TestCase):
         self.assertEqual(summary["totals"]["services_seen"], 1)
         self.assertEqual(summary["feeds"]["nvd:openbsd:openssh"]["status"],
                          "missing")
+        warnings = " ".join(summary["warnings"])
+        self.assertIn("NVD data unavailable for openbsd:openssh", warnings)
+        self.assertIn("offline and no cached NVD data for openbsd:openssh",
+                      warnings)
         self.assertFalse(empty_dir.exists())
 
     def test_fresh_cache_skips_network_even_when_online(self):

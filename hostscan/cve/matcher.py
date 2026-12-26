@@ -438,9 +438,11 @@ class CveEngine:
                     error="offline cache is older than max age")
                 self._product_docs[key] = cached
                 return cached
+            error = f"offline and no cached NVD data for {ref.key}"
             self._record_feed(
                 key, "missing", source_url=source_url,
-                error=f"offline and no cached NVD data for {ref.key}")
+                error=error)
+            self._warn(f"NVD data unavailable for {ref.key}: {error}")
             self._product_docs[key] = None
             return None
         try:
@@ -505,9 +507,12 @@ class CveEngine:
                     error="offline cache is older than max age")
                 self._vendor_docs[key] = cached
                 return cached
+            error = ("offline and no cached vendor advisory data "
+                     f"({source_key})")
             self._record_feed(
-                key, "missing", source_url=source_url,
-                error=f"offline and no cached vendor advisory data ({source_key})")
+                key, "missing", source_url=source_url, error=error)
+            self._warn(
+                f"Vendor advisory data unavailable for {source_key}: {error}")
             self._vendor_docs[key] = None
             return None
         try:
@@ -563,9 +568,10 @@ class CveEngine:
                     error="offline cache is older than max age")
                 self._kev_doc = cached
                 return cached
+            error = "offline and no cached CISA KEV data"
             self._record_feed(
-                key, "missing", source_url=source_url,
-                error="offline and no cached CISA KEV data")
+                key, "missing", source_url=source_url, error=error)
+            self._warn(f"CISA KEV data unavailable: {error}")
             self._kev_doc = None
             return None
         try:
@@ -677,12 +683,14 @@ class CveEngine:
                     "EPSS update failed; using cached scores where present "
                     f"({error})")
         elif missing and self.offline:
+            error = ("offline and no fresh EPSS check for "
+                     f"{len(missing)} CVE(s)")
             self._record_feed(
                 key, "stale_cache" if (entries or checked) else "missing",
                 count=len(entries), fetched_at=doc.get("fetched_at"),
-                source_url=source_url,
-                error=("offline and no fresh EPSS check for "
-                       f"{len(missing)} CVE(s)"))
+                source_url=source_url, error=error)
+            if not entries and not checked:
+                self._warn(f"EPSS data unavailable: {error}")
         else:
             self._record_feed(
                 key, "cache", count=len(entries),
