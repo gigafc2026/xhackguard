@@ -1,0 +1,80 @@
+[
+  {
+    "CVE_data_meta": {
+      "ID": "CVE-2021-41773",
+      "ASSIGNER": "security@apache.org",
+      "TITLE": "Apache HTTP Server 2.4.49 and 2.4.50 path traversal"
+    },
+    "affects": {
+      "vendor": {
+        "vendor_data": [
+          {
+            "vendor_name": "Apache Software Foundation",
+            "product": {
+              "product_data": [
+                {
+                  "product_name": "Apache HTTP Server",
+                  "version": {
+                    "version_data": [
+                      {"version_value": "2.4.49", "version_affected": "="},
+                      {"version_value": "2.4.50", "version_affected": "?="}
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "cveMetadata": {
+      "cveId": "CVE-2026-56154",
+      "state": "PUBLISHED"
+    },
+    "containers": {
+      "cna": {
+        "title": "mod_rewrite use-after-free in Apache HTTP Server",
+        "affected": [
+          {
+            "vendor": "Apache Software Foundation",
+            "product": "Apache HTTP Server",
+            "versions": [
+              {"version": "0", "lessThanOrEqual": "2.4.68", "status": "affected"}
+            ]
+          }
+        ],
+        "references": [
+          {
+            "url": "https://httpd.apache.org/security/vulnerabilities_24.html",
+            "tags": ["vendor-advisory", "x_refsource_vendor"]
+          }
+        ]
+      }
+    }
+  },
+  {
+    "cveMetadata": {
+      "cveId": "CVE-2026-56155",
+      "state": "PUBLISHED"
+    },
+    "containers": {
+      "cna": {
+        "title": "Legacy issue fixed before 2.4.49",
+        "affected": [
+          {
+            "vendor": "Apache Software Foundation",
+            "product": "Apache HTTP Server",
+            "versions": [
+              {"version": "2.4.0", "lessThan": "2.4.49", "status": "affected"}
+            ]
+          }
+        ],
+        "references": [
+          {"url": "https://httpd.apache.org/security/vulnerabilities_24.html"}
+        ]
+      }
+    }
+  }
+]

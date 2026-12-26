@@ -5,6 +5,8 @@ __pycache__/
 .pytest_cache/
 tests/_out/
 reports_out/
+host_out/
+cve_cache/
 build/
 dist/
 *.spec

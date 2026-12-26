@@ -1,0 +1,115 @@
+"""Map stage-1 service detections to CVE product keys."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import List
+
+from ..models import CONFIDENCE_HIGH, CONFIDENCE_LOW, CONFIDENCE_MEDIUM, ServiceInfo
+
+
+@dataclass(frozen=True)
+class ProductRef:
+    """One CPE product used for NVD queries and card matching."""
+
+    key: str
+    vendor: str
+    product: str
+    display: str
+    vendor_source: str = ""
+    part: str = "a"
+
+
+OPENSSH = ProductRef(
+    key="openbsd:openssh", vendor="openbsd", product="openssh",
+    display="OpenSSH")
+NGINX = ProductRef(
+    key="f5:nginx", vendor="f5", product="nginx", display="nginx",
+    vendor_source="nginx")
+APACHE_HTTPD = ProductRef(
+    key="apache:http_server", vendor="apache", product="http_server",
+    display="Apache HTTP Server", vendor_source="apache_httpd")
+IIS = ProductRef(
+    key="microsoft:internet_information_services",
+    vendor="microsoft", product="internet_information_services",
+    display="Microsoft IIS")
+LIGHTTPD = ProductRef(
+    key="lighttpd:lighttpd", vendor="lighttpd", product="lighttpd",
+    display="lighttpd")
+
+_DISTRO_HINTS = (
+    "ubuntu", "debian", "centos", "rhel", "red hat", "redhat", "fedora",
+    "alpine", "suse", "amazon", "freebsd", "openbsd", "netbsd", "mageia",
+    "gentoo", "win32", "win64", "unix",
+)
+
+
+def products_for(service: ServiceInfo) -> List[ProductRef]:
+    """Return CVE product candidates for a detected service."""
+    if service is None:
+        return []
+    if service.confidence not in (CONFIDENCE_HIGH, CONFIDENCE_MEDIUM):
+        return []
+    if service.version_confidence not in (CONFIDENCE_HIGH, CONFIDENCE_MEDIUM):
+        return []
+    version = str(service.version or "").strip()
+    if not version:
+        return []
+    name = str(service.name or "").strip().lower()
+    product = str(service.product or "").strip().lower()
+    if name == "ssh" and product == "openssh":
+        return [OPENSSH]
+    if product == "nginx" and name in ("http", "https"):
+        return [NGINX]
+    if product == "apache" and name in ("http", "https"):
+        return [APACHE_HTTPD]
+    if product == "microsoft-iis" and name in ("http", "https"):
+        return [IIS]
+    if product == "lighttpd" and name in ("http", "https"):
+        return [LIGHTTPD]
+    return []
+
+
+def has_distro_suffix(service: ServiceInfo) -> bool:
+    """True when the banner carries a distribution/build suffix.
+
+    Distros often backport fixes without changing the upstream version that
+    appears in a banner, so such matches stay medium confidence.
+    """
+    details = service.details if isinstance(service.details, dict) else {}
+    parts = []
+    comment = str(details.get("comment") or "")
+    if comment:
+        parts.append(comment)
+    header = str(details.get("server_header") or "")
+    if "(" in header and ")" in header:
+        parts.append(header[header.find("(") + 1:header.rfind(")")])
+    text = " ".join(parts).lower()
+    return any(hint in text for hint in _DISTRO_HINTS)
+
+
+def unmatchable_reason(service: ServiceInfo) -> str:
+    """Human-readable reason why a service was not matched."""
+    if service is None:
+        return "no service detected"
+    label = service.label or "unknown"
+    name = str(service.name or "").lower()
+    product = str(service.product or "").lower()
+    if name in ("smb", "rdp"):
+        return (f"{label}: {name} probe only discloses a protocol or "
+                "negotiation value, not a software build version; "
+                "version-based CVE matching skipped")
+    if product == "microsoft-httpapi":
+        return (f"{label}: Microsoft-HTTPAPI version is not a Windows "
+                "build version; version-based CVE matching skipped")
+    if not service.version or service.version_confidence == "none":
+        return (f"{label}: no software version was disclosed; "
+                "version-based CVE matching skipped")
+    if service.confidence == CONFIDENCE_LOW:
+        return (f"{label}: service identity is only a low-confidence port "
+                "hint; version-based CVE matching skipped")
+    if service.version_confidence == CONFIDENCE_LOW:
+        return (f"{label}: version confidence is low; version-based CVE "
+                "matching skipped")
+    return (f"{label}: product is not in the stage-2 product map; "
+            "version-based CVE matching skipped")

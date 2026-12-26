@@ -1,0 +1,605 @@
+"""Engine, confidence, vendor suppression and report tests for stage 2 CVE matching."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+BASE = Path(__file__).resolve().parents[1]
+if str(BASE) not in sys.path:
+    sys.path.insert(0, str(BASE))
+
+from hostscan import report as report_writer  # noqa: E402
+from hostscan.cve.cache import CveCache  # noqa: E402
+from hostscan.cve.feeds import parse_nginx_advisories  # noqa: E402
+from hostscan.cve.matcher import CveEngine, match_sort_key  # noqa: E402
+from hostscan.cve.products import (  # noqa: E402
+    NGINX,
+    OPENSSH,
+    has_distro_suffix,
+    products_for,
+)
+from hostscan.models import (  # noqa: E402
+    CONFIDENCE_HIGH,
+    CONFIDENCE_LOW,
+    CONFIDENCE_MEDIUM,
+    CveMatch,
+    HostResult,
+    HostScanReport,
+    PortResult,
+    ServiceInfo,
+)
+from tests.hostscan_cve_support import load_text, prepare_cache  # noqa: E402
+
+DAY = 86400.0
+
+
+def boom_fetcher(url, headers):
+    raise AssertionError(f"unexpected network call to {url}")
+
+
+def ssh_service(version="9.6p1", comment=" ", confidence=CONFIDENCE_HIGH,
+                version_confidence=CONFIDENCE_HIGH) -> ServiceInfo:
+    comment = comment.strip()
+    details = {"comment": comment} if comment else {}
+    return ServiceInfo(
+        name="ssh", product="OpenSSH", version=version,
+        confidence=confidence, version_confidence=version_confidence,
+        reason="SSH banner read", evidence=f"SSH-2.0-OpenSSH_{version}",
+        details=details)
+
+
+def nginx_service(version="1.31.8", confidence=CONFIDENCE_HIGH,
+                  header=None) -> ServiceInfo:
+    return ServiceInfo(
+        name="http", product="nginx", version=version,
+        confidence=confidence, version_confidence=CONFIDENCE_HIGH,
+        reason="HTTP Server header", details={
+            "server_header": header or f"nginx/{version}"})
+
+
+def apache_service(version="2.4.49", header=None,
+                   confidence=CONFIDENCE_HIGH) -> ServiceInfo:
+    return ServiceInfo(
+        name="http", product="Apache", version=version,
+        confidence=confidence, version_confidence=CONFIDENCE_HIGH,
+        reason="HTTP Server header", details={
+            "server_header": header or f"Apache/{version}"})
+
+
+def smb_service() -> ServiceInfo:
+    return ServiceInfo(
+        name="smb", product="SMB", version="3.1.1",
+        confidence=CONFIDENCE_HIGH, version_confidence=CONFIDENCE_MEDIUM,
+        reason="SMB2 negotiate response",
+        details={"smb_dialect": "SMB 3.1.1"})
+
+
+def match_ids(assessment):
+    return [match.cve_id for match in assessment.matches]
+
+
+class EngineOfflineTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.cache_dir = self.tmp / "cache"
+        prepare_cache(self.cache_dir, now=1000.0)
+
+    def engine(self, *, offline=True, now=1010.0, cache_dir=None,
+               max_age_hours=24.0, fetcher=boom_fetcher, sources=None):
+        return CveEngine(
+            cache_dir or self.cache_dir, offline=offline,
+            max_age_hours=max_age_hours, now=now, fetcher=fetcher,
+            sources=sources, nvd_min_interval=0)
+
+    def test_openssh_match_is_high_confidence_and_enriched(self):
+        engine = self.engine()
+        assessment = engine.assess_service(ssh_service())
+        self.assertTrue(assessment.checked)
+        self.assertEqual(assessment.product, "openbsd:openssh")
+        self.assertEqual(assessment.version, "9.6p1")
+        self.assertEqual(match_ids(assessment), ["CVE-2024-6387"])
+        self.assertEqual(assessment.reason,
+                         "1 CVE match(es) for OpenSSH 9.6p1")
+        self.assertEqual(assessment.sources,
+                         ["nvd", "cisa_kev", "epss"])
+        match = assessment.matches[0]
+        self.assertEqual(match.confidence, CONFIDENCE_HIGH)
+        self.assertEqual(match.cvss_score, 8.1)
+        self.assertEqual(match.cvss_severity, "HIGH")
+        self.assertEqual(match.cvss_version, "3.1")
+        self.assertEqual(match.cwes, ["CWE-362", "CWE-364"])
+        self.assertEqual(match.match_sources, ["nvd"])
+        self.assertIn("range match", match.confidence_reasons[0])
+        self.assertIn(">= 8.6", match.confidence_reasons[0])
+        self.assertIn("< 9.8", match.confidence_reasons[0])
+        self.assertEqual(match.matched_entry["kind"], "range")
+        self.assertEqual(
+            match.matched_entry["bounds"]["version_end_excluding"], "9.8")
+        self.assertEqual(match.nvd_url,
+                         "https://nvd.nist.gov/vuln/detail/CVE-2024-6387")
+        # CISA KEV enrichment.
+        self.assertEqual(match.kev["date_added"], "2024-07-04")
+        self.assertEqual(match.kev["due_date"], "2024-07-25")
+        self.assertEqual(match.kev["ransomware"], "Unknown")
+        self.assertIn("Apply mitigations", match.kev["required_action"])
+        # FIRST EPSS enrichment.
+        self.assertAlmostEqual(match.epss["score"], 0.97443, places=6)
+        self.assertAlmostEqual(match.epss["percentile"], 0.99953, places=6)
+        self.assertEqual(match.epss["date"], "2026-12-22")
+        # Vendor advisory link from the NVD reference tag.
+        self.assertEqual(len(match.vendor_advisories), 1)
+        self.assertEqual(match.vendor_advisories[0]["url"],
+                         "https://www.openbsd.org/errata74.html")
+        self.assertEqual(len(match.references), 2)
+
+        summary = engine.summary([assessment])
+        totals = summary["totals"]
+        self.assertEqual(totals["services_seen"], 1)
+        self.assertEqual(totals["services_checked"], 1)
+        self.assertEqual(totals["services_with_matches"], 1)
+        self.assertEqual(totals["matched_cves"], 1)
+        self.assertEqual(totals["unique_cves"], 1)
+        self.assertEqual(totals["kev"], 1)
+        self.assertEqual(totals["epss"], 1)
+        self.assertEqual(totals["by_confidence"],
+                         {"high": 1, "medium": 0, "low": 0})
+        self.assertEqual(totals["suppressed_by_vendor"], 0)
+        self.assertEqual(summary["feeds"]["nvd:openbsd:openssh"]["status"],
+                         "cache")
+        self.assertEqual(summary["feeds"]["kev"]["status"], "cache")
+        self.assertEqual(summary["feeds"]["epss"]["status"], "cache")
+        self.assertIn("not proof", summary["method"])
+
+    def test_openssh_version_boundaries_and_exact_patch_versions(self):
+        engine = self.engine()
+        # 9.8p1 is above the < 9.8 range.
+        none = engine.assess_service(ssh_service("9.8p1"))
+        self.assertTrue(none.checked)
+        self.assertEqual(none.matches, [])
+        self.assertEqual(none.reason,
+                         "no matching CVE for OpenSSH 9.8p1 in the checked CVE data")
+        # 9.3p2 is after the 9.3p1 exact entry and not < 9.3: fixed.
+        fixed = engine.assess_service(ssh_service("9.3p2"))
+        self.assertEqual(match_ids(fixed), ["CVE-2024-6387"])
+        # 9.3p1 matches the exact combined CPE version plus the range CVE.
+        exact = engine.assess_service(ssh_service("9.3p1"))
+        self.assertEqual(match_ids(exact),
+                         ["CVE-2024-6387", "CVE-2023-38408"])
+        second = exact.matches[1]
+        self.assertEqual(second.cvss_score, 9.8)
+        self.assertEqual(second.cvss_severity, "CRITICAL")
+        self.assertIsNone(second.kev)
+        self.assertAlmostEqual(second.epss["score"], 0.15, places=6)
+        # 8.5p1 matches the explicit 8.5:p1 CPE entry, not the >= 8.6 range.
+        old = engine.assess_service(ssh_service("8.5p1"))
+        self.assertEqual(match_ids(old),
+                         ["CVE-2024-6387", "CVE-2023-38408"])
+        self.assertIn("exact version match",
+                      old.matches[0].confidence_reasons[0])
+        self.assertIn("8.5:p1", old.matches[0].confidence_reasons[0])
+
+    def test_distribution_suffix_caps_confidence_to_medium(self):
+        engine = self.engine()
+        distro = ssh_service("9.6p1", comment="Ubuntu-3ubuntu13.5",
+                             confidence=CONFIDENCE_MEDIUM)
+        self.assertTrue(has_distro_suffix(distro))
+        assessment = engine.assess_service(distro)
+        self.assertEqual(match_ids(assessment), ["CVE-2024-6387"])
+        match = assessment.matches[0]
+        self.assertEqual(match.confidence, CONFIDENCE_MEDIUM)
+        reasons = " ".join(match.confidence_reasons)
+        self.assertIn("distribution/build suffix", reasons)
+        self.assertIn("Detection or version confidence is not high", reasons)
+        plain = ssh_service("9.6p1")
+        self.assertFalse(has_distro_suffix(plain))
+        self.assertEqual(
+            engine.assess_service(plain).matches[0].confidence,
+            CONFIDENCE_HIGH)
+
+    def test_medium_detection_confidence_caps_match(self):
+        engine = self.engine()
+        service = nginx_service("1.31.8", confidence=CONFIDENCE_MEDIUM)
+        self.assertEqual(products_for(service), [NGINX])
+        self.assertFalse(has_distro_suffix(service))
+        assessment = engine.assess_service(service)
+        self.assertEqual(len(assessment.matches), 2)
+        for match in assessment.matches:
+            self.assertEqual(match.confidence, CONFIDENCE_MEDIUM)
+            self.assertIn("not high", " ".join(match.confidence_reasons))
+
+    def test_nginx_vendor_agreement_and_vendor_only_match(self):
+        engine = self.engine()
+        service = nginx_service("1.31.8")
+        self.assertEqual(products_for(service), [NGINX])
+        assessment = engine.assess_service(service)
+        self.assertTrue(assessment.checked)
+        self.assertEqual(match_ids(assessment),
+                         ["CVE-2026-123633", "CVE-2026-99999"])
+        self.assertEqual(assessment.reason,
+                         "2 CVE match(es) for nginx 1.31.8")
+        self.assertEqual(
+            assessment.sources,
+            ["nvd", "vendor:nginx", "cisa_kev", "epss"])
+        agreed = assessment.matches[0]
+        self.assertEqual(agreed.confidence, CONFIDENCE_HIGH)
+        self.assertEqual(agreed.match_sources, ["nvd", "vendor_advisory"])
+        self.assertIn("NVD and vendor advisory agree",
+                      agreed.confidence_reasons)
+        self.assertIn("Vendor advisory (nginx.org)",
+                      " ".join(agreed.confidence_reasons))
+        self.assertEqual(agreed.cvss_score, 7.5)
+        self.assertIsNotNone(agreed.kev)
+        self.assertAlmostEqual(agreed.epss["score"], 0.42, places=6)
+        # Same F5 advisory URL from NVD and the vendor feed is de-duplicated.
+        self.assertEqual(len(agreed.vendor_advisories), 1)
+        self.assertEqual(
+            agreed.vendor_advisories[0]["url"],
+            "https://my.f5.com/manage/s/article/K000163928")
+
+        vendor_only = assessment.matches[1]
+        self.assertEqual(vendor_only.confidence, CONFIDENCE_HIGH)
+        self.assertEqual(vendor_only.match_sources, ["vendor_advisory"])
+        self.assertIsNone(vendor_only.cvss_score)
+        self.assertIsNone(vendor_only.kev)
+        self.assertIsNone(vendor_only.epss)
+        self.assertEqual(vendor_only.description, "Vendor-only test issue")
+        self.assertEqual(vendor_only.vendor_advisories[0]["url"],
+                         "https://my.f5.com/manage/s/article/K000000001")
+        self.assertEqual(
+            vendor_only.vendor_advisories[0]["source"], "nginx.org")
+        self.assertEqual(
+            vendor_only.matched_entry["vendor_affected_ranges"],
+            [["1.0.0", "1.31.10"]])
+
+    def test_nginx_vendor_fix_suppresses_nvd_conflict(self):
+        engine = self.engine()
+        assessment = engine.assess_service(nginx_service("1.30.8"))
+        self.assertEqual(match_ids(assessment), ["CVE-2026-99999"])
+        self.assertEqual(engine.suppressed_vendor, 1)
+        summary = engine.summary([assessment])
+        self.assertEqual(summary["totals"]["suppressed_by_vendor"], 1)
+        self.assertEqual(summary["totals"]["services_with_matches"], 1)
+        self.assertEqual(summary["totals"]["matched_cves"], 1)
+
+    def test_apache_vendor_nvd_and_uncertain_ranges(self):
+        engine = self.engine()
+        plain = self.engine()
+        high = plain.assess_service(apache_service("2.4.49"))
+        self.assertEqual(match_ids(high),
+                         ["CVE-2021-41773", "CVE-2026-56154"])
+        first = high.matches[0]
+        self.assertEqual(first.confidence, CONFIDENCE_HIGH)
+        self.assertEqual(first.match_sources, ["nvd", "vendor_advisory"])
+        self.assertEqual(first.cvss_score, 7.5)
+        self.assertIsNotNone(first.kev)
+        self.assertIsNotNone(first.epss)
+        self.assertEqual(first.vendor_advisories[0]["url"],
+                         "https://httpd.apache.org/security/vulnerabilities_24.html")
+        second = high.matches[1]
+        self.assertEqual(second.confidence, CONFIDENCE_HIGH)
+        self.assertEqual(second.match_sources, ["vendor_advisory"])
+        rng = second.matched_entry["vendor_affected_ranges"][0]
+        self.assertIsNone(rng["start"])
+        self.assertEqual((rng["end"], rng["end_inclusive"]),
+                         ("2.4.68", True))
+        self.assertIn("vendor:apache_httpd", high.sources)
+
+        # 2.4.50 carries a distro suffix and a "?=" legacy vendor entry.
+        medium = plain.assess_service(
+            apache_service("2.4.50", header="Apache/2.4.50 (Ubuntu)"))
+        self.assertEqual(match_ids(medium),
+                         ["CVE-2021-41773", "CVE-2026-56154"])
+        for match in medium.matches:
+            self.assertEqual(match.confidence, CONFIDENCE_MEDIUM)
+        reasons = " ".join(medium.matches[0].confidence_reasons)
+        self.assertIn("distribution/build suffix", reasons)
+        self.assertIn("uncertain", reasons)
+        self.assertEqual(
+            medium.matches[0].matched_entry["kind"], "exact")
+
+        later = plain.assess_service(apache_service("2.4.57"))
+        self.assertEqual(match_ids(later), ["CVE-2026-56154"])
+        self.assertEqual(later.matches[0].confidence, CONFIDENCE_HIGH)
+
+    def test_conditional_caps_medium_and_wildcard_caps_low(self):
+        cache_dir = self.tmp / "custom-cache"
+        cache = CveCache(cache_dir)
+        empty = {"version_start_including": "", "version_start_excluding": "",
+                 "version_end_including": "", "version_end_excluding": ""}
+        cache.write_product(OPENSSH, {
+            "source": "nvd", "vendor": "openbsd", "product": "openssh",
+            "fetched_at": 1000.0, "count": 2,
+            "cves": [
+                {
+                    "id": "CVE-2099-0001", "description": "conditional",
+                    "affected": [dict(empty, criteria=(
+                        "cpe:2.3:a:openbsd:openssh:9.6:p1:*:*:*:*:*:*"),
+                        version="9.6p1", conditional=True)],
+                    "references": [], "vendor_advisories": [],
+                },
+                {
+                    "id": "CVE-2099-0002", "description": "wildcard",
+                    "affected": [dict(empty, criteria=(
+                        "cpe:2.3:a:openbsd:openssh:*:*:*:*:*:*:*:*"),
+                        version="*", conditional=False)],
+                    "references": [], "vendor_advisories": [],
+                },
+            ],
+        })
+        engine = self.engine(cache_dir=cache_dir)
+        assessment = engine.assess_service(ssh_service("9.6p1"))
+        self.assertEqual(match_ids(assessment),
+                         ["CVE-2099-0001", "CVE-2099-0002"])
+        conditional, wildcard = assessment.matches
+        self.assertEqual(conditional.confidence, CONFIDENCE_MEDIUM)
+        self.assertIn("additional platform conditions",
+                      " ".join(conditional.confidence_reasons))
+        self.assertTrue(conditional.matched_entry["conditional"])
+        self.assertEqual(wildcard.confidence, CONFIDENCE_LOW)
+        self.assertIn("no version range",
+                      " ".join(wildcard.confidence_reasons))
+        self.assertIn("unconfirmed",
+                      " ".join(wildcard.confidence_reasons))
+        self.assertTrue(wildcard.matched_entry["wildcard"])
+
+    def test_vendor_agreement_resolves_nvd_wildcard_confidence(self):
+        cache_dir = self.tmp / "wildcard-vendor-cache"
+        cache = CveCache(cache_dir)
+        empty = {"version_start_including": "", "version_start_excluding": "",
+                 "version_end_including": "", "version_end_excluding": ""}
+        cache.write_product(NGINX, {
+            "source": "nvd", "vendor": "f5", "product": "nginx",
+            "fetched_at": 1000.0, "count": 1,
+            "cves": [{
+                "id": "CVE-2026-123633",
+                "description": "wildcard NVD record with vendor agreement",
+                "affected": [dict(empty, criteria=(
+                    "cpe:2.3:a:f5:nginx:*:*:*:*:*:*:*:*"),
+                    version="*", conditional=False)],
+                "references": [], "vendor_advisories": [],
+            }],
+        })
+        advisories = parse_nginx_advisories(
+            load_text("nginx_advisories.html"))
+        cache.write_vendor("nginx", {
+            "source": "vendor_nginx", "source_url": "fixture://nginx",
+            "fetched_at": 1000.0, "count": len(advisories),
+            "advisories": advisories,
+        })
+        engine = self.engine(cache_dir=cache_dir)
+        assessment = engine.assess_service(nginx_service("1.31.8"))
+        self.assertEqual(match_ids(assessment),
+                         ["CVE-2026-123633", "CVE-2026-99999"])
+        agreed = assessment.matches[0]
+        self.assertEqual(agreed.confidence, CONFIDENCE_HIGH)
+        self.assertEqual(agreed.match_sources, ["nvd", "vendor_advisory"])
+        self.assertIn("NVD and vendor advisory agree",
+                      agreed.confidence_reasons)
+
+    def test_sort_order_prefers_confidence_then_kev(self):
+        high_kev = CveMatch("CVE-2099-0003", confidence=CONFIDENCE_HIGH,
+                            cvss_score=7.0, kev={"date_added": "x"})
+        high = CveMatch("CVE-2099-0002", confidence=CONFIDENCE_HIGH,
+                        cvss_score=5.0)
+        low_kev = CveMatch("CVE-2099-0001", confidence=CONFIDENCE_LOW,
+                           cvss_score=10.0, kev={"date_added": "x"})
+        ordered = sorted([low_kev, high, high_kev], key=match_sort_key)
+        self.assertEqual([match.cve_id for match in ordered],
+                         ["CVE-2099-0003", "CVE-2099-0002", "CVE-2099-0001"])
+
+    def test_missing_cache_reports_not_checked_without_network(self):
+        empty_dir = self.tmp / "empty-cache"
+        engine = self.engine(cache_dir=empty_dir)
+        assessment = engine.assess_service(ssh_service("9.6p1"))
+        self.assertFalse(assessment.checked)
+        self.assertEqual(assessment.matches, [])
+        self.assertIn("no CVE feed data available", assessment.reason)
+        self.assertIn("openbsd:openssh", assessment.reason)
+        summary = engine.summary([assessment])
+        self.assertEqual(summary["totals"]["services_checked"], 0)
+        self.assertEqual(summary["totals"]["services_seen"], 1)
+        self.assertEqual(summary["feeds"]["nvd:openbsd:openssh"]["status"],
+                         "missing")
+        self.assertFalse(empty_dir.exists())
+
+    def test_fresh_cache_skips_network_even_when_online(self):
+        engine = self.engine(offline=False, now=1010.0)
+        assessment = engine.assess_service(ssh_service("9.6p1"))
+        self.assertEqual(match_ids(assessment), ["CVE-2024-6387"])
+        self.assertEqual(engine.feed_status["nvd:openbsd:openssh"]["status"],
+                         "cache")
+        self.assertEqual(engine.feed_status["kev"]["status"], "cache")
+        self.assertEqual(engine.feed_status["epss"]["status"], "cache")
+        self.assertEqual(engine.warnings, [])
+
+    def test_stale_offline_cache_is_used_with_status(self):
+        engine = self.engine(now=1000.0 + 2 * DAY, max_age_hours=24.0)
+        assessment = engine.assess_service(ssh_service("9.6p1"))
+        self.assertEqual(match_ids(assessment), ["CVE-2024-6387"])
+        self.assertIsNotNone(assessment.matches[0].kev)
+        self.assertIsNotNone(assessment.matches[0].epss)
+        self.assertEqual(engine.feed_status["nvd:openbsd:openssh"]["status"],
+                         "stale_cache")
+        self.assertEqual(engine.feed_status["kev"]["status"], "stale_cache")
+        self.assertEqual(engine.feed_status["epss"]["status"], "stale_cache")
+        self.assertIn("older than max age",
+                      engine.feed_status["nvd:openbsd:openssh"]["error"])
+        self.assertEqual(engine.warnings, [])
+
+    def test_unmatchable_services_and_product_mapping(self):
+        empty_dir = self.tmp / "empty-unmatchable"
+        engine = self.engine(cache_dir=empty_dir)
+        cases = [
+            (smb_service(),
+             "protocol or negotiation value"),
+            (ServiceInfo(name="rdp", product="RDP", version="CredSSP (NLA)",
+                         confidence=CONFIDENCE_MEDIUM,
+                         version_confidence=CONFIDENCE_MEDIUM),
+             "protocol or negotiation value"),
+            (ServiceInfo(name="winrm", product="Microsoft-HTTPAPI",
+                         version="2.0", confidence=CONFIDENCE_HIGH,
+                         version_confidence=CONFIDENCE_MEDIUM),
+             "not a Windows build version"),
+            (ServiceInfo(name="http", product="cloudflare", version="1.0",
+                         confidence=CONFIDENCE_HIGH,
+                         version_confidence=CONFIDENCE_MEDIUM),
+             "not in the stage-2 product map"),
+            (ServiceInfo(name="mysql", confidence=CONFIDENCE_LOW,
+                         version_confidence="none"),
+             "no software version was disclosed"),
+            (ServiceInfo(name="http", product="nginx", version="1.24.0",
+                         confidence=CONFIDENCE_LOW,
+                         version_confidence=CONFIDENCE_HIGH),
+             "low-confidence port hint"),
+            (ServiceInfo(name="http", product="nginx", version="1.24.0",
+                         confidence=CONFIDENCE_HIGH,
+                         version_confidence=CONFIDENCE_LOW),
+             "version confidence is low"),
+        ]
+        for service, needle in cases:
+            with self.subTest(service=service.label):
+                self.assertEqual(products_for(service), [])
+                assessment = engine.assess_service(service)
+                self.assertFalse(assessment.checked)
+                self.assertEqual(assessment.matches, [])
+                self.assertIn(needle, assessment.reason)
+                self.assertIn("version-based CVE matching skipped",
+                              assessment.reason)
+        self.assertEqual(engine.assess_service(None).reason,
+                         "no service detected")
+        self.assertEqual(engine.feed_status, {})
+        self.assertFalse(empty_dir.exists())
+
+
+class ReportCveTests(unittest.TestCase):
+    def _build(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cache_dir = Path(tmp.name) / "cache"
+        prepare_cache(cache_dir, now=1000.0)
+        engine = CveEngine(cache_dir, offline=True, now=1010.0,
+                           fetcher=boom_fetcher, nvd_min_interval=0)
+        match_ssh = ssh_service("9.6p1")
+        no_match_ssh = ssh_service("9.8p1")
+        smb = smb_service()
+        assessments = [
+            engine.assess_service(match_ssh),
+            engine.assess_service(no_match_ssh),
+            engine.assess_service(smb),
+        ]
+        summary = engine.summary(assessments)
+        host = HostResult(
+            target="vps.example.com", host="vps.example.com",
+            ip="203.0.113.10", closed=1,
+            ports=[
+                PortResult(ip="203.0.113.10", port=22, service=match_ssh,
+                           cve=assessments[0]),
+                PortResult(ip="203.0.113.10", port=2222,
+                           service=no_match_ssh, cve=assessments[1]),
+                PortResult(ip="203.0.113.10", port=445, service=smb,
+                           cve=assessments[2]),
+            ])
+        report = HostScanReport(
+            target="vps.example.com", scope_summary="1 allow / 0 deny",
+            ports=[22, 2222, 445], rate=10.0, timeout=2.0, workers=1,
+            max_hosts=1, connections=6, started_at=100.0, finished_at=102.0,
+            hosts=[host], notes=["CVE note."], cve_summary=summary)
+        return report
+
+    def test_cve_fields_in_json_report(self):
+        report = self._build()
+        payload = report.to_dict()
+        self.assertEqual(payload["format"], "hostscan-report/1")
+        self.assertIn("cve", payload)
+        summary = payload["cve"]
+        self.assertTrue(summary["offline"])
+        totals = summary["totals"]
+        self.assertEqual(totals["services_seen"], 3)
+        self.assertEqual(totals["services_checked"], 2)
+        self.assertEqual(totals["services_with_matches"], 1)
+        self.assertEqual(totals["matched_cves"], 1)
+        self.assertEqual(totals["kev"], 1)
+        self.assertEqual(totals["epss"], 1)
+        self.assertEqual(totals["by_confidence"],
+                         {"high": 1, "medium": 0, "low": 0})
+        self.assertEqual(summary["feeds"]["nvd:openbsd:openssh"]["status"],
+                         "cache")
+        ports = payload["hosts"][0]["ports"]
+        first = ports[0]["cve"]
+        self.assertTrue(first["checked"])
+        self.assertEqual(first["counts"]["total"], 1)
+        self.assertEqual(first["counts"]["kev"], 1)
+        match = first["matches"][0]
+        self.assertEqual(match["cve_id"], "CVE-2024-6387")
+        self.assertEqual(match["confidence"], "high")
+        self.assertEqual(match["kev"]["date_added"], "2024-07-04")
+        self.assertAlmostEqual(match["epss"]["score"], 0.97443, places=6)
+        self.assertEqual(match["vendor_advisories"][0]["url"],
+                         "https://www.openbsd.org/errata74.html")
+        second = ports[1]["cve"]
+        self.assertTrue(second["checked"])
+        self.assertEqual(second["matches"], [])
+        self.assertEqual(second["counts"]["total"], 0)
+        third = ports[2]["cve"]
+        self.assertFalse(third["checked"])
+        self.assertIn("version-based CVE matching skipped", third["reason"])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "report.json"
+            report_writer.write_json(report, path)
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(loaded["cve"]["totals"]["matched_cves"], 1)
+        # Stage-1 report shape stays free of the optional CVE key.
+        plain = HostScanReport(target="192.0.2.1")
+        self.assertNotIn("cve", plain.to_dict())
+
+    def test_cve_markdown_section(self):
+        report = self._build()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "report.md"
+            report_writer.write_markdown(report, path)
+            text = path.read_text(encoding="utf-8")
+        self.assertIn("## CVE matches", text)
+        self.assertIn("Offline cache only: yes", text)
+        self.assertIn("| Feed | Status | Records | Fetched | Note |", text)
+        self.assertIn("| nvd:openbsd:openssh | cache | 3 |", text)
+        self.assertIn("| kev | cache | 3 |", text)
+        self.assertIn("| epss | cache | 4 |", text)
+        self.assertIn("### vps.example.com (203.0.113.10)", text)
+        self.assertIn("#### 22/tcp ssh OpenSSH 9.6p1 - 1 CVE match(es)", text)
+        self.assertIn(
+            "##### CVE-2024-6387 - confidence high - CISA KEV / "
+            "EPSS 0.974 / CVSS 8.1 HIGH", text)
+        self.assertIn("A signal handler race condition", text)
+        self.assertIn("- Confidence: **high** -", text)
+        self.assertIn("range match", text)
+        self.assertIn("- CVSS: 8.1 HIGH (v3.1)", text)
+        self.assertIn("- CWE: CWE-362, CWE-364", text)
+        self.assertIn("- Matched by: nvd", text)
+        self.assertIn(
+            "- CISA KEV: added 2024-07-04, due 2024-07-25, "
+            "ransomware: Unknown", text)
+        self.assertIn("- Required action: Apply mitigations", text)
+        self.assertIn(
+            "- EPSS: 0.974 (percentile 1.000, date 2026-12-22)", text)
+        self.assertIn(
+            "- Vendor advisory: [openbsd.org](https://www.openbsd.org/errata74.html)",
+            text)
+        self.assertIn(
+            "- NVD: [CVE-2024-6387](https://nvd.nist.gov/vuln/detail/CVE-2024-6387)",
+            text)
+        self.assertIn("`2222/tcp` ssh OpenSSH 9.8p1: **0 matches**", text)
+        self.assertIn("`445/tcp` smb SMB 3.1.1: **not checked**", text)
+        self.assertIn("CVE note.", text)
+        self.assertIn("not proof", text)
+        self.assertLess(text.index("## Hosts"), text.index("## CVE matches"))
+        self.assertLess(text.index("## CVE matches"), text.index("## Notes"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -8,6 +8,7 @@ Usage
     python main.py --scan PATH --html out.html
     python main.py --scan PATH --show-evidence
     python main.py --poc URL           # active PoC verification
+    python main.py --hostscan HOST     # external host scan (stage 1)
     python main.py --list-plugins      # show discovered modules
     python main.py --self-test         # verify the install works
 
@@ -195,7 +196,31 @@ def main(argv=None) -> int:
     except Exception as exc:
         poc_error = f"{type(exc).__name__}: {exc}"
 
+    cmd_hostscan = None
+    hostscan_requested = None
+    hostscan_error = ""
+    try:
+        from hostscan.cli import (add_arguments as add_hostscan_arguments,
+                                  cmd_hostscan as _cmd_hostscan,
+                                  hostscan_requested as _hostscan_requested)
+        add_hostscan_arguments(parser)
+        cmd_hostscan = _cmd_hostscan
+        hostscan_requested = _hostscan_requested
+    except Exception as exc:
+        hostscan_error = f"{type(exc).__name__}: {exc}"
+
     args = parser.parse_args(argv)
+
+    wants_hostscan = (bool(hostscan_requested(args))
+                      if hostscan_requested is not None
+                      else bool(getattr(args, "hostscan", None)))
+    if wants_hostscan:
+        if cmd_hostscan is None:
+            print("Host scan is unavailable: "
+                  + (hostscan_error or "hostscan package missing"),
+                  file=sys.stderr)
+            return 2
+        return cmd_hostscan(args)
 
     try:
         reg = build_registry()
