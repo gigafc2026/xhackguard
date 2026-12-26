@@ -78,17 +78,28 @@ budget, and 500 is the hard maximum. `--poc-dry-run` does not need the guard
 flags.
 
 Bootstrap and auto-login traffic use the same checks. In the GUI, the browser
-warm-up, token fetch, login submit, PIN/captcha steps and redirects pass the
-scope check (the browser route filter also blocks out-of-scope subresources)
-and consume the same request budget; after bootstrap, the remaining budget is
-passed to the PoC modules. In the CLI, auto-login discovery GETs and the login
-submit use the engine HTTP client with the same scope and request limit; an
-exhausted budget stops discovery or aborts login with an error instead of
-sending more requests. The dry-run plan lists the deterministic bootstrap and
-auto-login discovery requests, skips out-of-scope steps, stops at the limit,
-and adds a `Login/bootstrap: <source> (<state>)` line to the summary. Steps
-that depend on the live page (hidden fields, PIN, captcha, link pages) follow
-the same scope check and limit when they are sent.
+warm-up counts every in-scope request, including subresources, toward the
+request limit. The browser route filter checks every request: out-of-scope
+URLs and subresources are blocked without spending a budget unit, while each
+in-scope request spends one unit and increments `session.requests`. When the
+limit is reached during browser warm-up, later subresources are aborted and
+`session.limit_reached` is set with the note `request limit reached`; requests
+already sent stay counted. If the browser route cannot be installed, warm-up
+falls back to one navigation: it spends one unit and counts one request before
+`goto`, or does not open the page when the budget is already empty. If the
+browser starts with an empty budget, it does not launch at all and sets the
+same limit note. Token fetch, login submit, PIN/captcha steps and redirects
+pass the scope check and consume the same request budget; after bootstrap, the
+remaining budget is passed to the PoC modules. In the CLI, auto-login
+discovery GETs and the login submit use the engine HTTP client with the same
+scope and request limit; an exhausted budget stops discovery or aborts login
+with an error instead of sending more requests. The dry-run plan lists the
+deterministic bootstrap and auto-login discovery requests, skips out-of-scope
+steps, stops at the limit, and adds a `Login/bootstrap: <source> (<state>)`
+line to the summary. Browser subresources are counted at runtime because the
+plan cannot know them in advance. Steps that depend on the live page (hidden
+fields, PIN, captcha, link pages) follow the same scope check and limit when
+they are sent.
 
 The guard also covers the other active senders:
 
@@ -560,9 +571,13 @@ The PoC tab mirrors the flags above and adds a Requests pane:
   keeps the previous results. The summary includes bootstrap and auto-login
   steps and the `Login/bootstrap` line
 - bootstrap and auto-login traffic in an active GUI run uses the same scope and
-  `Max req` limit: out-of-scope URLs and redirects are refused, the browser
-  route filter blocks out-of-scope subresources, and the leftover budget after
-  bootstrap becomes the module request limit
+  `Max req` limit: out-of-scope URLs and redirects are refused, every in-scope
+  browser request (including subresources) counts toward the limit, and
+  out-of-scope subresources are blocked without spending budget. When the limit
+  is reached, later subresources are aborted and the log shows `bootstrap
+  request limit reached`. If the browser route cannot be installed, warm-up
+  falls back to one request, or skips `goto` when the budget is empty. The
+  leftover budget after bootstrap becomes the module request limit
 
 - `Auto` next to the login fields replaces the Login URL box; it still needs
   account A, and the manual URL wins if both are filled
