@@ -103,6 +103,8 @@ class ScanOptions:
     workers: int = DEFAULT_WORKERS
     max_hosts: int = MAX_HOSTS_DEFAULT
     out_dir: str = ""
+    json_path: str = ""
+    md_path: str = ""
     cve_enabled: bool = False
     cve_offline: bool = False
     cve_cache: str = DEFAULT_CVE_CACHE
@@ -119,6 +121,8 @@ class ScanOutcome:
     entry_summary: Dict[str, Any]
     cve_summary: Optional[Dict[str, Any]] = None
     cancelled: bool = False
+    json_path: Optional[Path] = None
+    md_path: Optional[Path] = None
 
 
 @dataclass
@@ -127,6 +131,8 @@ class DiffOutcome:
     out_dir: Optional[Path] = None
     old_path: str = ""
     new_path: str = ""
+    json_path: Optional[Path] = None
+    md_path: Optional[Path] = None
 
 
 # --------------------------------------------------------------------------- #
@@ -162,6 +168,8 @@ def parse_scan_options(
     workers: Any = None,
     max_hosts: Any = None,
     out_dir: str = "",
+    json_path: Any = "",
+    md_path: Any = "",
     cve_enabled: bool = False,
     cve_offline: bool = False,
     cve_cache: Any = "",
@@ -208,6 +216,8 @@ def parse_scan_options(
         workers=workers_value,
         max_hosts=max_hosts_value,
         out_dir=str(out_dir or "").strip(),
+        json_path=str(json_path or "").strip(),
+        md_path=str(md_path or "").strip(),
         cve_enabled=bool(cve_enabled or offline),
         cve_offline=offline,
         cve_cache=str(cve_cache or "").strip() or DEFAULT_CVE_CACHE,
@@ -380,13 +390,24 @@ def execute_scan(
         entry_summary=entry_summary,
     )
     folder = resolve_out_dir(options.out_dir, base_dir, target, now=finished)
+    custom_json = (resolve_against(base_dir, options.json_path)
+                   if options.json_path else None)
+    custom_md = (resolve_against(base_dir, options.md_path)
+                 if options.md_path else None)
+    write_target = folder
     try:
         folder.mkdir(parents=True, exist_ok=True)
         report_writer.write_json(report, folder / "host-report.json")
         report_writer.write_markdown(report, folder / "host-report.md")
+        if custom_json is not None:
+            write_target = custom_json
+            report_writer.write_json(report, custom_json)
+        if custom_md is not None:
+            write_target = custom_md
+            report_writer.write_markdown(report, custom_md)
     except OSError as exc:
         raise ScanInputError(
-            f"Cannot write reports to {folder}: {exc}", field="output",
+            f"Cannot write reports to {write_target}: {exc}", field="output",
             detail=str(exc)) from None
 
     return ScanOutcome(
@@ -397,6 +418,8 @@ def execute_scan(
         entry_summary=entry_summary,
         cve_summary=cve_summary,
         cancelled=cancelled,
+        json_path=custom_json,
+        md_path=custom_md,
     )
 
 
@@ -405,6 +428,8 @@ def execute_diff(
     new_path: Any,
     *,
     out_dir: Any = "",
+    json_path: Any = "",
+    md_path: Any = "",
     base_dir: Any = None,
 ) -> DiffOutcome:
     """Compare two hostscan-report/1 files; optionally write diff reports."""
@@ -426,14 +451,26 @@ def execute_diff(
     raw_out = str(out_dir or "").strip()
     if raw_out:
         folder = resolve_against(base, raw_out)
-        try:
+    raw_json = str(json_path or "").strip()
+    raw_md = str(md_path or "").strip()
+    custom_json = resolve_against(base, raw_json) if raw_json else None
+    custom_md = resolve_against(base, raw_md) if raw_md else None
+    write_target = folder or custom_json or custom_md
+    try:
+        if folder is not None:
             folder.mkdir(parents=True, exist_ok=True)
             write_diff_json(data, folder / "host-diff.json")
             write_diff_markdown(data, folder / "host-diff.md")
-        except OSError as exc:
-            raise ScanInputError(
-                f"Cannot write diff reports to {folder}: {exc}",
-                field="output", detail=str(exc)) from None
+        if custom_json is not None:
+            write_target = custom_json
+            write_diff_json(data, custom_json)
+        if custom_md is not None:
+            write_target = custom_md
+            write_diff_markdown(data, custom_md)
+    except OSError as exc:
+        raise ScanInputError(
+            f"Cannot write diff reports to {write_target}: {exc}",
+            field="output", detail=str(exc)) from None
     return DiffOutcome(
         data=data, out_dir=folder, old_path=str(old_file),
-        new_path=str(new_file))
+        new_path=str(new_file), json_path=custom_json, md_path=custom_md)

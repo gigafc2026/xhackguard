@@ -43,12 +43,17 @@ keduanya harus setara untuk opsi yang sama.
 - [ ] **Copy summary** menyalin ringkasan. Tempel di editor untuk memeriksa.
 - [ ] Isi **Output folder** relatif (mis. `host_out/uji`). Artefak ditulis di
       folder proyek.
+- [ ] Isi **JSON report (optional)** dan **MD report (optional)** dengan path
+      lain (mis. `laporan/scan.json` dan `laporan/scan.md`). Klik **Run Host
+      Scan**. Kedua file tertulis dan path-nya muncul di Log.
 - [ ] Pakai **Scope file** berisi host lain. Muncul pesan scope error dan tidak
       ada scan.
 - [ ] Bandingkan dengan CLI:
       `python main.py --hostscan 127.0.0.1 --hostscan-ports 8000 --hostscan-out host_out/cli`.
       Isi `host-report.json` setara dengan hasil GUI (kecuali timestamp dan
       path).
+- [ ] Jalankan CLI dengan `--hostscan-json` dan `--hostscan-md` ke path yang
+      sama seperti langkah GUI di atas. Isi file harus setara.
 
 ## Host Diff
 
@@ -63,6 +68,9 @@ keduanya harus setara untuk opsi yang sama.
 - [ ] Isi **Output folder**, klik **Compare Reports**. Status menyebut folder,
       `host-diff.json` dan `host-diff.md` ada, dan **Open output folder**
       membuka folder itu.
+- [ ] Isi **JSON report (optional)** dan **MD report (optional)** dengan path
+      lain, lalu klik **Compare Reports**. Kedua file tertulis dan status
+      menyebut path-nya.
 - [ ] Pilih file lama dan baru yang sama. Status "No differences between the
       two reports." dan tabel kosong.
 - [ ] **Copy result** menyalin ringkasan diff. Tempel di editor untuk
@@ -70,3 +78,5 @@ keduanya harus setara untuk opsi yang sama.
 - [ ] Bandingkan dengan CLI:
       `python main.py --hostscan-diff OLD NEW --hostscan-out host_out/diff`.
       Hitungan dan baris perubahan sama dengan tabel GUI.
+- [ ] Jalankan CLI dengan `--hostscan-json` dan `--hostscan-md` ke path yang
+      sama seperti langkah GUI di atas. Isi file harus setara.

@@ -107,6 +107,8 @@ class HostScanTab(ttk.Frame):
         self.var_workers = tk.StringVar(value=str(DEFAULT_WORKERS))
         self.var_max_hosts = tk.StringVar(value=str(MAX_HOSTS_DEFAULT))
         self.var_out = tk.StringVar()
+        self.var_json = tk.StringVar()
+        self.var_md = tk.StringVar()
         self.var_cve = tk.BooleanVar(value=False)
         self.var_cve_offline = tk.BooleanVar(value=False)
         self.var_cve_cache = tk.StringVar(value=DEFAULT_CVE_CACHE)
@@ -155,7 +157,20 @@ class HostScanTab(ttk.Frame):
         ttk.Checkbutton(row, text="Offline cache only",
                         variable=self.var_cve_offline).pack(side=LEFT)
 
-        # Row 4: CVE cache settings and hint.
+        # Row 4: optional custom JSON and Markdown report paths.
+        row = ttk.Frame(self)
+        row.pack(fill=X, pady=(0, 5))
+        ttk.Label(row, text="JSON report (optional)").pack(side=LEFT)
+        self.entry_json = ttk.Entry(row, textvariable=self.var_json, width=30)
+        self.entry_json.pack(side=LEFT, fill=X, expand=True, padx=(4, 4))
+        ttk.Button(row, text="Browse...", command=self._pick_json).pack(
+            side=LEFT, padx=(0, 10))
+        ttk.Label(row, text="MD report (optional)").pack(side=LEFT)
+        self.entry_md = ttk.Entry(row, textvariable=self.var_md, width=30)
+        self.entry_md.pack(side=LEFT, fill=X, expand=True, padx=(4, 4))
+        ttk.Button(row, text="Browse...", command=self._pick_md).pack(side=LEFT)
+
+        # Row 5: CVE cache settings and hint.
         row = ttk.Frame(self)
         row.pack(fill=X, pady=(0, 4))
         ttk.Label(row, text="CVE cache").pack(side=LEFT)
@@ -377,6 +392,22 @@ class HostScanTab(ttk.Frame):
         if folder:
             self.var_out.set(folder)
 
+    def _pick_json(self):
+        path = filedialog.asksaveasfilename(
+            title="Choose host scan JSON report path",
+            defaultextension=".json",
+            filetypes=[("JSON report", "*.json"), ("All files", "*.*")])
+        if path:
+            self.var_json.set(path)
+
+    def _pick_md(self):
+        path = filedialog.asksaveasfilename(
+            title="Choose host scan Markdown report path",
+            defaultextension=".md",
+            filetypes=[("Markdown report", "*.md"), ("All files", "*.*")])
+        if path:
+            self.var_md.set(path)
+
     # ------------------------------------------------------------------ #
     # Run / stop / drain
     # ------------------------------------------------------------------ #
@@ -394,6 +425,8 @@ class HostScanTab(ttk.Frame):
                 workers=self.var_workers.get(),
                 max_hosts=self.var_max_hosts.get(),
                 out_dir=self.var_out.get(),
+                json_path=self.var_json.get(),
+                md_path=self.var_md.get(),
                 cve_enabled=bool(self.var_cve.get()),
                 cve_offline=bool(self.var_cve_offline.get()),
                 cve_cache=self.var_cve_cache.get(),
@@ -585,8 +618,13 @@ class HostScanTab(ttk.Frame):
                 "Host scan", "No output folder yet. Run a host scan first.")
 
     def open_markdown(self):
+        candidates = []
+        if self._result is not None and getattr(
+                self._result, "md_path", None):
+            candidates.append(Path(self._result.md_path))
         if self._out_dir:
-            path = Path(self._out_dir) / "host-report.md"
+            candidates.append(Path(self._out_dir) / "host-report.md")
+        for path in candidates:
             if path.exists():
                 webbrowser.open(path.resolve().as_uri())
                 return
@@ -627,6 +665,8 @@ class HostDiffTab(ttk.Frame):
         self.var_old = tk.StringVar()
         self.var_new = tk.StringVar()
         self.var_out = tk.StringVar()
+        self.var_json = tk.StringVar()
+        self.var_md = tk.StringVar()
         self.var_status = tk.StringVar(value="Ready")
         self.var_summary = tk.StringVar(
             value="Choose an old and a new host-report.json file.")
@@ -649,11 +689,24 @@ class HostDiffTab(ttk.Frame):
         ttk.Button(row, text="Browse...", command=self._pick_out).pack(
             side=LEFT)
 
+        row = ttk.Frame(self)
+        row.pack(fill=X, pady=(0, 6))
+        ttk.Label(row, text="JSON report (optional)").pack(side=LEFT)
+        self.entry_json = ttk.Entry(row, textvariable=self.var_json, width=30)
+        self.entry_json.pack(side=LEFT, fill=X, expand=True, padx=(6, 6))
+        ttk.Button(row, text="Browse...", command=self._pick_json).pack(
+            side=LEFT, padx=(0, 10))
+        ttk.Label(row, text="MD report (optional)").pack(side=LEFT)
+        self.entry_md = ttk.Entry(row, textvariable=self.var_md, width=30)
+        self.entry_md.pack(side=LEFT, fill=X, expand=True, padx=(6, 6))
+        ttk.Button(row, text="Browse...", command=self._pick_md).pack(side=LEFT)
+
         ttk.Label(
             self,
             text="Optional output folder: host-diff.json and host-diff.md are "
-                 "written there. Comparing reads existing files only; no "
-                 "network scan is performed.",
+                 "written there. Optional JSON/MD paths write copies to those "
+                 "files. Comparing reads existing files only; no network scan "
+                 "is performed.",
             style="Dim.TLabel").pack(anchor="w", pady=(0, 6))
 
         actions = ttk.Frame(self)
@@ -715,12 +768,31 @@ class HostDiffTab(ttk.Frame):
         if folder:
             self.var_out.set(folder)
 
+    def _pick_json(self):
+        path = filedialog.asksaveasfilename(
+            title="Choose host diff JSON report path",
+            defaultextension=".json",
+            filetypes=[("JSON report", "*.json"), ("All files", "*.*")])
+        if path:
+            self.var_json.set(path)
+
+    def _pick_md(self):
+        path = filedialog.asksaveasfilename(
+            title="Choose host diff Markdown report path",
+            defaultextension=".md",
+            filetypes=[("Markdown report", "*.md"), ("All files", "*.*")])
+        if path:
+            self.var_md.set(path)
+
     def compare(self):
         self.var_status.set("Comparing reports...")
         try:
             result = run_host_diff(
                 self.var_old.get(), self.var_new.get(),
-                out_dir=self.var_out.get(), base_dir=self._base_dir())
+                out_dir=self.var_out.get(),
+                json_path=self.var_json.get(),
+                md_path=self.var_md.get(),
+                base_dir=self._base_dir())
         except (HostScanInputError, DiffError) as exc:
             self.var_status.set("Compare failed")
             messagebox.showerror("Host diff", str(exc))
@@ -742,6 +814,10 @@ class HostDiffTab(ttk.Frame):
                                      row["detail"]))
         self.var_summary.set(diff_summary_text(result.data))
         suffix = f"  ·  saved to {result.out_dir}" if result.out_dir else ""
+        if result.json_path:
+            suffix += f"  ·  JSON: {result.json_path}"
+        if result.md_path:
+            suffix += f"  ·  MD: {result.md_path}"
         if rows:
             self.var_status.set(f"Compared: {len(rows)} change(s){suffix}")
         else:

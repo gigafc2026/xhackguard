@@ -46,6 +46,8 @@ def parse_scan_request(
     workers: Any = "",
     max_hosts: Any = "",
     out_dir: str = "",
+    json_path: str = "",
+    md_path: str = "",
     cve_enabled: bool = False,
     cve_offline: bool = False,
     cve_cache: str = "",
@@ -63,6 +65,8 @@ def parse_scan_request(
         workers=workers,
         max_hosts=max_hosts,
         out_dir=out_dir,
+        json_path=json_path,
+        md_path=md_path,
         cve_enabled=cve_enabled,
         cve_offline=cve_offline,
         cve_cache=cve_cache,
@@ -143,6 +147,10 @@ def run_host_scan(
             log(f"warning: {warning}")
     log(entry_summary_text(outcome.entry_summary, len(outcome.entry_paths)))
     log("Artifacts: " + str(outcome.out_dir))
+    if outcome.json_path is not None:
+        log("JSON: " + str(outcome.json_path))
+    if outcome.md_path is not None:
+        log("MD: " + str(outcome.md_path))
     return outcome
 
 
@@ -151,11 +159,14 @@ def run_host_diff(
     new_path: str,
     *,
     out_dir: str = "",
+    json_path: str = "",
+    md_path: str = "",
     base_dir: Any = None,
 ) -> DiffResult:
     """Compare two hostscan-report/1 files; optionally write diff files."""
     return execute_diff(
-        old_path, new_path, out_dir=out_dir, base_dir=base_dir)
+        old_path, new_path, out_dir=out_dir, json_path=json_path,
+        md_path=md_path, base_dir=base_dir)
 
 # --------------------------------------------------------------------------- #
 # Display helpers

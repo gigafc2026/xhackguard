@@ -74,6 +74,8 @@ def main() -> int:
         for name, widget in (
                 ("host target entry", app.hostscan_tab.entry_target),
                 ("host ports entry", app.hostscan_tab.entry_ports),
+                ("host json path entry", app.hostscan_tab.entry_json),
+                ("host md path entry", app.hostscan_tab.entry_md),
                 ("host port tree", app.hostscan_tab.port_tree),
                 ("jalur masuk tree", app.hostscan_tab.entry_tree),
                 ("host log text", app.hostscan_tab.log_text),
@@ -82,8 +84,15 @@ def main() -> int:
                 problems.append(f"{name} was not built")
     if app.hostdiff_tab is None:
         problems.append("Host Diff tab was not built")
-    elif not app.hostdiff_tab.tree.winfo_exists():
-        problems.append("host diff tree was not built")
+    else:
+        if not app.hostdiff_tab.tree.winfo_exists():
+            problems.append("host diff tree was not built")
+        for name, widget in (
+                ("diff json path entry", app.hostdiff_tab.entry_json),
+                ("diff md path entry", app.hostdiff_tab.entry_md),
+        ):
+            if not widget.winfo_exists():
+                problems.append(f"{name} was not built")
 
     # --- interaction smoke ---------------------------------------------- #
     app._set_all_plugins(False)

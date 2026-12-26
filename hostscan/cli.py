@@ -3,15 +3,11 @@
 from __future__ import annotations
 
 import sys
-from pathlib import Path
 
-from . import report as report_writer
 from .diff import (
     DIFF_AREAS,
     DiffError,
     describe_entry,
-    write_json as write_diff_json,
-    write_markdown as write_diff_markdown,
 )
 from .models import CONFIDENCE_HIGH, CONFIDENCE_LOW, CONFIDENCE_MEDIUM
 from .scanner import (
@@ -254,6 +250,8 @@ def _cmd_hostscan_diff(args, paths) -> int:
         outcome = execute_diff(
             old_path, new_path,
             out_dir=getattr(args, "hostscan_out", None) or "",
+            json_path=getattr(args, "hostscan_json", None) or "",
+            md_path=getattr(args, "hostscan_md", None) or "",
             base_dir=None)
     except ScanInputError as exc:
         if exc.field == "output":
@@ -267,16 +265,10 @@ def _cmd_hostscan_diff(args, paths) -> int:
     _print_diff(outcome.data)
     if outcome.out_dir is not None:
         print(f"Artifacts -> {outcome.out_dir}")
-    try:
-        if getattr(args, "hostscan_json", None):
-            write_diff_json(outcome.data, Path(args.hostscan_json))
-            print(f"JSON      -> {args.hostscan_json}")
-        if getattr(args, "hostscan_md", None):
-            write_diff_markdown(outcome.data, Path(args.hostscan_md))
-            print(f"MD        -> {args.hostscan_md}")
-    except OSError as exc:
-        print(f"diff write failed: {exc}", file=sys.stderr)
-        return 1
+    if outcome.json_path is not None:
+        print(f"JSON      -> {outcome.json_path}")
+    if outcome.md_path is not None:
+        print(f"MD        -> {outcome.md_path}")
     return 0
 
 
@@ -305,6 +297,8 @@ def cmd_hostscan(args) -> int:
             workers=getattr(args, "hostscan_workers", None),
             max_hosts=getattr(args, "hostscan_max_hosts", None),
             out_dir=getattr(args, "hostscan_out", None) or "",
+            json_path=getattr(args, "hostscan_json", None) or "",
+            md_path=getattr(args, "hostscan_md", None) or "",
             cve_enabled=cve_requested,
             cve_offline=bool(getattr(args, "hostscan_cve_offline", False)),
             cve_cache=getattr(args, "hostscan_cve_cache", None),
@@ -351,7 +345,7 @@ def cmd_hostscan(args) -> int:
         outcome = execute_scan(options, on_event=on_event)
     except ScanInputError as exc:
         print(_scan_error_text(exc), file=sys.stderr)
-        return 2
+        return 1 if exc.field == "output" else 2
     except KeyboardInterrupt:
         print("\nhost scan: cancelled", file=sys.stderr)
         return 130
@@ -397,19 +391,9 @@ def cmd_hostscan(args) -> int:
     if entry_summary is not None:
         _print_entry_summary(entry_paths or [], entry_summary)
 
-    if getattr(args, "hostscan_json", None):
-        try:
-            report_writer.write_json(report, Path(args.hostscan_json))
-        except OSError as exc:
-            print(f"report write failed: {exc}", file=sys.stderr)
-            return 1
-        print(f"JSON      -> {args.hostscan_json}")
-    if getattr(args, "hostscan_md", None):
-        try:
-            report_writer.write_markdown(report, Path(args.hostscan_md))
-        except OSError as exc:
-            print(f"report write failed: {exc}", file=sys.stderr)
-            return 1
-        print(f"MD        -> {args.hostscan_md}")
+    if outcome.json_path is not None:
+        print(f"JSON      -> {outcome.json_path}")
+    if outcome.md_path is not None:
+        print(f"MD        -> {outcome.md_path}")
     print(f"Artifacts -> {outcome.out_dir}")
     return 0
