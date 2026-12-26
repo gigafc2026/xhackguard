@@ -6,11 +6,13 @@ does not scan or change any target.
 
 from __future__ import annotations
 
+import html
 import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .models import REPORT_FORMAT
+from .report import _HTML_STYLE, write_zip as write_zip_bundle
 
 TOOL_NAME = "XHackGuard Host Scan Diff"
 DIFF_FORMAT = "hostscan-diff/1"
@@ -646,14 +648,142 @@ def render_markdown(diff: Dict[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _html(value: Any) -> str:
+    return html.escape("" if value is None else str(value), quote=True)
+
+
+def _html_table(headers: List[str], rows: List[List[str]]) -> List[str]:
+    parts = ["<table><thead><tr>"]
+    parts += [f"<th>{_html(cell)}</th>" for cell in headers]
+    parts.append("</tr></thead><tbody>")
+    for row in rows:
+        parts.append("<tr>" + "".join(f"<td>{cell}</td>" for cell in row)
+                     + "</tr>")
+    parts.append("</tbody></table>")
+    return parts
+
+
+def render_html(diff: Dict[str, Any]) -> str:
+    """Render a standalone HTML diff report (embedded CSS, no scripts)."""
+    old = diff.get("old") if isinstance(diff.get("old"), dict) else {}
+    new = diff.get("new") if isinstance(diff.get("new"), dict) else {}
+    target = _text(new.get("target")) or _text(old.get("target")) or "-"
+    parts = [
+        "<!DOCTYPE html>",
+        '<html lang="en">',
+        "<head>",
+        '<meta charset="utf-8">',
+        '<meta name="viewport" content="width=device-width, initial-scale=1">',
+        f"<title>XHackGuard Host Scan Diff - {_html(target)}</title>",
+        f"<style>{_HTML_STYLE}</style>",
+        "</head>",
+        "<body>",
+        '<div class="page">',
+        "<header>",
+        '<p class="eyebrow">XHackGuard Host Scan Diff</p>',
+        f"<h1>Host Scan Diff: {_html(target)}</h1>",
+        "</header>",
+    ]
+    meta_rows = []
+    for label, meta in (("Old report", old), ("New report", new)):
+        meta_rows.append([
+            _html(label),
+            f"<code>{_html(meta.get('path') or '-')}</code>",
+            _html(meta.get("target") or "-"),
+            _html(meta.get("generated_at") or "-"),
+        ])
+    parts += _html_table(
+        ["Report", "Path", "Target", "Generated"], meta_rows)
+    note = diff.get("note")
+    if note:
+        parts.append(f'<p class="muted">{_html(note)}</p>')
+
+    parts.append("<h2>Summary</h2>")
+    summary = (diff.get("summary")
+               if isinstance(diff.get("summary"), dict) else {})
+    summary_rows = []
+    for key, title, _kind in _MD_AREAS:
+        counts = (summary.get(key)
+                  if isinstance(summary.get(key), dict) else {})
+        summary_rows.append(
+            [_html(title)] + [
+                _html(counts.get(field, 0))
+                for field in ("added", "removed", "changed", "unchanged")
+            ])
+    parts += _html_table(
+        ["Area", "Added", "Removed", "Changed", "Unchanged"],
+        summary_rows)
+
+    for key, title, kind in _MD_AREAS:
+        parts.append(f"<h2>{_html(title)}</h2>")
+        area = diff.get(key) if isinstance(diff.get(key), dict) else {}
+        any_item = False
+        for status, heading in (("added", "Added"),
+                                ("removed", "Removed"),
+                                ("changed", "Changed")):
+            raw_entries = area.get(status)
+            entries = ([entry for entry in raw_entries
+                        if isinstance(entry, dict)]
+                       if isinstance(raw_entries, list) else [])
+            if not entries:
+                continue
+            any_item = True
+            parts.append(f"<h3>{_html(heading)} ({len(entries)})</h3>")
+            rows = []
+            for entry in entries:
+                endpoint = _text(entry.get("endpoint")) or "-"
+                host = _text(entry.get("host")) or "-"
+                rows.append([
+                    f"<code>{_html(endpoint)}</code>",
+                    _html(host),
+                    _html(describe_entry(kind, entry)),
+                ])
+            parts += _html_table(["Endpoint", "Host", "Detail"], rows)
+        if not any_item:
+            parts.append('<p class="muted">No changes.</p>')
+
+    parts += [
+        '<p class="muted">Read-only comparison of two host scan reports. '
+        "No network requests were made.</p>",
+        "</div>",
+        "</body>",
+        "</html>",
+    ]
+    return "\n".join(parts) + "\n"
+
+
+def render_json(diff: Dict[str, Any]) -> str:
+    """Return the JSON text for a diff document."""
+    return json.dumps(diff, indent=2, ensure_ascii=False, default=str) + "\n"
+
+
 def write_json(diff: Dict[str, Any], path) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(diff, indent=2, ensure_ascii=False, default=str)
-    target.write_text(payload + "\n", encoding="utf-8")
+    target.write_text(render_json(diff), encoding="utf-8")
 
 
 def write_markdown(diff: Dict[str, Any], path) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(render_markdown(diff), encoding="utf-8")
+
+
+def write_html(diff: Dict[str, Any], path) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(render_html(diff), encoding="utf-8")
+
+
+def diff_bundle_members(diff: Dict[str, Any]) -> List[tuple]:
+    """Canonical bundle members for one diff document."""
+    return [
+        ("host-diff.json", render_json(diff)),
+        ("host-diff.md", render_markdown(diff)),
+        ("host-diff.html", render_html(diff)),
+    ]
+
+
+def write_zip(diff: Dict[str, Any], path) -> None:
+    """Write host-diff.json/.md/.html as one ZIP bundle."""
+    write_zip_bundle(path, diff_bundle_members(diff))

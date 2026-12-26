@@ -318,6 +318,8 @@ class PocReport:
     skipped: List[str] = dataclasses.field(default_factory=list)
     results: List[PocResult] = dataclasses.field(default_factory=list)
     resolved: List[PocFinding] = dataclasses.field(default_factory=list)
+    dry_run: bool = False
+    planned_requests: List[dict] = dataclasses.field(default_factory=list)
     app_version: str = "1.1.0"
 
     @property
@@ -395,6 +397,8 @@ class PocReport:
             "artifacts_dir": self.artifacts_dir,
             "resumed": self.resumed,
             "skipped": self.skipped,
+            "dry_run": self.dry_run,
+            "planned_requests": self.planned_requests,
             "counts": self.counts(),
             "status_counts": self.status_counts(),
             "retest": self.retest_counts(),

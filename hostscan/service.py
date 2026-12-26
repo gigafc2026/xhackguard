@@ -23,8 +23,10 @@ from .baseline import (
 from .diff import (
     diff_reports,
     load_report,
+    write_html as write_diff_html,
     write_json as write_diff_json,
     write_markdown as write_diff_markdown,
+    write_zip as write_diff_zip,
 )
 from .entrypath import build_entry_paths, summarize_entry_paths
 from .models import CveAssessment, HostScanReport
@@ -120,6 +122,7 @@ class ScanOptions:
     sarif_path: str = ""
     html_path: str = ""
     csv_path: str = ""
+    zip_path: str = ""
     fail_on: str = ""
     baseline_report: str = ""
     exceptions_file: str = ""
@@ -144,6 +147,7 @@ class ScanOutcome:
     sarif_path: Optional[Path] = None
     html_path: Optional[Path] = None
     csv_path: Optional[Path] = None
+    zip_path: Optional[Path] = None
     fail_on: str = ""
     threshold_exceeded: bool = False
     threshold_hits: int = 0
@@ -157,6 +161,8 @@ class DiffOutcome:
     new_path: str = ""
     json_path: Optional[Path] = None
     md_path: Optional[Path] = None
+    html_path: Optional[Path] = None
+    zip_path: Optional[Path] = None
 
 
 # --------------------------------------------------------------------------- #
@@ -197,6 +203,7 @@ def parse_scan_options(
     sarif_path: Any = "",
     html_path: Any = "",
     csv_path: Any = "",
+    zip_path: Any = "",
     fail_on: Any = "",
     baseline_report: Any = "",
     exceptions_file: Any = "",
@@ -260,6 +267,7 @@ def parse_scan_options(
         sarif_path=str(sarif_path or "").strip(),
         html_path=str(html_path or "").strip(),
         csv_path=str(csv_path or "").strip(),
+        zip_path=str(zip_path or "").strip(),
         fail_on=fail_on_value,
         baseline_report=str(baseline_report or "").strip(),
         exceptions_file=str(exceptions_file or "").strip(),
@@ -311,8 +319,8 @@ def execute_scan(
     on_event: Optional[EventCallback] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> ScanOutcome:
-    """Run one external host scan and write host-report.json/.md/.html
-    and host-inventory.csv.
+    """Run one external host scan and write host-report.json/.md/.html,
+    host-inventory.csv and the host-report.zip bundle.
 
     Emits presentation-neutral events:
     ``target``, ``scope``, ``ports``, ``cve_setup``, ``open``, ``cancelled``.
@@ -471,6 +479,9 @@ def execute_scan(
                    if options.html_path else None)
     custom_csv = (resolve_against(base_dir, options.csv_path)
                   if options.csv_path else None)
+    custom_zip = (resolve_against(base_dir, options.zip_path)
+                  if options.zip_path else None)
+    payload = report.to_dict()
     write_target = folder
     try:
         folder.mkdir(parents=True, exist_ok=True)
@@ -478,6 +489,15 @@ def execute_scan(
         report_writer.write_markdown(report, folder / "host-report.md")
         report_writer.write_html(report, folder / "host-report.html")
         report_writer.write_csv(report, folder / "host-inventory.csv")
+        bundle = [
+            ("host-report.json", (folder / "host-report.json").read_bytes()),
+            ("host-report.md", (folder / "host-report.md").read_bytes()),
+            ("host-report.html", (folder / "host-report.html").read_bytes()),
+            ("host-inventory.csv",
+             (folder / "host-inventory.csv").read_bytes()),
+            ("host-report.sarif", report_writer.render_sarif(payload)),
+        ]
+        report_writer.write_zip(folder / "host-report.zip", bundle)
         if custom_json is not None:
             write_target = custom_json
             report_writer.write_json(report, custom_json)
@@ -493,12 +513,14 @@ def execute_scan(
         if custom_csv is not None:
             write_target = custom_csv
             report_writer.write_csv(report, custom_csv)
+        if custom_zip is not None:
+            write_target = custom_zip
+            report_writer.write_zip(custom_zip, bundle)
     except OSError as exc:
         raise ScanInputError(
             f"Cannot write reports to {write_target}: {exc}", field="output",
             detail=str(exc)) from None
 
-    payload = report.to_dict()
     threshold = report_writer.evaluate_fail_on(payload, options.fail_on)
     return ScanOutcome(
         report=report,
@@ -513,6 +535,7 @@ def execute_scan(
         sarif_path=custom_sarif,
         html_path=custom_html,
         csv_path=custom_csv,
+        zip_path=custom_zip,
         fail_on=options.fail_on,
         threshold_exceeded=bool(threshold.get("exceeded")),
         threshold_hits=int(threshold.get("hits") or 0),
@@ -526,9 +549,12 @@ def execute_diff(
     out_dir: Any = "",
     json_path: Any = "",
     md_path: Any = "",
+    html_path: Any = "",
+    zip_path: Any = "",
     base_dir: Any = None,
 ) -> DiffOutcome:
-    """Compare two hostscan-report/1 files; optionally write diff reports."""
+    """Compare two hostscan-report/1 files; optionally write diff reports
+    (host-diff.json/.md/.html and host-diff.zip, plus custom copies)."""
     old_text = str(old_path or "").strip()
     new_text = str(new_path or "").strip()
     if not old_text or not new_text:
@@ -549,24 +575,37 @@ def execute_diff(
         folder = resolve_against(base, raw_out)
     raw_json = str(json_path or "").strip()
     raw_md = str(md_path or "").strip()
+    raw_html = str(html_path or "").strip()
+    raw_zip = str(zip_path or "").strip()
     custom_json = resolve_against(base, raw_json) if raw_json else None
     custom_md = resolve_against(base, raw_md) if raw_md else None
-    write_target = folder or custom_json or custom_md
+    custom_html = resolve_against(base, raw_html) if raw_html else None
+    custom_zip = resolve_against(base, raw_zip) if raw_zip else None
+    write_target = folder or custom_json or custom_md or custom_html or custom_zip
     try:
         if folder is not None:
             folder.mkdir(parents=True, exist_ok=True)
             write_diff_json(data, folder / "host-diff.json")
             write_diff_markdown(data, folder / "host-diff.md")
+            write_diff_html(data, folder / "host-diff.html")
+            write_diff_zip(data, folder / "host-diff.zip")
         if custom_json is not None:
             write_target = custom_json
             write_diff_json(data, custom_json)
         if custom_md is not None:
             write_target = custom_md
             write_diff_markdown(data, custom_md)
+        if custom_html is not None:
+            write_target = custom_html
+            write_diff_html(data, custom_html)
+        if custom_zip is not None:
+            write_target = custom_zip
+            write_diff_zip(data, custom_zip)
     except OSError as exc:
         raise ScanInputError(
             f"Cannot write diff reports to {write_target}: {exc}",
             field="output", detail=str(exc)) from None
     return DiffOutcome(
         data=data, out_dir=folder, old_path=str(old_file),
-        new_path=str(new_file), json_path=custom_json, md_path=custom_md)
+        new_path=str(new_file), json_path=custom_json, md_path=custom_md,
+        html_path=custom_html, zip_path=custom_zip)

@@ -113,6 +113,11 @@ def write_markdown(report: PocReport, path: Path, redact=None) -> None:
         f"- Requests: {report.requests}",
         f"- Endpoints: {report.endpoints}",
         f"- Artifacts: `{report.artifacts_dir or '-'}`", "",
+    ]
+    if getattr(report, "dry_run", False):
+        lines += [f"> Dry run: {len(report.planned_requests)} request(s) "
+                  "planned; nothing was sent.", ""]
+    lines += [
         "| Severity | Count |", "|---|---|",
     ]
     for key, value in counts.items():
@@ -122,6 +127,13 @@ def write_markdown(report: PocReport, path: Path, redact=None) -> None:
                   f"{retest['masih ada']}, hilang {retest['hilang']}",
               "", "> A PoC confirms behaviour, not full exploitability. "
                   "Re-test after the fix.", ""]
+    if getattr(report, "dry_run", False) and report.planned_requests:
+        lines += ["## Planned requests", ""]
+        for index, item in enumerate(report.planned_requests, 1):
+            method = redact_text(item.get("method") or "GET", enabled)
+            url = redact_text(item.get("url") or "-", enabled)
+            lines.append(f"{index}. `{method} {url}`")
+        lines.append("")
     for original in report.sorted_findings():
         finding = sanitized_finding(original, enabled)
         mark = " [follow-up]" if _follow_of(finding) else ""

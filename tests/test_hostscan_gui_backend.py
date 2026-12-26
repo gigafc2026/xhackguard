@@ -14,7 +14,12 @@ BASE = Path(__file__).resolve().parents[1]
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-from hostscan.diff import DIFF_FORMAT, DiffError, render_markdown  # noqa: E402
+from hostscan.diff import (  # noqa: E402
+    DIFF_FORMAT,
+    DiffError,
+    render_html,
+    render_markdown,
+)
 from hostscan.models import (  # noqa: E402
     CONFIDENCE_HIGH,
     CONFIDENCE_LOW,
@@ -772,12 +777,19 @@ class HostDiffBackendTests(unittest.TestCase):
             saved = run_host_diff(str(old), str(new), out_dir="diff-out",
                                   base_dir=tmp)
             self.assertEqual(saved.out_dir, folder / "diff-out")
+            self.assertIsNone(saved.html_path)
             self.assertTrue((folder / "diff-out" / "host-diff.json").is_file())
             self.assertTrue((folder / "diff-out" / "host-diff.md").is_file())
+            diff_html = folder / "diff-out" / "host-diff.html"
+            self.assertTrue(diff_html.is_file())
             written = json.loads(
                 (folder / "diff-out" / "host-diff.json").read_text(
                     encoding="utf-8"))
             self.assertEqual(written["format"], DIFF_FORMAT)
+            document = diff_html.read_text(encoding="utf-8")
+            self.assertEqual(document, render_html(saved.data))
+            self.assertIn("Host Scan Diff: vps.example.com", document)
+            self.assertNotIn("<script", document.lower())
 
     def test_diff_writes_custom_json_and_md_paths(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -808,18 +820,48 @@ class HostDiffBackendTests(unittest.TestCase):
             self.assertIn("# XHackGuard host scan diff",
                           md_copy.read_text(encoding="utf-8"))
 
+    def test_diff_writes_custom_html_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            old = self._write(folder, "old.json", [
+                _port_entry(445, _service_dict("smb", "", "SMB 2.1")),
+            ])
+            new = self._write(folder, "new.json", [
+                _port_entry(445, _service_dict("smb", "", "SMB 2.1")),
+                _port_entry(3389, _service_dict("rdp", "RDP", "TLS")),
+            ])
+            result = run_host_diff(
+                str(old), str(new), html_path="copies/diff.html",
+                base_dir=tmp)
+            html_copy = folder / "copies" / "diff.html"
+            self.assertIsNone(result.out_dir)
+            self.assertIsNone(result.json_path)
+            self.assertIsNone(result.md_path)
+            self.assertEqual(result.html_path, html_copy)
+            self.assertTrue(html_copy.is_file())
+            self.assertEqual(html_copy.read_text(encoding="utf-8"),
+                             render_html(result.data))
+            self.assertIn("Host Scan Diff: vps.example.com",
+                          html_copy.read_text(encoding="utf-8"))
+            self.assertIn("203.0.113.10:3389/tcp",
+                          html_copy.read_text(encoding="utf-8"))
+
     def test_diff_custom_report_write_error_uses_output_field(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
             old = self._write(folder, "old.json", [])
             blocker = folder / "blocker"
             blocker.write_text("not a folder", encoding="utf-8")
-            with self.assertRaises(HostScanInputError) as ctx:
-                run_host_diff(
-                    str(old), str(old), md_path="blocker/diff.md",
-                    base_dir=tmp)
-        self.assertEqual(ctx.exception.field, "output")
-        self.assertIn("Cannot write diff reports", str(ctx.exception))
+            for field, name in (("md_path", "diff.md"),
+                                ("html_path", "diff.html")):
+                with self.subTest(field=field):
+                    with self.assertRaises(HostScanInputError) as ctx:
+                        run_host_diff(
+                            str(old), str(old),
+                            **{field: f"blocker/{name}"}, base_dir=tmp)
+                    self.assertEqual(ctx.exception.field, "output")
+                    self.assertIn("Cannot write diff reports",
+                                  str(ctx.exception))
 
     def test_diff_no_changes(self):
         with tempfile.TemporaryDirectory() as tmp:

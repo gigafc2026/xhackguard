@@ -57,6 +57,7 @@ def parse_scan_request(
     sarif_path: str = "",
     html_path: str = "",
     csv_path: str = "",
+    zip_path: str = "",
     fail_on: str = "",
     baseline_report: str = "",
     exceptions_file: str = "",
@@ -82,6 +83,7 @@ def parse_scan_request(
         sarif_path=sarif_path,
         html_path=html_path,
         csv_path=csv_path,
+        zip_path=zip_path,
         fail_on=fail_on,
         baseline_report=baseline_report,
         exceptions_file=exceptions_file,
@@ -192,6 +194,8 @@ def run_host_scan(
         log("HTML: " + str(outcome.html_path))
     if outcome.csv_path is not None:
         log("CSV: " + str(outcome.csv_path))
+    if outcome.zip_path is not None:
+        log("ZIP: " + str(outcome.zip_path))
     if outcome.fail_on:
         if outcome.threshold_exceeded:
             log(f"FAIL: fail-on={outcome.fail_on} matched "
@@ -209,12 +213,16 @@ def run_host_diff(
     out_dir: str = "",
     json_path: str = "",
     md_path: str = "",
+    html_path: str = "",
+    zip_path: str = "",
     base_dir: Any = None,
 ) -> DiffResult:
-    """Compare two hostscan-report/1 files; optionally write diff files."""
+    """Compare two hostscan-report/1 files; optionally write diff files
+    (JSON, Markdown, standalone HTML and the ZIP bundle)."""
     return execute_diff(
         old_path, new_path, out_dir=out_dir, json_path=json_path,
-        md_path=md_path, base_dir=base_dir)
+        md_path=md_path, html_path=html_path, zip_path=zip_path,
+        base_dir=base_dir)
 
 # --------------------------------------------------------------------------- #
 # Display helpers

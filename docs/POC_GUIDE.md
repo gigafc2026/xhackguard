@@ -65,7 +65,28 @@ the profile. Useful limits when a target is fragile:
 | `--http-timeout S` | per-request timeout |
 | `--no-crawl` | test the target URL and mapped routes only |
 | `--poc-only a,b` | restrict the run to the listed module ids |
+| `--poc-dry-run` | plan only: list the requests that would be sent, send nothing |
 | `--list-poc` | print module ids and versions, then exit |
+
+## Dry run
+
+`--poc-dry-run` lists the requests a run would send without opening a socket.
+Each line has the form `plan N  METHOD  URL`. The run opens no connection:
+
+- no request, login page, login submit, soft-404 probe or crawler fetch is sent
+- the OOB listener is not started and auto-login discovery is skipped
+- no artifact, report, state or HAR file is written, and state files are ignored
+- no finding is reported, because no response was seen
+
+A manual login URL still shows planned `GET` and `POST` requests. The request
+body is never printed or stored in `planned_requests`, so a password in `--as-a`
+does not appear in the output. A bare host is rejected in dry-run mode, because
+resolving its scheme would itself send a probe; pass an absolute `http(s)://` URL.
+
+Crawl links cannot be discovered without responses, so a dry run only plans the
+target URL. Add `--from-spec`, `--from-scan` or `--from-har` to plan requests for
+known routes and parameters. `--poc-dry-run` cannot be combined with
+`--poc-follow`.
 
 ## Statuses
 
@@ -424,6 +445,11 @@ GitHub Actions:
 ## GUI
 
 The PoC tab mirrors the flags above and adds a Requests pane:
+
+- the `Dry run` checkbox plans the run without sending anything; the Requests
+  pane lists every planned request as `dry-run`, selecting one shows its request
+  headers without the body, and `Replay` is disabled until a real run
+- planned dry-run requests are never sent and no artifacts are written
 
 - `Auto` next to the login fields replaces the Login URL box; it still needs
   account A, and the manual URL wins if both are filled

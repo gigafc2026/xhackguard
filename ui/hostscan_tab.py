@@ -119,6 +119,7 @@ class HostScanTab(ttk.Frame):
         self.var_sarif = tk.StringVar()
         self.var_html = tk.StringVar()
         self.var_csv = tk.StringVar()
+        self.var_zip = tk.StringVar()
         self.var_fail_on = tk.StringVar(value="none")
         self.var_baseline = tk.StringVar()
         self.var_exceptions = tk.StringVar()
@@ -216,6 +217,14 @@ class HostScanTab(ttk.Frame):
         ttk.Button(row, text="Browse...", command=self._pick_csv).pack(
             side=LEFT)
 
+        # Row 5a2: optional ZIP bundle path.
+        row = ttk.Frame(self)
+        row.pack(fill=X, pady=(0, 5))
+        ttk.Label(row, text="ZIP bundle (optional)").pack(side=LEFT)
+        self.entry_zip = ttk.Entry(row, textvariable=self.var_zip, width=30)
+        self.entry_zip.pack(side=LEFT, fill=X, expand=True, padx=(4, 4))
+        ttk.Button(row, text="Browse...", command=self._pick_zip).pack(side=LEFT)
+
         # Row 5b: baseline report and exception file.
         row = ttk.Frame(self)
         row.pack(fill=X, pady=(0, 5))
@@ -280,6 +289,10 @@ class HostScanTab(ttk.Frame):
                                        command=self.open_csv,
                                        state="disabled")
         self.btn_open_csv.pack(side=LEFT, padx=(0, 6))
+        self.btn_open_zip = ttk.Button(actions, text="Open ZIP",
+                                       command=self.open_zip,
+                                       state="disabled")
+        self.btn_open_zip.pack(side=LEFT, padx=(0, 6))
         self.btn_copy = ttk.Button(actions, text="Copy summary",
                                    command=self.copy_summary,
                                    state="disabled")
@@ -561,6 +574,14 @@ class HostScanTab(ttk.Frame):
         if path:
             self.var_csv.set(path)
 
+    def _pick_zip(self):
+        path = filedialog.asksaveasfilename(
+            title="Choose host scan ZIP bundle path",
+            defaultextension=".zip",
+            filetypes=[("ZIP bundle", "*.zip"), ("All files", "*.*")])
+        if path:
+            self.var_zip.set(path)
+
     def _pick_baseline(self):
         path = filedialog.askopenfilename(
             title="Choose old host scan report as baseline",
@@ -599,6 +620,7 @@ class HostScanTab(ttk.Frame):
                 sarif_path=self.var_sarif.get(),
                 html_path=self.var_html.get(),
                 csv_path=self.var_csv.get(),
+                zip_path=self.var_zip.get(),
                 fail_on=self.var_fail_on.get(),
                 baseline_report=self.var_baseline.get(),
                 exceptions_file=self.var_exceptions.get(),
@@ -622,6 +644,7 @@ class HostScanTab(ttk.Frame):
         self.btn_open_md.config(state="disabled")
         self.btn_open_html.config(state="disabled")
         self.btn_open_csv.config(state="disabled")
+        self.btn_open_zip.config(state="disabled")
         self.btn_copy.config(state="disabled")
         self.var_status.set("Scanning...")
         self.progress.start(12)
@@ -687,6 +710,7 @@ class HostScanTab(ttk.Frame):
         self.btn_open_md.config(state="normal")
         self.btn_open_html.config(state="normal")
         self.btn_open_csv.config(state="normal")
+        self.btn_open_zip.config(state="normal")
         self.btn_copy.config(state="normal")
         self.progress.stop()
         self._populate_results(result)
@@ -875,6 +899,20 @@ class HostScanTab(ttk.Frame):
         messagebox.showinfo(
             "Host scan", "CSV inventory not found. Run a host scan first.")
 
+    def open_zip(self):
+        candidates = []
+        if self._result is not None and getattr(
+                self._result, "zip_path", None):
+            candidates.append(Path(self._result.zip_path))
+        if self._out_dir:
+            candidates.append(Path(self._out_dir) / "host-report.zip")
+        for path in candidates:
+            if path.exists():
+                _open_path(str(path))
+                return
+        messagebox.showinfo(
+            "Host scan", "ZIP bundle not found. Run a host scan first.")
+
     def copy_summary(self):
         if self._result is None:
             messagebox.showinfo("Host scan", "Run a host scan first.")
@@ -911,6 +949,8 @@ class HostDiffTab(ttk.Frame):
         self.var_out = tk.StringVar()
         self.var_json = tk.StringVar()
         self.var_md = tk.StringVar()
+        self.var_html = tk.StringVar()
+        self.var_zip = tk.StringVar()
         self.var_status = tk.StringVar(value="Ready")
         self.var_summary = tk.StringVar(
             value="Choose an old and a new host-report.json file.")
@@ -945,12 +985,28 @@ class HostDiffTab(ttk.Frame):
         self.entry_md.pack(side=LEFT, fill=X, expand=True, padx=(6, 6))
         ttk.Button(row, text="Browse...", command=self._pick_md).pack(side=LEFT)
 
+        row = ttk.Frame(self)
+        row.pack(fill=X, pady=(0, 6))
+        ttk.Label(row, text="HTML report (optional)").pack(side=LEFT)
+        self.entry_html = ttk.Entry(row, textvariable=self.var_html, width=30)
+        self.entry_html.pack(side=LEFT, fill=X, expand=True, padx=(6, 6))
+        ttk.Button(row, text="Browse...", command=self._pick_html).pack(
+            side=LEFT)
+
+        row = ttk.Frame(self)
+        row.pack(fill=X, pady=(0, 6))
+        ttk.Label(row, text="ZIP bundle (optional)").pack(side=LEFT)
+        self.entry_zip = ttk.Entry(row, textvariable=self.var_zip, width=30)
+        self.entry_zip.pack(side=LEFT, fill=X, expand=True, padx=(6, 6))
+        ttk.Button(row, text="Browse...", command=self._pick_zip).pack(
+            side=LEFT)
+
         ttk.Label(
             self,
-            text="Optional output folder: host-diff.json and host-diff.md are "
-                 "written there. Optional JSON/MD paths write copies to those "
-                 "files. Comparing reads existing files only; no network scan "
-                 "is performed.",
+            text="Optional output folder: host-diff.json, host-diff.md, "
+                 "host-diff.html and host-diff.zip are written there. Optional "
+                 "JSON/MD/HTML/ZIP paths write copies to those files. Comparing "
+                 "reads existing files only; no network scan is performed.",
             style="Dim.TLabel").pack(anchor="w", pady=(0, 6))
 
         actions = ttk.Frame(self)
@@ -963,6 +1019,14 @@ class HostDiffTab(ttk.Frame):
                                        command=self.open_output_folder,
                                        state="disabled")
         self.btn_open_dir.pack(side=LEFT, padx=(6, 6))
+        self.btn_open_html = ttk.Button(actions, text="Open HTML",
+                                        command=self.open_html,
+                                        state="disabled")
+        self.btn_open_html.pack(side=LEFT, padx=(0, 6))
+        self.btn_open_zip = ttk.Button(actions, text="Open ZIP",
+                                       command=self.open_zip,
+                                       state="disabled")
+        self.btn_open_zip.pack(side=LEFT, padx=(0, 6))
         self.btn_copy = ttk.Button(actions, text="Copy result",
                                    command=self.copy_result, state="disabled")
         self.btn_copy.pack(side=LEFT)
@@ -1008,7 +1072,8 @@ class HostDiffTab(ttk.Frame):
 
     def _pick_out(self):
         folder = filedialog.askdirectory(
-            title="Choose folder for host-diff.json and host-diff.md")
+            title="Choose folder for host-diff.json, host-diff.md and "
+                  "host-diff.html")
         if folder:
             self.var_out.set(folder)
 
@@ -1028,6 +1093,22 @@ class HostDiffTab(ttk.Frame):
         if path:
             self.var_md.set(path)
 
+    def _pick_html(self):
+        path = filedialog.asksaveasfilename(
+            title="Choose host diff HTML report path",
+            defaultextension=".html",
+            filetypes=[("HTML report", "*.html"), ("All files", "*.*")])
+        if path:
+            self.var_html.set(path)
+
+    def _pick_zip(self):
+        path = filedialog.asksaveasfilename(
+            title="Choose host diff ZIP bundle path",
+            defaultextension=".zip",
+            filetypes=[("ZIP bundle", "*.zip"), ("All files", "*.*")])
+        if path:
+            self.var_zip.set(path)
+
     def compare(self):
         self.var_status.set("Comparing reports...")
         try:
@@ -1036,6 +1117,8 @@ class HostDiffTab(ttk.Frame):
                 out_dir=self.var_out.get(),
                 json_path=self.var_json.get(),
                 md_path=self.var_md.get(),
+                html_path=self.var_html.get(),
+                zip_path=self.var_zip.get(),
                 base_dir=self._base_dir())
         except (HostScanInputError, DiffError) as exc:
             self.var_status.set("Compare failed")
@@ -1062,6 +1145,10 @@ class HostDiffTab(ttk.Frame):
             suffix += f"  ·  JSON: {result.json_path}"
         if result.md_path:
             suffix += f"  ·  MD: {result.md_path}"
+        if result.html_path:
+            suffix += f"  ·  HTML: {result.html_path}"
+        if result.zip_path:
+            suffix += f"  ·  ZIP: {result.zip_path}"
         if rows:
             self.var_status.set(f"Compared: {len(rows)} change(s){suffix}")
         else:
@@ -1069,6 +1156,10 @@ class HostDiffTab(ttk.Frame):
                 "No differences between the two reports." + suffix)
         self.btn_open_dir.config(
             state="normal" if result.out_dir else "disabled")
+        self.btn_open_html.config(
+            state="normal" if (result.html_path or result.out_dir) else "disabled")
+        self.btn_open_zip.config(
+            state="normal" if (result.zip_path or result.out_dir) else "disabled")
         self.btn_copy.config(state="normal")
 
     def open_output_folder(self):
@@ -1081,6 +1172,38 @@ class HostDiffTab(ttk.Frame):
                 "No output folder was set. Choose an output folder and "
                 "compare again to save the diff files.")
 
+    def open_html(self):
+        candidates = []
+        if self._result is not None and getattr(
+                self._result, "html_path", None):
+            candidates.append(Path(self._result.html_path))
+        if self._result is not None and self._result.out_dir:
+            candidates.append(Path(self._result.out_dir) / "host-diff.html")
+        for path in candidates:
+            if path.exists():
+                webbrowser.open(path.resolve().as_uri())
+                return
+        messagebox.showinfo(
+            "Host diff",
+            "HTML diff report not found. Choose an output folder or HTML "
+            "path and compare again.")
+
+    def open_zip(self):
+        candidates = []
+        if self._result is not None and getattr(
+                self._result, "zip_path", None):
+            candidates.append(Path(self._result.zip_path))
+        if self._result is not None and self._result.out_dir:
+            candidates.append(Path(self._result.out_dir) / "host-diff.zip")
+        for path in candidates:
+            if path.exists():
+                _open_path(str(path))
+                return
+        messagebox.showinfo(
+            "Host diff",
+            "ZIP bundle not found. Choose an output folder or ZIP path and "
+            "compare again.")
+
     def copy_result(self):
         if self._result is None:
             messagebox.showinfo("Host diff", "Compare two reports first.")
@@ -1088,7 +1211,8 @@ class HostDiffTab(ttk.Frame):
         text = format_diff_text(self._result.data)
         if self._result.out_dir:
             text += (f"\nArtifacts: {self._result.out_dir}  "
-                     "(host-diff.json, host-diff.md)\n")
+                     "(host-diff.json, host-diff.md, host-diff.html, "
+                     "host-diff.zip)\n")
         try:
             self.clipboard_clear()
             self.clipboard_append(text)

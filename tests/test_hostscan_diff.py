@@ -20,7 +20,9 @@ from hostscan.diff import (  # noqa: E402
     DiffError,
     diff_reports,
     load_report,
+    render_html,
     render_markdown,
+    write_html,
 )
 
 
@@ -345,6 +347,15 @@ class HostScanDiffTests(unittest.TestCase):
         markdown = render_markdown(same)
         self.assertEqual(markdown.count("No changes."), 5)
         self.assertIn("| CVE matches | 0 | 0 | 0 | 0 |", markdown)
+        document = render_html(same)
+        self.assertEqual(document.count("No changes."), 5)
+        self.assertNotIn("<h3>", document)
+        self.assertIn(
+            "<tr><td>Ports</td><td>0</td><td>0</td><td>0</td><td>1</td></tr>",
+            document)
+        self.assertIn(
+            "<tr><td>CVE matches</td><td>0</td><td>0</td><td>0</td>"
+            "<td>0</td></tr>", document)
 
         report_new = _report([_host("vps.example.com", "203.0.113.10", [
             _port(22, _service("ssh", "OpenSSH", "9.6p1")),
@@ -360,6 +371,122 @@ class HostScanDiffTests(unittest.TestCase):
                           for entry in stage1["services"]["added"]], [80])
         self.assertEqual(stage1["services"]["added"][0]["service"],
                          "http nginx 1.31.9")
+
+    def test_render_html_is_standalone_and_complete(self):
+        diff = diff_reports(
+            _old_report(), _new_report(),
+            old_path="old.json", new_path="new.json")
+        document = render_html(diff)
+        self.assertTrue(document.startswith("<!DOCTYPE html>"))
+        self.assertIn('<meta charset="utf-8">', document)
+        self.assertIn("<title>XHackGuard Host Scan Diff - vps.example.com"
+                      "</title>", document)
+        self.assertIn("<style>", document)
+        self.assertIn("color-scheme", document)
+        lowered = document.lower()
+        self.assertNotIn("<link", lowered)
+        self.assertNotIn("<script", lowered)
+        self.assertNotIn("<iframe", lowered)
+        self.assertNotIn("src=", lowered)
+        self.assertIn("<h1>Host Scan Diff: vps.example.com</h1>", document)
+        self.assertIn("<td>Old report</td>", document)
+        self.assertIn("<td>New report</td>", document)
+        self.assertIn("<code>old.json</code>", document)
+        self.assertIn("<code>new.json</code>", document)
+        self.assertIn("2026-12-20T10:00:00Z", document)
+        self.assertIn("2026-12-21T10:00:00Z", document)
+        self.assertIn("tracked separately", document)
+        headings = [
+            "<h2>Summary</h2>", "<h2>Ports</h2>", "<h2>Services</h2>",
+            "<h2>CVE matches</h2>", "<h2>CISA KEV</h2>", "<h2>EPSS</h2>",
+        ]
+        positions = [document.index(heading) for heading in headings]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn(
+            "<tr><td>Ports</td><td>1</td><td>1</td><td>1</td><td>1</td></tr>",
+            document)
+        self.assertIn(
+            "<tr><td>CVE matches</td><td>1</td><td>1</td><td>1</td>"
+            "<td>2</td></tr>", document)
+        self.assertIn(
+            "<tr><td>CISA KEV</td><td>2</td><td>1</td><td>1</td><td>1</td></tr>",
+            document)
+        self.assertIn(
+            "<tr><td>EPSS</td><td>1</td><td>2</td><td>1</td><td>1</td></tr>",
+            document)
+        self.assertIn("<h3>Added (1)</h3>", document)
+        self.assertIn("<h3>Removed (1)</h3>", document)
+        self.assertIn("<h3>Changed (1)</h3>", document)
+        self.assertIn("<code>203.0.113.10:443/tcp</code>", document)
+        self.assertIn("203.0.113.10:443/tcp (vps.example.com) - "
+                      "https nginx 1.31.9", document)
+        self.assertIn("203.0.113.10:8080/tcp (vps.example.com) - "
+                      "http nginx 1.24.0", document)
+        self.assertIn("service.version: 1.31.8 -&gt; 1.31.9", document)
+        self.assertIn("CVE-2099-0004", document)
+        self.assertIn("confidence high", document)
+        self.assertIn("CVSS 9.8 CRITICAL", document)
+        self.assertIn("CISA KEV", document)
+        self.assertIn("EPSS 0.6", document)
+        self.assertIn("kev.required_action: Apply vendor patch -&gt; "
+                      "Apply vendor patch or mitigate", document)
+        self.assertIn("epss.score: 0.4 -&gt; 0.42; epss.percentile: "
+                      "0.9 -&gt; 0.91", document)
+        self.assertIn("Read-only comparison of two host scan reports.",
+                      document)
+        self.assertIn("</html>", document)
+
+    def test_render_html_escapes_untrusted_values(self):
+        diff = {
+            "old": {"path": "<b>old</b>.json",
+                    "target": "<script>alert(1)</script>",
+                    "generated_at": "<i>now</i>"},
+            "new": {"path": "new.json",
+                    "target": "<script>alert(2)</script>",
+                    "generated_at": "later"},
+            "note": "<img src=x onerror=alert(3)>",
+            "summary": {"ports": {
+                "added": 1, "removed": 0, "changed": 0, "unchanged": 0,
+            }},
+            "ports": {"added": [{
+                "endpoint": "<script>ep</script>",
+                "host": "<b>host</b>",
+                "service": "svc & <script>x</script>",
+            }]},
+            "services": {"added": [{
+                "endpoint": "h:1/tcp", "host": "h", "service": "x",
+                "changes": [{"field": "version",
+                             "old": "<b>1</b>", "new": "<i>2</i>"}],
+            }]},
+            "cves": {"added": [{
+                "endpoint": "h:1/tcp", "host": "h",
+                "cve_id": "CVE-<script>",
+            }]},
+            "kev": {}, "epss": {},
+        }
+        document = render_html(diff)
+        lowered = document.lower()
+        for raw in ("<script", "<img", "<b>", "<i>", "<link", "<iframe"):
+            self.assertNotIn(raw, lowered)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", document)
+        self.assertIn("&lt;b&gt;old&lt;/b&gt;.json", document)
+        self.assertIn("&lt;img src=x onerror=alert(3)&gt;", document)
+        self.assertIn("&lt;b&gt;host&lt;/b&gt;", document)
+        self.assertIn("&lt;script&gt;ep&lt;/script&gt;", document)
+        self.assertIn("version: &lt;b&gt;1&lt;/b&gt; -&gt; &lt;i&gt;2&lt;/i&gt;",
+                      document)
+        self.assertIn("CVE-&lt;script&gt;", document)
+        self.assertIn("No changes.", document)
+        self.assertNotIn("<script", document.lower())
+
+    def test_write_html_creates_parents(self):
+        diff = diff_reports(_old_report(), _new_report(),
+                            old_path="old.json", new_path="new.json")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "nested" / "diff.html"
+            write_html(diff, path)
+            self.assertEqual(path.read_text(encoding="utf-8"),
+                             render_html(diff))
 
     def test_load_report_validation_errors(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -426,11 +553,14 @@ class HostScanDiffTests(unittest.TestCase):
             md = md_path.read_text(encoding="utf-8")
             artifact_data = json.loads(
                 (out_dir / "host-diff.json").read_text(encoding="utf-8"))
-            artifact_md = (out_dir / "host-diff.md").read_text(
+            artifact_md =                 (out_dir / "host-diff.md").read_text(
+                    encoding="utf-8")
+            artifact_html = (out_dir / "host-diff.html").read_text(
                 encoding="utf-8")
 
         self.assertEqual(artifact_data, data)
         self.assertEqual(artifact_md, md)
+        self.assertEqual(artifact_html, render_html(data))
         self.assertEqual(data["format"], DIFF_FORMAT)
         self.assertEqual(data["old"]["path"], str(old_path))
         self.assertEqual(data["new"]["path"], str(new_path))
@@ -528,6 +658,51 @@ class HostScanDiffTests(unittest.TestCase):
         self.assertIn("### Added (1)", md)
         self.assertIn("### Removed (1)", md)
         self.assertIn("### Changed (1)", md)
+
+    def test_cli_diff_writes_html_and_custom_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            old_path = tmp_path / "old.json"
+            new_path = tmp_path / "new.json"
+            old_path.write_text(json.dumps(_old_report()), encoding="utf-8")
+            new_path.write_text(json.dumps(_new_report()), encoding="utf-8")
+            out_dir = tmp_path / "diff-out"
+            html_path = tmp_path / "custom" / "diff.html"
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(stdout), \
+                    contextlib.redirect_stderr(stderr):
+                code = main.main([
+                    "--hostscan-diff", str(old_path), str(new_path),
+                    "--hostscan-out", str(out_dir),
+                    "--hostscan-html", str(html_path),
+                ])
+            self.assertEqual(code, 0, stderr.getvalue())
+            self.assertIn(f"HTML      -> {html_path}", stdout.getvalue())
+            default_html = out_dir / "host-diff.html"
+            self.assertTrue(default_html.is_file())
+            self.assertTrue(html_path.is_file())
+            document = html_path.read_text(encoding="utf-8")
+            self.assertEqual(document,
+                             default_html.read_text(encoding="utf-8"))
+            self.assertIn("<title>XHackGuard Host Scan Diff - "
+                          "vps.example.com</title>", document)
+            self.assertIn("CVE-2099-0004", document)
+            self.assertNotIn("<script", document.lower())
+
+            only_html = tmp_path / "only" / "diff.html"
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(stdout), \
+                    contextlib.redirect_stderr(stderr):
+                code = main.main([
+                    "--hostscan-diff", str(old_path), str(new_path),
+                    "--hostscan-html", str(only_html),
+                ])
+            self.assertEqual(code, 0, stderr.getvalue())
+            self.assertIn(f"HTML      -> {only_html}", stdout.getvalue())
+            self.assertNotIn("Artifacts ->", stdout.getvalue())
+            self.assertTrue(only_html.is_file())
 
     def test_cli_diff_identical_and_error_handling(self):
         with tempfile.TemporaryDirectory() as tmp:

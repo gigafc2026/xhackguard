@@ -139,6 +139,11 @@ class PocTab(PocExt, ttk.Frame):
         self.btn_stop.config(command=self.stop, state="disabled")
         self.btn_stop.pack(side="left", padx=4)
 
+        self.var_dry_run = tk.BooleanVar(value=False)
+        self.btn_dry_run = ttk.Checkbutton(
+            row, text="Dry run", variable=self.var_dry_run)
+        self.btn_dry_run.pack(side="left", padx=(4, 0))
+
         opts = self._row(self, (6, 2))
         ttk.Label(opts, text="Profile").pack(side="left")
         self.var_profile = tk.StringVar(value=profiles.DEFAULT_PROFILE)
@@ -314,6 +319,7 @@ class PocTab(PocExt, ttk.Frame):
             self.req_tree.column(col, width=rwidths[col], anchor="w")
         self.req_tree.tag_configure("bad", foreground=SEV_COLOR["critical"])
         self.req_tree.tag_configure("blocked", foreground=SEV_COLOR["info"])
+        self.req_tree.tag_configure("dryrun", foreground=SEV_COLOR["info"])
         self.req_tree.pack(fill="both", expand=True)
         self.req_tree.bind(_ev("TreeviewSelect"), self._show_exchange)
 
@@ -543,8 +549,10 @@ class PocTab(PocExt, ttk.Frame):
         self._exchanges.clear()
         self.detail.delete("1.0", "end")
 
+        dry_run = bool(self.var_dry_run.get())
         host = url.split("//")[-1].split("/")[0].replace(":", "_")
-        self.artifacts_dir = Path("poc_out") / host
+        self.artifacts_dir = (None if dry_run
+                              else Path("poc_out") / host)
 
         options = PocOptions(
             url=url,
@@ -574,17 +582,21 @@ class PocTab(PocExt, ttk.Frame):
             account_b=as_b,
             artifacts_dir=self.artifacts_dir,
             plugin_ids=module_ids,
+            dry_run=dry_run,
         )
 
         self.engine = PocEngine(self.registry)
         self.btn_run.config(state="disabled")
         self.btn_stop.config(state="normal")
-        self.var_status.set("running")
+        self.var_status.set("dry-run planning..." if dry_run else "running")
         threading.Thread(
             target=self._work, args=(options,), daemon=True).start()
 
     def _bootstrap(self, options):
         """Sesi otomatis: lewati WAF, login, isi cookie. Tidak pernah fatal."""
+        if getattr(options, "dry_run", False):
+            self.queue.put(("log", "dry-run: bootstrap sesi dilewati"))
+            return
         try:
             from poc import bootstrap
         except Exception as exc:
@@ -652,6 +664,13 @@ class PocTab(PocExt, ttk.Frame):
         self.report = report
         self.btn_run.config(state="normal")
         self.btn_stop.config(state="disabled")
+        if getattr(report, "dry_run", False):
+            bits = [f"dry-run: {len(report.planned_requests)} request(s) "
+                    "planned, 0 sent"]
+            if report.blocked:
+                bits.append(str(report.blocked) + " blocked")
+            self.var_status.set(", ".join(bits))
+            return
         bits = [str(len(report.findings)) + " finding(s)"]
         bits.append(str(report.requests) + " request(s)")
         if report.blocked:
@@ -706,15 +725,20 @@ class PocTab(PocExt, ttk.Frame):
                 self.detail.insert("end", label + "\n" + value + "\n\n")
 
     def _add_exchange(self, result):
-        size = len(result.body)
+        planned = bool(getattr(result, "dry_run", False))
+        size = len(result.request_body) if planned else len(result.body)
         result = trim_result(result)
         tag = ""
-        if result.blocked:
+        if planned:
+            tag = "dryrun"
+        elif result.blocked:
             tag = "blocked"
         elif result.error or result.status >= 400:
             tag = "bad"
-        label = "blocked" if result.blocked else (
-            str(result.status) if result.status else (result.error[:24] or "-"))
+        label = "dry-run" if planned else (
+            "blocked" if result.blocked else (
+                str(result.status) if result.status
+                else (result.error[:24] or "-")))
         iid = self.req_tree.insert(
             "", "end", tags=(tag,) if tag else (),
             values=(label, result.method, result.url,
@@ -737,6 +761,16 @@ class PocTab(PocExt, ttk.Frame):
             return
         self.detail.delete("1.0", "end")
         self.detail.insert("end", f"{result.method} {result.url}\n")
+        if getattr(result, "dry_run", False):
+            self.detail.insert("end",
+                               "DRY-RUN: request not sent\n")
+            for key, value in list(result.request_headers.items())[:20]:
+                self.detail.insert("end", f"{key}: {value}\n")
+            if result.request_body:
+                self.detail.insert(
+                    "end", f"\nrequest body omitted "
+                    f"({len(result.request_body)} bytes)\n")
+            return
         self.detail.insert("end", f"HTTP {result.status} {result.reason}\n")
         if result.error:
             self.detail.insert("end", "error: " + result.error + "\n")
@@ -746,6 +780,12 @@ class PocTab(PocExt, ttk.Frame):
         self.detail.insert("end", " ".join(result.text.split())[:3000])
 
     def replay(self):
+        if getattr(self.report, "dry_run", False):
+            messagebox.showinfo(
+                "PoC",
+                "Replay is disabled after a dry run. Uncheck Dry run and "
+                "run again.")
+            return
         selection = self.tree.selection()
         finding = self._items.get(selection[0]) if selection else None
         if not finding:

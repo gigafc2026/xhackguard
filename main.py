@@ -8,6 +8,7 @@ Usage
     python main.py --scan PATH --html out.html
     python main.py --scan PATH --show-evidence
     python main.py --poc URL           # active PoC verification
+    python main.py --poc URL --poc-dry-run  # list planned requests, send nothing
     python main.py --hostscan HOST     # external host scan (stage 1)
     python main.py --hostscan-diff OLD NEW  # compare two host scan reports
     python main.py --list-plugins      # show discovered modules
@@ -233,7 +234,8 @@ def main(argv=None) -> int:
         return cmd_list(reg)
 
     if (getattr(args, "list_poc", False) or getattr(args, "poc", None)
-            or getattr(args, "poc_follow", None)):
+            or getattr(args, "poc_follow", None)
+            or getattr(args, "poc_dry_run", False)):
         if cmd_poc is None:
             print("PoC mode is unavailable: " + (poc_error or "poc package missing"),
                   file=sys.stderr)

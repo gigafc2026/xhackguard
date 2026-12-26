@@ -7,6 +7,7 @@ import hashlib
 import html
 import io
 import json
+import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -1535,6 +1536,21 @@ def write_html(report: Any, path) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(render_html(payload), encoding="utf-8")
+
+
+def write_zip(path: Any, members: Any) -> None:
+    """Write a ZIP bundle from (archive name, text or bytes) pairs."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    items = members.items() if isinstance(members, dict) else members
+    with zipfile.ZipFile(target, "w",
+                         compression=zipfile.ZIP_DEFLATED) as archive:
+        for name, data in items:
+            raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+            info = zipfile.ZipInfo(str(name))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o644 << 16
+            archive.writestr(info, raw)
 
 
 # --------------------------------------------------------------------------- #

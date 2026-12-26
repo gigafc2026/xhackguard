@@ -67,6 +67,18 @@ def main() -> int:
         if wanted not in tabs:
             problems.append(f"missing tab: {wanted}")
 
+    # --- poc widgets ---------------------------------------------------- #
+    if app.poc_tab is None:
+        problems.append("PoC tab was not built")
+    else:
+        for name, widget in (
+                ("poc run button", app.poc_tab.btn_run),
+                ("poc dry-run checkbox", app.poc_tab.btn_dry_run),
+                ("poc request tree", app.poc_tab.req_tree),
+        ):
+            if not widget.winfo_exists():
+                problems.append(f"{name} was not built")
+
     # --- host scan widgets ---------------------------------------------- #
     if app.hostscan_tab is None:
         problems.append("Host Scan tab was not built")
@@ -81,6 +93,8 @@ def main() -> int:
                 ("host csv path entry", app.hostscan_tab.entry_csv),
                 ("host open html button", app.hostscan_tab.btn_open_html),
                 ("host open csv button", app.hostscan_tab.btn_open_csv),
+                ("host zip path entry", app.hostscan_tab.entry_zip),
+                ("host open zip button", app.hostscan_tab.btn_open_zip),
                 ("host baseline entry", app.hostscan_tab.entry_baseline),
                 ("host exceptions entry", app.hostscan_tab.entry_exceptions),
                 ("host fail-on selector", app.hostscan_tab.cmb_fail_on),
@@ -99,6 +113,10 @@ def main() -> int:
         for name, widget in (
                 ("diff json path entry", app.hostdiff_tab.entry_json),
                 ("diff md path entry", app.hostdiff_tab.entry_md),
+                ("diff html path entry", app.hostdiff_tab.entry_html),
+                ("diff open html button", app.hostdiff_tab.btn_open_html),
+                ("diff zip path entry", app.hostdiff_tab.entry_zip),
+                ("diff open zip button", app.hostdiff_tab.btn_open_zip),
         ):
             if not widget.winfo_exists():
                 problems.append(f"{name} was not built")

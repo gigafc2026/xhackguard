@@ -561,12 +561,16 @@ class PocExt:
         except Exception as exc:
             self._dbg("WORK prepare " + repr(exc))
         self._call_original("_work", options)
-        self._save_session(options)
+        if not getattr(options, "dry_run", False):
+            self._save_session(options)
         self._dbg("WORK end")
 
     def _bootstrap_ext(self, options):
         """Sesi otomatis: lewati WAF, login, isi cookie. Tidak pernah fatal."""
         self._dbg("BOOT start")
+        if getattr(options, "dry_run", False):
+            self.queue.put(("log", "dry-run: bootstrap sesi dilewati"))
+            return
         try:
             from poc import bootstrap
         except Exception as exc:
@@ -603,11 +607,14 @@ class PocExt:
     def _on_done_ext(self, report):
         self._dbg("DONE")
         self._report_env()
-        self._apply_retest(report)
+        dry_run = bool(getattr(report, "dry_run", False))
+        if not dry_run:
+            self._apply_retest(report)
         self._sync_tree_findings(report)
         self._call_original("_on_done", report)
-        self._save_retest_snapshot(report)
-        folder = getattr(self, "artifacts_dir", None)
+        if not dry_run:
+            self._save_retest_snapshot(report)
+        folder = None if dry_run else getattr(self, "artifacts_dir", None)
         if folder:
             try:
                 from poc import report as report_writer

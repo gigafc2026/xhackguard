@@ -105,6 +105,11 @@ keduanya harus setara untuk opsi yang sama.
       port, service, versi, TLS/HTTP, CVE, dan Jalur Masuk). Isi **HTML report
       (optional)** dan **CSV inventory (optional)** untuk menyalin ke path lain;
       di CLI pakai `--hostscan-html FILE` dan `--hostscan-csv FILE`.
+- [ ] Buka **Open ZIP** atau periksa `host-report.zip` di folder output. Arsip
+      berisi `host-report.json`, `host-report.md`, `host-report.html`,
+      `host-inventory.csv`, dan `host-report.sarif`; isinya sama dengan file di
+      folder. Isi **ZIP bundle (optional)** untuk menyalin arsip ke path lain;
+      di CLI pakai `--hostscan-zip FILE`.
 - [ ] Siapkan layanan SMTP, POP3, atau IMAP dengan STARTTLS dan sertifikat
       self-signed, atau PostgreSQL dengan SSLRequest (mis. server lokal).
       Jalankan scan. Pada port yang mendukung TLS, detail **Open Ports**
@@ -126,17 +131,25 @@ keduanya harus setara untuk opsi yang sama.
       Tabel menampilkan baris `+`/`-`/`~` untuk Ports, Services, CVE, KEV,
       EPSS; tidak ada file baru ditulis.
 - [ ] Isi **Output folder**, klik **Compare Reports**. Status menyebut folder,
-      `host-diff.json` dan `host-diff.md` ada, dan **Open output folder**
-      membuka folder itu.
-- [ ] Isi **JSON report (optional)** dan **MD report (optional)** dengan path
-      lain, lalu klik **Compare Reports**. Kedua file tertulis dan status
-      menyebut path-nya.
+      `host-diff.json`, `host-diff.md`, `host-diff.html`, dan `host-diff.zip`
+      ada, dan **Open output folder** membuka folder itu.
+- [ ] Klik **Open HTML**. Browser membuka `host-diff.html` mandiri (CSS
+      tertanam, tanpa script atau aset eksternal) berisi ringkasan, daftar
+      perubahan, dan detail tiap area.
+- [ ] Klik **Open ZIP**. Arsip `host-diff.zip` berisi `host-diff.json`,
+      `host-diff.md`, dan `host-diff.html`.
+- [ ] Isi **JSON report (optional)**, **MD report (optional)**, **HTML
+      report (optional)**, dan **ZIP bundle (optional)** dengan path lain, lalu
+      klik **Compare Reports**. Keempat file tertulis dan status menyebut
+      path-nya.
 - [ ] Pilih file lama dan baru yang sama. Status "No differences between the
       two reports." dan tabel kosong.
 - [ ] **Copy result** menyalin ringkasan diff. Tempel di editor untuk
       memeriksa.
 - [ ] Bandingkan dengan CLI:
       `python main.py --hostscan-diff OLD NEW --hostscan-out host_out/diff`.
-      Hitungan dan baris perubahan sama dengan tabel GUI.
-- [ ] Jalankan CLI dengan `--hostscan-json` dan `--hostscan-md` ke path yang
-      sama seperti langkah GUI di atas. Isi file harus setara.
+      Hitungan dan baris perubahan sama dengan tabel GUI. Folder itu juga
+      berisi `host-diff.html` dan `host-diff.zip`.
+- [ ] Jalankan CLI dengan `--hostscan-json`, `--hostscan-md`,
+      `--hostscan-html`, dan `--hostscan-zip` ke path yang sama seperti langkah
+      GUI di atas. Isi file harus setara.

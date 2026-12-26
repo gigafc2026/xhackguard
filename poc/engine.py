@@ -49,6 +49,7 @@ config as ``_soft404`` for ``ctx.is_soft()``.
 
 from __future__ import annotations
 
+import dataclasses
 import queue
 import secrets
 import threading
@@ -130,6 +131,7 @@ class PocOptions:
     idor_limit: int = 30
     artifacts_dir: Optional[Path] = None
     plugin_ids: Optional[Sequence[str]] = None
+    dry_run: bool = False
 
 
 class PocEngine:
@@ -248,6 +250,9 @@ class PocEngine:
         except BudgetExceeded:
             log("soft-404 reference skipped: budget exhausted")
             return
+        if getattr(http, "dry_run", False):
+            log(f"soft-404 reference planned: GET {url}")
+            return
         if result.blocked or result.error:
             log("soft-404 reference unavailable: " + (result.error or "blocked"))
             return
@@ -339,6 +344,36 @@ class PocEngine:
         report.login_source = "discovered"
         return self._spec_from_form(form, options)
 
+    def _plan_login(self, options: PocOptions, http: HttpClient,
+                    scope: Scope, log: Callable[[str], None],
+                    report: PocReport) -> None:
+        """Record the login page and submit as planned requests only."""
+        if not options.login_url:
+            log("Dry run: auto-login discovery skipped (needs a live page)")
+            return
+        spec = auth.LoginSpec(
+            url=options.login_url, fields=list(options.login_fields),
+            json_body=options.login_json)
+        report.login_source = "manual"
+        if not scope.allows(spec.url):
+            log("Dry run: login URL is out of scope; no login request planned")
+            return
+        http.get(spec.url)
+        if not options.account_a:
+            log("Dry run: no account A; login submit not planned")
+            return
+        try:
+            user, password = auth.split_credentials(options.account_a)
+            body, content_type = spec.body(user, password)
+        except auth.AuthError as exc:
+            log(f"Dry run: login fields invalid: {exc}")
+            return
+        http.request(spec.method or "POST", spec.url, data=body,
+                     headers={"Content-Type": content_type})
+        report.login = "planned"
+        log("Dry run: login submit planned; request body and hidden "
+            "fields are not shown")
+
     def _login(self, spec: auth.LoginSpec, options: PocOptions, http: HttpClient,
                scope: Scope, log: Callable[[str], None],
                config: Dict[str, object]) -> Tuple[bool, Optional[HttpClient], str]:
@@ -379,8 +414,12 @@ class PocEngine:
         options = profiles.resolve_options(options)
         log = on_log or (lambda _m: None)
         report = PocReport(target=options.url)
+        report.dry_run = bool(options.dry_run)
         report.profile = options.profile or ""
         report.login_source = ""
+        if options.dry_run:
+            options = dataclasses.replace(
+                options, artifacts_dir=None, har_out=None, state=None)
         parts = urlsplit(options.url)
 
         if parts.scheme not in ("http", "https") or not parts.netloc:
@@ -426,6 +465,7 @@ class PocEngine:
             state=state,
             cache_ttl=options.cache_ttl,
             retries=options.retries,
+            dry_run=options.dry_run,
         )
         self._client = http
 
@@ -455,6 +495,12 @@ class PocEngine:
             log(f"Profile: {options.profile} "
                 f"(rate {http.rate}/s, budget {http.max_requests})")
             log(f"Scope: {scope.describe()}")
+            if options.dry_run:
+                log("Dry run: no requests will be sent")
+                if options.crawl and not (options.from_spec or options.from_har
+                                          or options.from_scan):
+                    log("Dry run: crawl cannot discover links without "
+                        "responses; use From spec/scan/HAR for a fuller plan")
             if not options.verify_tls:
                 log("TLS verification disabled")
             if options.from_spec:
@@ -470,33 +516,44 @@ class PocEngine:
             self._probe_soft404(options, http, scope, log, config)
 
             if options.oob_enabled or options.oob_poll:
-                try:
-                    oob = make_oob(options.oob_poll, options.oob_host or "0.0.0.0",
-                                   options.oob_port or 0,
-                                   options.oob_advertise or "",
-                                   options.oob_timeout)
-                    base = oob.start()
-                    config["_oob"] = oob
-                    log(f"OOB listener: {base} ({oob.name})")
-                    if oob.name == "local" and base.startswith("http://127."):
-                        log("OOB is loopback - use --oob-host for a remote target")
-                except Exception as exc:
-                    log(f"OOB failed: {type(exc).__name__}: {exc}")
-                    oob = None
+                if options.dry_run:
+                    log("Dry run: OOB listener skipped")
+                else:
+                    try:
+                        oob = make_oob(options.oob_poll,
+                                       options.oob_host or "0.0.0.0",
+                                       options.oob_port or 0,
+                                       options.oob_advertise or "",
+                                       options.oob_timeout)
+                        base = oob.start()
+                        config["_oob"] = oob
+                        log(f"OOB listener: {base} ({oob.name})")
+                        if oob.name == "local" and base.startswith("http://127."):
+                            log("OOB is loopback - use --oob-host for a "
+                                "remote target")
+                    except Exception as exc:
+                        log(f"OOB failed: {type(exc).__name__}: {exc}")
+                        oob = None
 
             if options.login_url or options.auto_login:
-                spec = self._resolve_login(options, http, scope, log, report)
-                if spec is not None:
-                    ok_a, session_b, reason = self._login(
-                        spec, options, http, scope, log, config)
-                    report.login = "ok" if ok_a else "failed"
-                    if session_b is not None:
-                        report.login_b = "ok"
-                    if not ok_a and options.require_login:
+                if options.dry_run:
+                    self._plan_login(options, http, scope, log, report)
+                else:
+                    spec = self._resolve_login(options, http, scope, log,
+                                               report)
+                    if spec is not None:
+                        ok_a, session_b, reason = self._login(
+                            spec, options, http, scope, log, config)
+                        report.login = "ok" if ok_a else "failed"
+                        if session_b is not None:
+                            report.login_b = "ok"
+                        if not ok_a and options.require_login:
+                            raise auth.AuthError(
+                                "login failed for account A: "
+                                + (reason or "unknown"))
+                    elif options.login_url:
                         raise auth.AuthError(
-                            "login failed for account A: " + (reason or "unknown"))
-                elif options.login_url:
-                    raise auth.AuthError("login URL was set but no session was made")
+                            "login URL was set but no session was made")
 
             if state is not None:
                 restored = state.restore_findings()
@@ -521,7 +578,8 @@ class PocEngine:
                 plugins = [p for p in plugins if not state.is_done(p.id)]
             log(f"Running {len(plugins)} PoC module(s)")
 
-            workers = max(1, min(int(options.workers or 1), len(plugins) or 1))
+            workers = (1 if options.dry_run else
+                       max(1, min(int(options.workers or 1), len(plugins) or 1)))
             if workers > 1:
                 log(f"Workers: {workers}")
                 self._run_parallel(plugins, options, config, log, on_finding,
@@ -545,8 +603,10 @@ class PocEngine:
                         except Exception as exc:
                             log(f"   state save failed: {exc}")
                     if result.ok:
+                        unit = ("planned request(s)" if options.dry_run
+                                else "request(s)")
                         log(f"   {len(result.findings)} finding(s), "
-                            f"{result.requests} request(s)")
+                            f"{result.requests} {unit}")
                     else:
                         first = (result.error or "unknown").splitlines()[0]
                         log(f"   error: {first}")
@@ -561,7 +621,28 @@ class PocEngine:
             report.retried = http.retried
             report.finished_at = time.time()
             self._running = False
-            if options.har_out:
+            if options.dry_run:
+                planned = [record for record in http.records
+                           if getattr(record, "dry_run", False)]
+                report.planned_requests = [
+                    {"method": record.method, "url": record.url}
+                    for record in planned
+                ]
+                if planned:
+                    log(f"Dry run: {len(planned)} request(s) planned; "
+                        "nothing was sent")
+                    for index, record in enumerate(planned, 1):
+                        log(f"plan {index:>3}  {record.method:<7} "
+                            f"{record.url}")
+                else:
+                    log("Dry run: no requests planned; nothing was sent")
+                if on_exchange:
+                    for record in planned:
+                        try:
+                            on_exchange(record)
+                        except Exception:
+                            pass
+            elif options.har_out:
                 try:
                     har_reader.write(options.har_out, http.records, options.url)
                     log(f"HAR written: {options.har_out}")
@@ -697,6 +778,8 @@ class PocEngine:
             status, elapsed, note = "error", 0.0, f"module exceeded {limit:.0f}s"
 
         findings = ctx.findings()
+        if getattr(options, "dry_run", False):
+            findings = []
         self._attach_evidence(findings, client.records[start_index:], client,
                               options)
         self._attach_leftover_artifacts(ctx, findings)
@@ -719,7 +802,7 @@ class PocEngine:
                     on_finding(finding)
                 except Exception:
                     pass
-        if on_exchange:
+        if on_exchange and not getattr(options, "dry_run", False):
             for exchange in client.records[start_index:]:
                 try:
                     on_exchange(exchange)

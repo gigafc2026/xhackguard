@@ -688,21 +688,18 @@ class ReportsBackendTests(unittest.TestCase):
             self.assertEqual(rows[0]["top_finding"],
                              "Exposed SMB file sharing")
 
-    def test_cli_diff_rejects_html_and_csv_flags(self):
-        for flag, name in (("--hostscan-html", "out.html"),
-                           ("--hostscan-csv", "out.csv")):
-            with self.subTest(flag=flag):
-                stdout = io.StringIO()
-                stderr = io.StringIO()
-                with contextlib.redirect_stdout(stdout), \
-                        contextlib.redirect_stderr(stderr):
-                    code = main.main([
-                        "--hostscan-diff", "old.json", "new.json",
-                        flag, name,
-                    ])
-                self.assertEqual(code, 2)
-                self.assertIn(f"{flag} is only for --hostscan",
-                              stderr.getvalue())
+    def test_cli_diff_rejects_csv_flag(self):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), \
+                contextlib.redirect_stderr(stderr):
+            code = main.main([
+                "--hostscan-diff", "old.json", "new.json",
+                "--hostscan-csv", "out.csv",
+            ])
+        self.assertEqual(code, 2)
+        self.assertIn("--hostscan-csv is only for --hostscan",
+                      stderr.getvalue())
 
 
 if __name__ == "__main__":

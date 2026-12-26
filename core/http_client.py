@@ -62,6 +62,7 @@ class HttpResult:
     attempts: int = 1
     request_headers: Dict[str, str] = field(default_factory=dict)
     request_body: bytes = b""
+    dry_run: bool = False
 
     def header(self, name: str, default: str = "") -> str:
         return self.headers.get(name.lower(), default)
@@ -97,7 +98,8 @@ class HttpClient:
                  cookie: str = "", user_agent: str = DEFAULT_UA,
                  proxy: str = "", scope: Optional[Scope] = None,
                  state=None, cache_ttl: float = 300.0,
-                 retries: int = 2, max_retry_wait: float = 30.0):
+                 retries: int = 2, max_retry_wait: float = 30.0,
+                 dry_run: bool = False):
         self.timeout = timeout
         self.verify_tls = verify_tls
         self.follow_redirects = follow_redirects
@@ -112,6 +114,7 @@ class HttpClient:
         self.scope = scope
         self.state = state
         self.cache_ttl = cache_ttl
+        self.dry_run = bool(dry_run)
         self.count = 0
         self.blocked = 0
         self.cached = 0
@@ -142,7 +145,7 @@ class HttpClient:
                 wait = slot - now
             else:
                 wait = 0.0
-        if wait > 0:
+        if wait > 0 and not self.dry_run:
             time.sleep(wait)
 
     def push_budget(self, requests: int) -> None:
@@ -285,7 +288,7 @@ class HttpClient:
             return result
 
         merged_headers = dict(headers or {})
-        key = self._cache_key(method, url, merged_headers)
+        key = "" if self.dry_run else self._cache_key(method, url, merged_headers)
         if key:
             hit = self.state.get_cached(key, self.cache_ttl)
             if hit is not None:
@@ -311,6 +314,15 @@ class HttpClient:
                 hdrs[header_name] = value
 
         body = data.encode("utf-8") if isinstance(data, str) else data
+        if self.dry_run:
+            planned = HttpResult(
+                url=url, method=method, status=0, reason="",
+                headers={}, body=b"", elapsed=0.0, error="", blocked=True,
+                attempts=1, request_headers=dict(hdrs),
+                request_body=body or b"", dry_run=True)
+            with self._lock:
+                self.records.append(planned)
+            return planned
         allowed = self.retries if method in SAFE_METHODS else 0
         result = None
         attempt = 0

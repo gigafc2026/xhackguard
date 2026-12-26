@@ -49,7 +49,7 @@ HOSTSCAN_FLAGS = (
     "hostscan_scope", "hostscan_ports", "hostscan_rate", "hostscan_jitter",
     "hostscan_timeout", "hostscan_workers", "hostscan_max_hosts",
     "hostscan_out", "hostscan_json", "hostscan_md", "hostscan_sarif",
-    "hostscan_html", "hostscan_csv",
+    "hostscan_html", "hostscan_csv", "hostscan_zip",
     "hostscan_fail_on", "hostscan_baseline", "hostscan_exceptions",
     "hostscan_diff", "hostscan_cve", "hostscan_cve_offline",
     "hostscan_cve_cache", "hostscan_cve_max_age",
@@ -88,8 +88,9 @@ def add_arguments(parser) -> None:
                        help="maximum hosts from a CIDR, 1-"
                             f"{MAX_HOSTS_LIMIT} (default {MAX_HOSTS_DEFAULT})")
     group.add_argument("--hostscan-out", metavar="DIR",
-                       help="artifact folder (host-report.* for a scan; "
-                            "host-diff.* for diff mode)")
+                       help="artifact folder (host-report.* and "
+                            "host-report.zip for a scan; host-diff.* and "
+                            "host-diff.zip for diff mode)")
     group.add_argument("--hostscan-json", metavar="FILE",
                        help="write the host scan or diff JSON report")
     group.add_argument("--hostscan-md", metavar="FILE",
@@ -97,9 +98,13 @@ def add_arguments(parser) -> None:
     group.add_argument("--hostscan-sarif", metavar="FILE",
                        help="write the host scan SARIF 2.1.0 report")
     group.add_argument("--hostscan-html", metavar="FILE",
-                       help="write the standalone host scan HTML report")
+                       help="write the standalone host scan or diff HTML "
+                            "report")
     group.add_argument("--hostscan-csv", metavar="FILE",
                        help="write the host scan CSV inventory")
+    group.add_argument("--hostscan-zip", metavar="FILE",
+                       help="write a ZIP bundle of the host scan or diff "
+                            "artifacts")
     group.add_argument("--hostscan-fail-on", metavar="LEVEL",
                        help="exit 1 when a host scan finding meets the level: "
                             "kev, critical, high, medium, low or any "
@@ -307,12 +312,10 @@ def _cmd_hostscan_diff(args, paths) -> int:
         print("hostscan error: --hostscan-diff cannot be combined with "
               "--hostscan", file=sys.stderr)
         return 2
-    for flag in ("hostscan_html", "hostscan_csv"):
-        if getattr(args, flag, None):
-            print(
-                f"diff error: --{flag.replace('_', '-')} is only for "
-                "--hostscan", file=sys.stderr)
-            return 2
+    if getattr(args, "hostscan_csv", None):
+        print("diff error: --hostscan-csv is only for --hostscan",
+              file=sys.stderr)
+        return 2
     old_path, new_path = paths
     try:
         outcome = execute_diff(
@@ -320,6 +323,8 @@ def _cmd_hostscan_diff(args, paths) -> int:
             out_dir=getattr(args, "hostscan_out", None) or "",
             json_path=getattr(args, "hostscan_json", None) or "",
             md_path=getattr(args, "hostscan_md", None) or "",
+            html_path=getattr(args, "hostscan_html", None) or "",
+            zip_path=getattr(args, "hostscan_zip", None) or "",
             base_dir=None)
     except ScanInputError as exc:
         if exc.field == "output":
@@ -337,6 +342,10 @@ def _cmd_hostscan_diff(args, paths) -> int:
         print(f"JSON      -> {outcome.json_path}")
     if outcome.md_path is not None:
         print(f"MD        -> {outcome.md_path}")
+    if outcome.html_path is not None:
+        print(f"HTML      -> {outcome.html_path}")
+    if outcome.zip_path is not None:
+        print(f"ZIP       -> {outcome.zip_path}")
     return 0
 
 
@@ -370,6 +379,7 @@ def cmd_hostscan(args) -> int:
             sarif_path=getattr(args, "hostscan_sarif", None) or "",
             html_path=getattr(args, "hostscan_html", None) or "",
             csv_path=getattr(args, "hostscan_csv", None) or "",
+            zip_path=getattr(args, "hostscan_zip", None) or "",
             fail_on=getattr(args, "hostscan_fail_on", None) or "",
             baseline_report=(getattr(args, "hostscan_baseline", None)
                              or ""),
@@ -532,6 +542,8 @@ def cmd_hostscan(args) -> int:
         print(f"HTML      -> {outcome.html_path}")
     if outcome.csv_path is not None:
         print(f"CSV       -> {outcome.csv_path}")
+    if outcome.zip_path is not None:
+        print(f"ZIP       -> {outcome.zip_path}")
     if outcome.fail_on:
         if outcome.threshold_exceeded:
             print(f"FAIL      : fail-on={outcome.fail_on} matched "

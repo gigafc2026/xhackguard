@@ -47,6 +47,9 @@ from . import profiles
 def add_arguments(parser) -> None:
     group = parser.add_argument_group("PoC mode (active)")
     group.add_argument("--poc", metavar="URL", help="target URL or bare host")
+    group.add_argument("--poc-dry-run", action="store_true",
+                       help="plan only: list the requests that would be sent "
+                            "and send nothing")
     group.add_argument("--creds", metavar="FILE",
                        help="credential store; fills login URL, user and cookie")
     group.add_argument("--poc-only", help="comma separated module ids to run")
@@ -990,10 +993,24 @@ def cmd_poc(args) -> int:
         print("no PoC modules loaded", file=sys.stderr)
         return 2
 
+    dry_run = bool(getattr(args, "poc_dry_run", False))
+    if dry_run and not args.poc:
+        print("poc error: --poc URL is required for --poc-dry-run",
+              file=sys.stderr)
+        return 2
+
     if getattr(args, "poc_follow", None) or getattr(args, "follow_all", False):
+        if dry_run:
+            print("dry-run error: --poc-dry-run cannot be combined with "
+                  "--poc-follow", file=sys.stderr)
+            return 2
         return _poc_follow(args)
 
     if args.poc and target_mod.looks_bare(args.poc):
+        if dry_run:
+            print("dry-run error: --poc needs an absolute http(s) URL; "
+                  "no request was sent", file=sys.stderr)
+            return 2
         try:
             args.poc, how = target_mod.normalize(
                 args.poc, timeout=args.http_timeout or 8.0,
@@ -1121,6 +1138,7 @@ def cmd_poc(args) -> int:
         idor_limit=args.idor_limit,
         artifacts_dir=folder,
         plugin_ids=args.poc_only.split(",") if args.poc_only else None,
+        dry_run=dry_run,
     )
 
     options, unknown = _build_options(PocOptions, values)
@@ -1133,6 +1151,21 @@ def cmd_poc(args) -> int:
     except StateError as exc:
         print(f"state error: {exc}", file=sys.stderr)
         return 2
+
+    if report.dry_run:
+        print(f"\nDry run: {len(report.planned_requests)} request(s) planned, "
+              "0 sent")
+        if report.blocked:
+            print(f"Blocked by scope: {report.blocked} (not planned)")
+        if not report.planned_requests:
+            print("No requests planned.")
+        print("Dry run wrote no artifacts and sent no requests.")
+        errors = [r for r in report.results if not r.ok]
+        for result in errors:
+            first = (result.error or "?").splitlines()[0]
+            print(f"dry-run error {result.plugin_id}: {first}",
+                  file=sys.stderr)
+        return 1 if errors else 0
 
     from . import retest as retest_mod
     retest_mod.apply(report, known, details)
