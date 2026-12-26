@@ -1,7 +1,8 @@
 """Read-only service/version probes for the external host scanner (stage 1).
 
 Only passive banners and standard harmless protocol handshakes are used:
-SSH banner read, HTTP HEAD/GET, TLS handshake with certificate checks,
+SSH banner read, HTTP GET, TLS handshake with certificate checks
+(including SMTP/POP3/IMAP STARTTLS and PostgreSQL SSLRequest),
 SMB2 NEGOTIATE, RDP X.224
 Connection Request, WinRM GET /wsman, database read-only info commands,
 FTP/SMTP/POP3/IMAP banners, Telnet IAC read, DNS version.bind CH TXT,
@@ -21,7 +22,7 @@ import struct
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
-from . import tlscheck
+from . import httpcheck, tlscheck
 from .models import (
     CONFIDENCE_HIGH,
     CONFIDENCE_LOW,
@@ -64,6 +65,7 @@ MAX_RESP_BYTES = 65536
 MAX_DNS_BYTES = 4096
 MAX_MSSQL_BYTES = 32768
 MAX_HTTP_BODY_BYTES = 65536
+MAX_HTTP_AUDIT_BYTES = 32768
 
 PORT_HINTS = {
     21: "ftp",
@@ -301,6 +303,51 @@ def _read_http(sock) -> bytes:
     return b"".join(chunks)[:MAX_HTTP_BYTES]
 
 
+def _read_http_full(sock, limit: int = MAX_HTTP_AUDIT_BYTES) -> bytes:
+    """Read one HTTP response, headers plus body up to the audit limit.
+
+    Stops when the Content-Length body is complete, when the closing HTML
+    title tag was read, or when the peer closes the connection.
+    """
+    chunks = []
+    total = 0
+    header_end = -1
+    body_start = -1
+    content_length = None
+    while total < limit:
+        try:
+            data = sock.recv(min(4096, limit - total))
+        except (socket.timeout, TimeoutError, OSError, ssl.SSLError):
+            break
+        if not data:
+            break
+        chunks.append(data)
+        total += len(data)
+        joined = b"".join(chunks)
+        if header_end == -1:
+            pos_crlf = joined.find(b"\r\n\r\n")
+            pos_lf = joined.find(b"\n\n")
+            candidates = [pos for pos in (pos_crlf, pos_lf) if pos != -1]
+            if candidates:
+                header_end = min(candidates)
+                sep = 4 if joined[header_end:header_end + 4] == b"\r\n\r\n" \
+                    else 2
+                body_start = header_end + sep
+                head_text = joined[:header_end].decode(
+                    "latin-1", errors="replace")
+                match = re.search(r"(?im)^content-length:\s*(\d+)\s*$",
+                                  head_text)
+                if match:
+                    content_length = int(match.group(1))
+        if header_end != -1:
+            if content_length is not None:
+                if len(joined) >= body_start + content_length:
+                    break
+            elif b"</title" in joined.lower() or total >= 16384:
+                break
+    return b"".join(chunks)[:limit]
+
+
 # --------------------------------------------------------------------------- #
 # HTTP
 # --------------------------------------------------------------------------- #
@@ -311,6 +358,7 @@ class HttpObservation:
     reason: str = ""
     headers: Dict[str, str] = field(default_factory=dict)
     raw: str = ""
+    set_cookies: List[str] = field(default_factory=list)
 
     def header(self, name: str, default: str = "") -> str:
         return self.headers.get(name.lower(), default)
@@ -338,6 +386,7 @@ def parse_http_response(raw: bytes) -> Optional[HttpObservation]:
     if not match:
         return None
     headers: Dict[str, str] = {}
+    set_cookies: List[str] = []
     for line in lines[1:]:
         if not line.strip():
             break
@@ -347,6 +396,8 @@ def parse_http_response(raw: bytes) -> Optional[HttpObservation]:
         key = key.strip().lower()
         if key:
             headers[key] = value.strip()
+            if key == "set-cookie":
+                set_cookies.append(value.strip())
     raw_head = "\n".join(lines[:30])[:1200]
     return HttpObservation(
         version=match.group("version"),
@@ -354,6 +405,7 @@ def parse_http_response(raw: bytes) -> Optional[HttpObservation]:
         reason=(match.group("reason") or "").strip(),
         headers=headers,
         raw=raw_head,
+        set_cookies=set_cookies,
     )
 
 
@@ -401,7 +453,8 @@ def _http_request(host_header: str, path: str = "/",
 
 
 def service_from_http(obs: HttpObservation, *, name: str = "http",
-                      tls: Optional[dict] = None) -> ServiceInfo:
+                      tls: Optional[dict] = None,
+                      body: Optional[bytes] = None) -> ServiceInfo:
     server = obs.header("server")
     powered = obs.header("x-powered-by")
     product, version = parse_server_header(server)
@@ -424,6 +477,19 @@ def service_from_http(obs: HttpObservation, *, name: str = "http",
     }
     if powered:
         details["x_powered_by"] = powered
+    if body is not None:
+        scheme = "https" if (tls or name == "https") else "http"
+        audit = httpcheck.inspect_http_response(
+            obs, body, scheme=scheme)
+        details["http"] = audit
+        title = audit.get("title") or ""
+        if title:
+            evidence_lines.append(f"Title: {title}")
+            reason += f"; page title: {title}"
+        if audit.get("https_redirect"):
+            location = audit.get("redirect_location") or ""
+            evidence_lines.append(f"Redirects to HTTPS: {location}")
+            reason += "; HTTP redirects to HTTPS"
     return ServiceInfo(
         name=name,
         product=product,
@@ -439,13 +505,16 @@ def service_from_http(obs: HttpObservation, *, name: str = "http",
 
 def probe_http(ip: str, port: int, hostname: str = "", timeout: float = 2.0,
                limiter=None, path: str = "/",
-               method: str = "HEAD") -> Optional[ServiceInfo]:
+               method: str = "GET") -> Optional[ServiceInfo]:
     sock = None
     try:
         sock = _connect(ip, port, timeout, limiter)
         sock.sendall(_http_request(_host_header(hostname, ip),
                                    path=path, method=method))
-        raw = _read_http(sock)
+        if str(method or "").upper() == "GET":
+            raw = _read_http_full(sock)
+        else:
+            raw = _read_http(sock)
     except (OSError, ssl.SSLError, ValueError):
         return None
     finally:
@@ -453,7 +522,8 @@ def probe_http(ip: str, port: int, hostname: str = "", timeout: float = 2.0,
     obs = parse_http_response(raw)
     if obs is None:
         return None
-    return service_from_http(obs, name="http")
+    body = raw if str(method or "").upper() == "GET" else None
+    return service_from_http(obs, name="http", body=body)
 
 
 # --------------------------------------------------------------------------- #
@@ -472,7 +542,8 @@ def _tls_context(*, legacy: bool = False) -> ssl.SSLContext:
     try:
         # The probe reads what the server offers; SECLEVEL 0 lets the
         # handshake reach legacy TLS 1.0/1.1 servers so weak protocols can
-        # be detected. No data is exchanged beyond the HTTP HEAD probe.
+        # be detected. No application data beyond the protocol probe is
+        # exchanged.
         ctx.set_ciphers("ALL:@SECLEVEL=0" if legacy else "DEFAULT:@SECLEVEL=0")
     except (AttributeError, ssl.SSLError):
         pass
@@ -513,8 +584,14 @@ def _tls_info(ssock, expected_host: str = "",
 
 def _probe_weak_protocols(ip: str, port: int, hostname: str = "",
                           timeout: float = 2.0, limiter=None,
-                          negotiated: str = "") -> List[str]:
-    """Return weak protocol labels negotiated or accepted by the server."""
+                          negotiated: str = "",
+                          prepare=None) -> List[str]:
+    """Return weak protocol labels negotiated or accepted by the server.
+
+    ``prepare(sock, timeout)`` optionally runs a read-only STARTTLS or
+    SSLRequest exchange before the TLS handshake; it returns True when the
+    connection is ready for TLS.
+    """
     weak: List[str] = []
     canonical = tlscheck.canonical_weak_protocol(negotiated)
     if canonical:
@@ -524,6 +601,8 @@ def _probe_weak_protocols(ip: str, port: int, hostname: str = "",
     ssock = None
     try:
         sock = _connect(ip, port, timeout, limiter)
+        if prepare is not None and not prepare(sock, timeout):
+            return weak
         ssock = _tls_wrap(sock, hostname or "", timeout, legacy=True)
         canonical = tlscheck.canonical_weak_protocol(ssock.version() or "")
         if canonical:
@@ -534,6 +613,30 @@ def _probe_weak_protocols(ip: str, port: int, hostname: str = "",
         _close(ssock)
         _close(sock)
     return weak
+
+
+def _starttls_tls_info(sock, hostname: str, timeout: float,
+                       expected_host: str) -> Optional[Dict[str, Any]]:
+    """Wrap an already negotiated socket with TLS and inspect the cert."""
+    ssock = None
+    try:
+        ssock = _tls_wrap(sock, hostname or "", timeout)
+        return _tls_info(ssock, expected_host=expected_host)
+    except (ssl.SSLError, OSError, ValueError, TimeoutError):
+        return None
+    finally:
+        _close(ssock)
+
+
+def _finalize_starttls(tls: Optional[Dict[str, Any]], ip: str, port: int,
+                       hostname: str, timeout: float, limiter,
+                       prepare) -> Optional[Dict[str, Any]]:
+    if tls is None:
+        return None
+    weak = _probe_weak_protocols(
+        ip, port, hostname, timeout, limiter, tls.get("version", ""),
+        prepare=prepare)
+    return tlscheck.finalize_tls(tls, None, weak)
 
 
 def _tls_label(tls: Dict[str, Any]) -> str:
@@ -574,8 +677,8 @@ def probe_tls(ip: str, port: int, hostname: str = "", timeout: float = 2.0,
             tls = _tls_info(ssock, expected_host=expected_host)
             try:
                 ssock.sendall(_http_request(_host_header(hostname, ip),
-                                            path="/", method="HEAD"))
-                raw = _read_http(ssock)
+                                            path="/", method="GET"))
+                raw = _read_http_full(ssock)
             except (OSError, ssl.SSLError, TimeoutError):
                 raw = b""
         finally:
@@ -591,7 +694,7 @@ def probe_tls(ip: str, port: int, hostname: str = "", timeout: float = 2.0,
     tls = tlscheck.finalize_tls(tls, None, weak)
     obs = parse_http_response(raw)
     if obs is not None:
-        info = service_from_http(obs, name="https", tls=tls)
+        info = service_from_http(obs, name="https", tls=tls, body=raw)
         info.reason = (f"TLS handshake succeeded ({_tls_label(tls)}); "
                        + info.reason)
         info.evidence = f"TLS: {_tls_label(tls)}\n" + info.evidence
@@ -836,29 +939,54 @@ def probe_mysql(ip: str, port: int, timeout: float = 2.0,
 POSTGRES_SSL_REQUEST = struct.pack("!II", 8, 80877103)
 
 
-def parse_postgres_response(data: bytes) -> Optional[ServiceInfo]:
+def parse_postgres_response(data: bytes, *,
+                            tls: Optional[dict] = None) -> Optional[ServiceInfo]:
     if data not in (b"S", b"N"):
         return None
     ssl_supported = data == b"S"
     label = "S (SSL supported)" if ssl_supported else "N (SSL not supported)"
+    tls_payload = dict(tls or {}) if ssl_supported else {}
+    reason = ("PostgreSQL SSLRequest probe: server replied "
+              f"{label}; server version is not disclosed without "
+              "authentication and no login was attempted")
+    evidence = f"PostgreSQL SSLRequest -> {data.decode('ascii')}"
+    details: Dict[str, Any] = {"postgres_probe": "SSLRequest",
+                                "postgres_ssl_supported": ssl_supported}
+    if tls_payload:
+        details["postgres_tls"] = True
+        reason += (f"; TLS handshake succeeded ({_tls_label(tls_payload)}); "
+                   "certificate checked")
+        evidence = f"TLS: {_tls_label(tls_payload)}\n" + evidence
+    elif ssl_supported:
+        details["postgres_tls"] = False
     return ServiceInfo(
         name="postgresql",
         product="PostgreSQL",
         version="",
         confidence=CONFIDENCE_HIGH,
         version_confidence=CONFIDENCE_NONE,
-        reason=("PostgreSQL SSLRequest probe: server replied "
-                f"{label}; server version is not disclosed without "
-                "authentication and no login was attempted"),
-        evidence=f"PostgreSQL SSLRequest -> {data.decode('ascii')}",
-        details={"postgres_probe": "SSLRequest",
-                 "postgres_ssl_supported": ssl_supported},
+        reason=reason,
+        evidence=evidence,
+        tls=tls_payload,
+        details=details,
     )
 
 
-def probe_postgres(ip: str, port: int, timeout: float = 2.0,
-                   limiter=None) -> Optional[ServiceInfo]:
+def _postgres_sslrequest_ready(sock, timeout: float) -> bool:
+    """Send SSLRequest on a new connection; True when the reply is S."""
+    try:
+        sock.settimeout(timeout)
+        sock.sendall(POSTGRES_SSL_REQUEST)
+        return sock.recv(1) == b"S"
+    except (OSError, ssl.SSLError, TimeoutError):
+        return False
+
+
+def probe_postgres(ip: str, port: int, hostname: str = "",
+                   timeout: float = 2.0, limiter=None) -> Optional[ServiceInfo]:
     sock = None
+    tls: Optional[Dict[str, Any]] = None
+    data = b""
     try:
         sock = _connect(ip, port, timeout, limiter)
         sock.sendall(POSTGRES_SSL_REQUEST)
@@ -875,11 +1003,16 @@ def probe_postgres(ip: str, port: int, timeout: float = 2.0,
             extra = b""
         if extra:
             return None
+        if data == b"S":
+            tls = _starttls_tls_info(
+                sock, hostname, timeout, hostname or ip)
     except (OSError, ssl.SSLError, ValueError):
         return None
     finally:
         _close(sock)
-    return parse_postgres_response(data)
+    tls = _finalize_starttls(tls, ip, port, hostname, timeout, limiter,
+                             _postgres_sslrequest_ready)
+    return parse_postgres_response(data, tls=tls)
 
 
 # --------------------------------------------------------------------------- #
@@ -1521,17 +1654,86 @@ def parse_smtp_banner(raw, *, strict: bool = False) -> Optional[ServiceInfo]:
     )
 
 
+_SMTP_EHLO = b"EHLO xhackguard.local\r\n"
+_SMTP_STARTTLS = b"STARTTLS\r\n"
+
+
+def _read_smtp_reply(sock, max_lines: int = 32) -> str:
+    """Read one (possibly multiline) SMTP reply."""
+    lines: List[str] = []
+    for _ in range(max_lines):
+        raw = _recv_line(sock, 512)
+        if not raw:
+            break
+        text = raw.decode("latin-1", errors="replace").strip("\r\n")
+        lines.append(text)
+        if len(text) < 4 or text[3] != "-":
+            break
+    return "\n".join(lines)
+
+
+def _smtp_starttls_ready(sock, timeout: float) -> bool:
+    """Run banner, EHLO and STARTTLS on a new connection; True when ready."""
+    try:
+        sock.settimeout(timeout)
+        banner = _read_smtp_reply(sock)
+        if not banner.startswith("220"):
+            return False
+        sock.sendall(_SMTP_EHLO)
+        reply = _read_smtp_reply(sock).upper()
+        if not reply.startswith("250") or "STARTTLS" not in reply:
+            return False
+        sock.sendall(_SMTP_STARTTLS)
+        return _read_smtp_reply(sock).upper().startswith("220")
+    except (OSError, ssl.SSLError, TimeoutError, ValueError):
+        return False
+
+
 def probe_smtp(ip: str, port: int, timeout: float = 2.0,
-               limiter=None) -> Optional[ServiceInfo]:
+               limiter=None, hostname: str = "") -> Optional[ServiceInfo]:
     sock = None
+    info: Optional[ServiceInfo] = None
+    tls: Optional[Dict[str, Any]] = None
+    advertised = False
     try:
         sock = _connect(ip, port, timeout, limiter)
-        raw = _read_banner(sock, MAX_BANNER_BYTES)
+        text = _read_smtp_reply(sock)
+        info = parse_smtp_banner(text.encode("latin-1", errors="replace"))
+        if info is None:
+            return None
+        try:
+            sock.sendall(_SMTP_EHLO)
+            reply = _read_smtp_reply(sock).upper()
+            if reply.startswith("250") and "STARTTLS" in reply:
+                advertised = True
+                sock.sendall(_SMTP_STARTTLS)
+                reply = _read_smtp_reply(sock)
+                if reply.upper().startswith("220"):
+                    tls = _starttls_tls_info(
+                        sock, hostname, timeout, hostname or ip)
+        except (OSError, ssl.SSLError, TimeoutError, ValueError):
+            tls = None
     except (OSError, ssl.SSLError, ValueError):
         return None
     finally:
         _close(sock)
-    return parse_smtp_banner(raw)
+    if info is None:
+        return None
+    info.details["smtp_starttls"] = tls is not None
+    info.details["smtp_starttls_advertised"] = bool(advertised)
+    info.reason = info.reason.replace(
+        "; no EHLO, login or mail command sent",
+        "; EHLO/STARTTLS check only, no login or mail command sent")
+    tls = _finalize_starttls(tls, ip, port, hostname, timeout, limiter,
+                             _smtp_starttls_ready)
+    if tls is not None:
+        info.tls = tls
+        info.details["smtp_starttls"] = True
+        info.reason += (
+            f"; STARTTLS handshake succeeded ({_tls_label(tls)}); "
+            "certificate checked")
+        info.evidence = f"STARTTLS: {_tls_label(tls)}\n" + info.evidence
+    return info
 
 
 # --------------------------------------------------------------------------- #
@@ -1879,17 +2081,89 @@ def parse_pop3_banner(raw) -> Optional[ServiceInfo]:
     )
 
 
+_POP3_CAPA = b"CAPA\r\n"
+_POP3_STLS = b"STLS\r\n"
+
+
+def _read_pop3_line(sock, limit: int = 512) -> str:
+    return _recv_line(sock, limit).decode(
+        "latin-1", errors="replace").strip("\r\n")
+
+
+def _read_pop3_multiline(sock, max_lines: int = 64) -> List[str]:
+    lines: List[str] = []
+    for _ in range(max_lines):
+        text = _read_pop3_line(sock)
+        if not text or text == ".":
+            break
+        lines.append(text)
+    return lines
+
+
+def _pop3_starttls_ready(sock, timeout: float) -> bool:
+    """Run greeting, CAPA and STLS on a new connection; True when ready."""
+    try:
+        sock.settimeout(timeout)
+        banner = _read_banner(sock, MAX_BANNER_BYTES)
+        if not banner.upper().startswith(b"+OK"):
+            return False
+        sock.sendall(_POP3_CAPA)
+        if not _read_pop3_line(sock).upper().startswith("+OK"):
+            return False
+        caps = [line.strip().upper() for line in _read_pop3_multiline(sock)]
+        if "STLS" not in caps:
+            return False
+        sock.sendall(_POP3_STLS)
+        return _read_pop3_line(sock).upper().startswith("+OK")
+    except (OSError, ssl.SSLError, TimeoutError, ValueError):
+        return False
+
+
 def probe_pop3(ip: str, port: int, timeout: float = 2.0,
-               limiter=None) -> Optional[ServiceInfo]:
+               limiter=None, hostname: str = "") -> Optional[ServiceInfo]:
     sock = None
+    info: Optional[ServiceInfo] = None
+    tls: Optional[Dict[str, Any]] = None
+    advertised = False
     try:
         sock = _connect(ip, port, timeout, limiter)
-        raw = _read_banner(sock, MAX_BANNER_BYTES)
+        banner = _read_banner(sock, MAX_BANNER_BYTES)
+        info = parse_pop3_banner(banner)
+        if info is None:
+            return None
+        try:
+            sock.sendall(_POP3_CAPA)
+            first = _read_pop3_line(sock)
+            if first.upper().startswith("+OK"):
+                caps = [line.strip().upper()
+                        for line in _read_pop3_multiline(sock)]
+                if "STLS" in caps:
+                    advertised = True
+                    sock.sendall(_POP3_STLS)
+                    reply = _read_pop3_line(sock)
+                    if reply.upper().startswith("+OK"):
+                        tls = _starttls_tls_info(
+                            sock, hostname, timeout, hostname or ip)
+        except (OSError, ssl.SSLError, TimeoutError, ValueError):
+            tls = None
     except (OSError, ssl.SSLError, ValueError):
         return None
     finally:
         _close(sock)
-    return parse_pop3_banner(raw)
+    if info is None:
+        return None
+    info.details["pop3_starttls"] = tls is not None
+    info.details["pop3_starttls_advertised"] = bool(advertised)
+    tls = _finalize_starttls(tls, ip, port, hostname, timeout, limiter,
+                             _pop3_starttls_ready)
+    if tls is not None:
+        info.tls = tls
+        info.details["pop3_starttls"] = True
+        info.reason += (
+            f"; STARTTLS handshake succeeded ({_tls_label(tls)}); "
+            "certificate checked")
+        info.evidence = f"STARTTLS: {_tls_label(tls)}\n" + info.evidence
+    return info
 
 
 def parse_imap_banner(raw) -> Optional[ServiceInfo]:
@@ -1940,17 +2214,94 @@ def parse_imap_banner(raw) -> Optional[ServiceInfo]:
     )
 
 
+def _imap_command(sock, tag: str, command: str,
+                  max_lines: int = 64) -> List[str]:
+    """Send one tagged IMAP command and read until its tagged reply."""
+    try:
+        sock.sendall(f"{tag} {command}\r\n".encode("ascii"))
+    except (OSError, ssl.SSLError, TimeoutError, ValueError):
+        return []
+    lines: List[str] = []
+    prefix = f"{tag.upper()} "
+    for _ in range(max_lines):
+        raw = _recv_line(sock, 1024)
+        if not raw:
+            break
+        text = raw.decode("latin-1", errors="replace").strip("\r\n")
+        lines.append(text)
+        if text.upper().startswith(prefix):
+            break
+    return lines
+
+
+def _imap_has_starttls(lines: List[str]) -> bool:
+    for line in lines:
+        upper = line.upper().replace("[", " ").replace("]", " ")
+        if "STARTTLS" in upper.split():
+            return True
+    return False
+
+
+def _imap_tagged_ok(lines: List[str], tag: str) -> bool:
+    return bool(lines) and lines[-1].upper().startswith(f"{tag.upper()} OK")
+
+
+def _imap_starttls_ready(sock, timeout: float) -> bool:
+    """Run greeting, CAPABILITY and STARTTLS; True when ready for TLS."""
+    try:
+        sock.settimeout(timeout)
+        banner = _read_banner(sock, MAX_BANNER_BYTES)
+        if not banner.upper().startswith(b"* OK"):
+            return False
+        lines = _imap_command(sock, "a001", "CAPABILITY")
+        if not _imap_tagged_ok(lines, "a001") or not _imap_has_starttls(lines):
+            return False
+        lines = _imap_command(sock, "a002", "STARTTLS")
+        return _imap_tagged_ok(lines, "a002")
+    except (OSError, ssl.SSLError, TimeoutError, ValueError):
+        return False
+
+
 def probe_imap(ip: str, port: int, timeout: float = 2.0,
-               limiter=None) -> Optional[ServiceInfo]:
+               limiter=None, hostname: str = "") -> Optional[ServiceInfo]:
     sock = None
+    info: Optional[ServiceInfo] = None
+    tls: Optional[Dict[str, Any]] = None
+    advertised = False
     try:
         sock = _connect(ip, port, timeout, limiter)
-        raw = _read_banner(sock, MAX_BANNER_BYTES)
+        banner = _read_banner(sock, MAX_BANNER_BYTES)
+        info = parse_imap_banner(banner)
+        if info is None:
+            return None
+        try:
+            lines = _imap_command(sock, "a001", "CAPABILITY")
+            if _imap_tagged_ok(lines, "a001") and _imap_has_starttls(lines):
+                advertised = True
+                lines = _imap_command(sock, "a002", "STARTTLS")
+                if _imap_tagged_ok(lines, "a002"):
+                    tls = _starttls_tls_info(
+                        sock, hostname, timeout, hostname or ip)
+        except (OSError, ssl.SSLError, TimeoutError, ValueError):
+            tls = None
     except (OSError, ssl.SSLError, ValueError):
         return None
     finally:
         _close(sock)
-    return parse_imap_banner(raw)
+    if info is None:
+        return None
+    info.details["imap_starttls"] = tls is not None
+    info.details["imap_starttls_advertised"] = bool(advertised)
+    tls = _finalize_starttls(tls, ip, port, hostname, timeout, limiter,
+                             _imap_starttls_ready)
+    if tls is not None:
+        info.tls = tls
+        info.details["imap_starttls"] = True
+        info.reason += (
+            f"; STARTTLS handshake succeeded ({_tls_label(tls)}); "
+            "certificate checked")
+        info.evidence = f"STARTTLS: {_tls_label(tls)}\n" + info.evidence
+    return info
 
 
 # --------------------------------------------------------------------------- #
@@ -2801,7 +3152,8 @@ def detect_service(ip: str, port: int, hostname: str = "",
         elif selected_role == "mysql":
             info = probe_mysql(ip, port, timeout=timeout, limiter=limiter)
         elif selected_role == "postgresql":
-            info = probe_postgres(ip, port, timeout=timeout, limiter=limiter)
+            info = probe_postgres(ip, port, hostname=hostname, timeout=timeout,
+                                  limiter=limiter)
         elif selected_role == "redis":
             info = probe_redis(ip, port, timeout=timeout, limiter=limiter)
         elif selected_role == "mongodb":
@@ -2811,15 +3163,18 @@ def detect_service(ip: str, port: int, hostname: str = "",
         elif selected_role == "ftp":
             info = probe_ftp(ip, port, timeout=timeout, limiter=limiter)
         elif selected_role == "smtp":
-            info = probe_smtp(ip, port, timeout=timeout, limiter=limiter)
+            info = probe_smtp(ip, port, hostname=hostname, timeout=timeout,
+                              limiter=limiter)
         elif selected_role == "telnet":
             info = probe_telnet(ip, port, timeout=timeout, limiter=limiter)
         elif selected_role == "dns":
             info = probe_dns(ip, port, timeout=timeout, limiter=limiter)
         elif selected_role == "pop3":
-            info = probe_pop3(ip, port, timeout=timeout, limiter=limiter)
+            info = probe_pop3(ip, port, hostname=hostname, timeout=timeout,
+                              limiter=limiter)
         elif selected_role == "imap":
-            info = probe_imap(ip, port, timeout=timeout, limiter=limiter)
+            info = probe_imap(ip, port, hostname=hostname, timeout=timeout,
+                              limiter=limiter)
         elif selected_role == "mssql":
             info = probe_mssql(ip, port, timeout=timeout, limiter=limiter)
         elif selected_role == "docker":

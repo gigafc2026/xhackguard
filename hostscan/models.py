@@ -185,6 +185,7 @@ class HostScanReport:
     cve_summary: Optional[Dict[str, Any]] = None
     entry_paths: Optional[List[Dict[str, Any]]] = None
     entry_summary: Optional[Dict[str, Any]] = None
+    baseline: Optional[Dict[str, Any]] = None
 
     @property
     def open_ports(self) -> int:
@@ -247,4 +248,6 @@ class HostScanReport:
             payload["entry_paths"] = self.entry_paths
         if self.entry_summary is not None:
             payload["entry_summary"] = self.entry_summary
+        if self.baseline is not None:
+            payload["baseline"] = self.baseline
         return payload

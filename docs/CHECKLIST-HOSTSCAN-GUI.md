@@ -53,6 +53,22 @@ keduanya harus setara untuk opsi yang sama.
       Log memuat `PASS` atau tidak ada baris `FAIL`.
 - [ ] Jalankan CLI dengan `--hostscan-sarif` dan `--hostscan-fail-on`: exit
       code `1` saat ambang terlampaui dan `0` saat tidak.
+- [ ] Isi **Baseline report (optional)** dengan `host-report.json` lama yang
+      punya kartu Jalur Masuk, lalu jalankan scan ke target yang sama. Sub-tab
+      **Accepted** menampilkan temuan yang diterima (endpoint, source,
+      reason), kartu itu hilang dari **Jalur Masuk**, dan `fail-on` tidak
+      menghitungnya. Status dan Log memuat `Baseline: entries=... accepted=...`.
+- [ ] Isi **Exceptions file (optional)** dengan file JSON
+      `{"exceptions": [{"host": ..., "port": ..., "rule": ..., "reason": ...}]}`
+      atau file teks berisi baris `HOST PORT RULE [REASON]`. Temuan yang cocok
+      muncul di **Accepted** dan tidak dihitung `fail-on`. Baris `*` cocok
+      untuk semua host/port/rule.
+- [ ] Isi file baseline/exception yang tidak ada atau rusak. Muncul pesan
+      error, scan tidak berjalan, dan tidak ada laporan baru. Jalankan CLI
+      dengan `--hostscan-baseline` dan `--hostscan-exceptions`: exit code `2`
+      untuk file salah, `1`/`0` mengikuti temuan aktif untuk `fail-on`, dan
+      laporan JSON/SARIF menandai temuan diterima (SARIF memakai
+      `suppressions`).
 - [ ] Pakai **Scope file** berisi host lain. Muncul pesan scope error dan tidak
       ada scan.
 - [ ] Bandingkan dengan CLI:
@@ -72,6 +88,32 @@ keduanya harus setara untuk opsi yang sama.
       dan `Weak TLS protocol supported`.
 - [ ] Jalankan CLI pada target TLS yang sama. Baris `TLS certificate:`,
       `TLS check ...`, dan ringkasan Jalur Masuk setara dengan GUI.
+- [ ] Siapkan layanan HTTP biasa (tanpa redirect HTTPS) dan layanan HTTPS
+      yang tidak mengirim header keamanan dan memakai cookie tanpa atribut.
+      Jalankan scan. Detail **Open Ports** menampilkan `HTTP:`, `Version
+      fingerprint:`, `Cookies:`, dan baris `HTTP check ...`. **Jalur Masuk**
+      memuat temuan `HTTP does not redirect to HTTPS`, `Missing HTTP security
+      headers`, `Cookie missing security attributes`, dan `HTTP version
+      disclosed` sesuai respons. `host-report.json` dan `host-report.md`
+      memuat blok `details.http`, judul halaman, dan temuan HTTP.
+- [ ] Jalankan CLI pada target HTTP/HTTPS yang sama. Baris `HTTP:`, `HTTP
+      check ...`, dan ringkasan Jalur Masuk setara dengan GUI.
+- [ ] Jalankan scan dan buka **Open HTML** serta **Open CSV**. `host-report.html`
+      berdiri sendiri (CSS tertanam, tanpa script atau aset eksternal) dan
+      memuat ringkasan, host, TLS/HTTP check, CVE, Jalur Masuk, baseline, dan
+      notes. `host-inventory.csv` memuat satu baris per port terbuka (host, IP,
+      port, service, versi, TLS/HTTP, CVE, dan Jalur Masuk). Isi **HTML report
+      (optional)** dan **CSV inventory (optional)** untuk menyalin ke path lain;
+      di CLI pakai `--hostscan-html FILE` dan `--hostscan-csv FILE`.
+- [ ] Siapkan layanan SMTP, POP3, atau IMAP dengan STARTTLS dan sertifikat
+      self-signed, atau PostgreSQL dengan SSLRequest (mis. server lokal).
+      Jalankan scan. Pada port yang mendukung TLS, detail **Open Ports**
+      menampilkan `STARTTLS:` atau `TLS:`, `TLS certificate:`, `TLS check
+      ...`, dan detail `smtp_starttls=True`/`pop3_starttls=True`/
+      `imap_starttls=True`/`postgres_tls=True`. **Jalur Masuk** memuat temuan
+      `Self-signed TLS certificate` dan laporan JSON/Markdown menyimpan
+      certificate, checks, dan findings. Bila STARTTLS tidak didukung, hasil
+      banner tetap tampil tanpa `tls`.
 
 ## Host Diff
 

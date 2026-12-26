@@ -24,6 +24,11 @@ from hostscan.service import (
     resolve_out_dir,
     safe_folder_name,
 )
+from hostscan.httpcheck import (
+    check_summary as http_check_summary,
+    cookie_summary as http_cookie_summary,
+    fingerprint_summary as http_fingerprint_summary,
+)
 from hostscan.tlscheck import certificate_summary, check_summary
 
 # GUI-facing names; the shared implementation lives in hostscan/service.py.
@@ -50,7 +55,11 @@ def parse_scan_request(
     json_path: str = "",
     md_path: str = "",
     sarif_path: str = "",
+    html_path: str = "",
+    csv_path: str = "",
     fail_on: str = "",
+    baseline_report: str = "",
+    exceptions_file: str = "",
     cve_enabled: bool = False,
     cve_offline: bool = False,
     cve_cache: str = "",
@@ -71,7 +80,11 @@ def parse_scan_request(
         json_path=json_path,
         md_path=md_path,
         sarif_path=sarif_path,
+        html_path=html_path,
+        csv_path=csv_path,
         fail_on=fail_on,
+        baseline_report=baseline_report,
+        exceptions_file=exceptions_file,
         cve_enabled=cve_enabled,
         cve_offline=cve_offline,
         cve_cache=cve_cache,
@@ -89,7 +102,8 @@ def run_host_scan(
     on_log: Optional[Callable[[str], None]] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> ScanResult:
-    """Run one external host scan and write host-report.json/.md."""
+    """Run one external host scan and write host-report.json/.md/.html
+    and host-inventory.csv."""
     def log(message: str) -> None:
         if on_log is not None:
             try:
@@ -150,7 +164,23 @@ def run_host_scan(
             f"EPSS={ct.get('epss', 0)}")
         for warning in cve_summary.get("warnings") or []:
             log(f"warning: {warning}")
-    log(entry_summary_text(outcome.entry_summary, len(outcome.entry_paths)))
+    baseline = outcome.payload.get("baseline")
+    accepted_count = (int(baseline.get("accepted_count") or 0)
+                      if isinstance(baseline, dict) else 0)
+    log(entry_summary_text(outcome.entry_summary, len(outcome.entry_paths),
+                           accepted_count))
+    if isinstance(baseline, dict):
+        log(baseline_summary_text(baseline))
+        for item in baseline.get("accepted") or []:
+            if not isinstance(item, dict):
+                continue
+            source = str(item.get("source") or "-")
+            if item.get("source_file"):
+                source += f": {item.get('source_file')}"
+            log(f"accepted  {item.get('endpoint') or '-'}  "
+                f"{_finding_label(item)}  "
+                f"[confidence: {item.get('confidence') or '-'}]  {source}  "
+                f"reason: {item.get('reason') or '-'}")
     log("Artifacts: " + str(outcome.out_dir))
     if outcome.json_path is not None:
         log("JSON: " + str(outcome.json_path))
@@ -158,6 +188,10 @@ def run_host_scan(
         log("MD: " + str(outcome.md_path))
     if outcome.sarif_path is not None:
         log("SARIF: " + str(outcome.sarif_path))
+    if outcome.html_path is not None:
+        log("HTML: " + str(outcome.html_path))
+    if outcome.csv_path is not None:
+        log("CSV: " + str(outcome.csv_path))
     if outcome.fail_on:
         if outcome.threshold_exceeded:
             log(f"FAIL: fail-on={outcome.fail_on} matched "
@@ -221,8 +255,17 @@ def _finding_has_kev(finding: Dict[str, Any]) -> bool:
     return bool(kev)
 
 
+def baseline_summary_text(baseline: Optional[Dict[str, Any]]) -> str:
+    if not isinstance(baseline, dict):
+        return ""
+    return (f"Baseline: entries={baseline.get('entries', 0)}  "
+            f"accepted={baseline.get('accepted_count', 0)}  "
+            f"unmatched={baseline.get('unmatched_count', 0)}")
+
+
 def entry_summary_text(summary: Optional[Dict[str, Any]],
-                       path_count: Optional[int] = None) -> str:
+                       path_count: Optional[int] = None,
+                       accepted_count: int = 0) -> str:
     summary = summary if isinstance(summary, dict) else {}
     totals = summary.get("totals") if isinstance(
         summary.get("totals"), dict) else {}
@@ -242,6 +285,8 @@ def entry_summary_text(summary: Optional[Dict[str, Any]],
         f"(CVE {by_kind.get('cve', 0)})")
     if not paths:
         text += "  |  no CVE or exposure findings"
+    if accepted_count:
+        text += f"  accepted={accepted_count}"
     return text
 
 
@@ -272,6 +317,9 @@ def scan_summary_text(payload: Dict[str, Any],
         bits.append(
             f"Jalur Masuk: {et.get('paths', 0)} card(s) "
             f"(CVE {ek.get('cve', 0)}, exposure {ek.get('exposure', 0)})")
+    baseline = payload.get("baseline")
+    if isinstance(baseline, dict) and baseline.get("accepted_count"):
+        bits.append(f"Accepted: {baseline.get('accepted_count', 0)}")
     if cancelled:
         bits.append("STOPPED: partial results")
     return "  ·  ".join(bits)
@@ -347,6 +395,62 @@ def build_port_rows(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
     return rows
 
 
+def build_accepted_rows(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    baseline = payload.get("baseline") if isinstance(payload, dict) else None
+    if not isinstance(baseline, dict):
+        return rows
+    for index, item in enumerate(baseline.get("accepted") or []):
+        if not isinstance(item, dict):
+            continue
+        rows.append({
+            "key": (f"{item.get('endpoint') or ''}|"
+                    f"{item.get('rule') or ''}|{index}"),
+            "host": item.get("host") or "-",
+            "ip": item.get("ip") or "-",
+            "port": item.get("port", "?"),
+            "protocol": item.get("protocol") or "tcp",
+            "service": item.get("service") or "-",
+            "finding": _finding_label(item),
+            "confidence": item.get("confidence") or "-",
+            "severity": str(item.get("severity") or "").upper() or "-",
+            "source": item.get("source") or "-",
+            "reason": item.get("reason") or "",
+            "item": item,
+        })
+    return rows
+
+
+def format_accepted_detail(item: Dict[str, Any]) -> str:
+    item = item if isinstance(item, dict) else {}
+    endpoint = item.get("endpoint") or (
+        f"{item.get('host') or '-'}:{item.get('port', '?')}/"
+        f"{item.get('protocol') or 'tcp'}")
+    lines = [
+        "Accepted finding (excluded from Jalur Masuk and fail-on)",
+        f"Endpoint: {endpoint}",
+        f"Service: {item.get('service') or '-'}",
+        f"Finding: {_finding_label(item)}",
+        f"Rule: {item.get('rule') or '-'}",
+        f"Kind: {item.get('kind') or '-'}",
+        f"Confidence: {item.get('confidence') or '-'}",
+    ]
+    if item.get("severity"):
+        lines.append(f"Severity: {str(item.get('severity')).upper()}")
+    source = str(item.get("source") or "-")
+    if item.get("source_file"):
+        source += f" ({item.get('source_file')})"
+    lines.append(f"Source: {source}")
+    lines.append(f"Reason: {item.get('reason') or '-'}")
+    finding = item.get("finding")
+    finding = finding if isinstance(finding, dict) else {}
+    impact = finding.get("impact")
+    impact = impact if isinstance(impact, dict) else {}
+    if impact.get("summary"):
+        lines += ["", f"Impact: {impact.get('summary')}"]
+    return "\n".join(lines).rstrip() + "\n"
+
+
 def build_entry_rows(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
     rows: List[Dict[str, Any]] = []
     paths = payload.get("entry_paths")
@@ -416,12 +520,35 @@ def format_scan_text(payload: Dict[str, Any], out_dir: Any = None,
         lines.append(
             "CVE: not enabled (exposure cards in Jalur Masuk still work "
             "without CVE data).")
+    baseline = payload.get("baseline")
+    accepted_count = (int(baseline.get("accepted_count") or 0)
+                      if isinstance(baseline, dict) else 0)
     entry = payload.get("entry_summary")
     if isinstance(entry, dict):
         lines.append(entry_summary_text(
-            entry, len(payload.get("entry_paths") or [])))
+            entry, len(payload.get("entry_paths") or []), accepted_count))
     else:
         lines.append("Jalur Masuk: not available")
+    if isinstance(baseline, dict):
+        lines.append(baseline_summary_text(baseline))
+        for item in baseline.get("accepted") or []:
+            if not isinstance(item, dict):
+                continue
+            source = str(item.get("source") or "-")
+            if item.get("source_file"):
+                source += f": {item.get('source_file')}"
+            lines.append(
+                f"  accepted  {item.get('endpoint') or '-'}  "
+                f"{_finding_label(item)}  [{source}]  "
+                f"reason: {item.get('reason') or '-'}")
+        for item in baseline.get("unmatched") or []:
+            if not isinstance(item, dict):
+                continue
+            lines.append(
+                f"  unmatched {item.get('rule') or '-'} "
+                f"host={item.get('host') or '*'} "
+                f"port={item.get('port') or '*'} "
+                f"[{item.get('source') or '-'}]")
     lines.append("Hosts and open ports:")
     hosts = payload.get("hosts") or []
     if not hosts:
@@ -461,6 +588,25 @@ def format_scan_text(payload: Dict[str, Any], out_dir: Any = None,
                     for issue in tls["issues"] if isinstance(issue, dict)]
                 if titles:
                     lines.append("      TLS issues: " + "; ".join(titles))
+            details = (service.get("details")
+                       if isinstance(service, dict) else None)
+            http_audit = details.get("http") if isinstance(details, dict) \
+                else None
+            if isinstance(http_audit, dict):
+                title = http_audit.get("title")
+                if title:
+                    lines.append(f"      HTTP title: {title}")
+                checks = http_audit.get("checks")
+                if isinstance(checks, list):
+                    http_issues = [
+                        str(check.get("detail") or check.get("label")
+                            or check.get("id") or "HTTP")
+                        for check in checks
+                        if isinstance(check, dict)
+                        and check.get("status") == "issue"]
+                    if http_issues:
+                        lines.append(
+                            "      HTTP issues: " + "; ".join(http_issues))
     if out_dir:
         lines.append(f"Artifacts: {out_dir}")
     return "\n".join(lines)
@@ -501,6 +647,41 @@ def _tls_detail_lines(tls: Any, prefix: str = "") -> List[str]:
     return lines
 
 
+def _http_detail_lines(http: Any, prefix: str = "") -> List[str]:
+    if not isinstance(http, dict) or not http:
+        return []
+    lines: List[str] = []
+    scheme = str(http.get("scheme") or "http").upper()
+    status = http.get("status")
+    head = f"{scheme} {status}" if status else scheme
+    if http.get("title"):
+        head += f" | Title: {http.get('title')}"
+    lines.append(prefix + "HTTP: " + head)
+    if scheme == "HTTP":
+        location = http.get("redirect_location") or ""
+        if http.get("https_redirect"):
+            lines.append(prefix + "HTTPS redirect: " + str(location))
+        elif location:
+            lines.append(
+                prefix + f"HTTP redirect: {location} (not HTTPS)")
+        else:
+            lines.append(prefix + "HTTPS redirect: not observed")
+    fingerprints = http_fingerprint_summary(http.get("fingerprints"))
+    if fingerprints:
+        lines.append(prefix + "Version fingerprint: " + fingerprints)
+    cookies = http_cookie_summary(http.get("cookies"))
+    if cookies:
+        lines.append(prefix + "Cookies: " + cookies)
+    checks = http.get("checks")
+    if isinstance(checks, list):
+        for check in checks:
+            if not isinstance(check, dict):
+                continue
+            lines.append(
+                prefix + "HTTP check " + http_check_summary(check))
+    return lines
+
+
 def format_port_detail(host: Dict[str, Any], port_entry: Dict[str, Any],
                        path: Optional[Dict[str, Any]] = None) -> str:
     host = host if isinstance(host, dict) else {}
@@ -531,8 +712,9 @@ def format_port_detail(host: Dict[str, Any], port_entry: Dict[str, Any],
         lines += _tls_detail_lines(service.get("tls"))
         details = service.get("details")
         if isinstance(details, dict) and details:
+            lines += _http_detail_lines(details.get("http"))
             bits = [f"{key}={value}" for key, value in details.items()
-                    if value not in (None, "", [], {})]
+                    if key != "http" and value not in (None, "", [], {})]
             if bits:
                 lines.append("Protocol details: " + ", ".join(bits[:12]))
 
@@ -624,6 +806,7 @@ def format_entry_card(path: Dict[str, Any]) -> str:
     if visible.get("banner"):
         lines.append(f"  Banner/header evidence: {visible.get('banner')}")
     lines += _tls_detail_lines(visible.get("tls"), "  ")
+    lines += _http_detail_lines(visible.get("http"), "  ")
     findings = path.get("findings")
     findings = findings if isinstance(findings, list) else []
     if not findings:

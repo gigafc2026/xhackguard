@@ -12,6 +12,11 @@ import time
 from typing import Any, Dict, List, Optional
 
 from .cve.products import has_distro_suffix
+from .httpcheck import (
+    check_summary as http_check_summary,
+    cookie_summary,
+    fingerprint_summary,
+)
 from .models import (
     CONFIDENCE_HIGH,
     CONFIDENCE_LOW,
@@ -349,6 +354,98 @@ _TLS_RULES = {
         "mitigation": [
             "Temporarily restrict the service to trusted clients while "
             "legacy protocols are disabled.",
+        ],
+    },
+}
+
+_HTTP_RULES = {
+    "http-no-https-redirect": {
+        "title": "HTTP does not redirect to HTTPS",
+        "display": "HTTP service",
+        "impact": (
+            "Plain HTTP sends requests and cookies without encryption. If "
+            "the service does not redirect to HTTPS, an attacker on the path "
+            "could read or change traffic or steal session cookies."),
+        "condition": (
+            "Every HTTP request redirects to HTTPS on the same host and "
+            "HSTS is enforced; only GET / was observed."),
+        "permanent": [
+            "Redirect every HTTP request to HTTPS with a permanent "
+            "(301 or 308) redirect to the same host.",
+            "Serve the application only over HTTPS and enable HSTS.",
+        ],
+        "mitigation": [
+            "Restrict the plain HTTP port until the HTTPS redirect is in "
+            "place.",
+        ],
+    },
+    "http-missing-security-headers": {
+        "title": "Missing HTTP security headers",
+        "display": "HTTP security headers",
+        "impact": (
+            "Missing browser security headers make attacks easier: without "
+            "HSTS users can be downgraded to HTTP, without CSP injected "
+            "scripts can run, without nosniff content can be interpreted as "
+            "script, without frame protection pages can be clickjacked, and "
+            "without Referrer-Policy URLs can leak to other sites."),
+        "condition": (
+            "Responses send HSTS (on HTTPS), Content-Security-Policy, "
+            "X-Content-Type-Options, X-Frame-Options and Referrer-Policy; "
+            "only the GET / response headers were observed."),
+        "permanent": [
+            "Send Strict-Transport-Security with a long max-age on all "
+            "HTTPS responses.",
+            "Define a Content-Security-Policy that allows only required "
+            "sources and denies inline scripts by default.",
+            "Add X-Content-Type-Options: nosniff, X-Frame-Options: DENY or "
+            "SAMEORIGIN, and Referrer-Policy: strict-origin-when-cross-"
+            "origin on all responses.",
+        ],
+        "mitigation": [
+            "Add the missing headers on the web server or reverse proxy until "
+            "the application-level policy is ready.",
+        ],
+    },
+    "http-cookie-insecure": {
+        "title": "Cookie missing security attributes",
+        "display": "Cookie",
+        "impact": (
+            "Cookies without Secure, HttpOnly, or SameSite can be sent over "
+            "plain HTTP, read by injected scripts, or attached to cross-site "
+            "requests."),
+        "condition": (
+            "Cookies are set with Secure, HttpOnly, and an appropriate "
+            "SameSite value; cookie values were not used for login."),
+        "permanent": [
+            "Set Secure, HttpOnly, and SameSite=Lax or SameSite=Strict on "
+            "session and authentication cookies.",
+            "Prefix sensitive cookies with __Host- or __Secure- where the "
+            "application supports it.",
+        ],
+        "mitigation": [
+            "Add the missing attributes in the application cookie settings "
+            "and redeploy.",
+        ],
+    },
+    "http-version-disclosure": {
+        "title": "HTTP version disclosed",
+        "display": "HTTP version fingerprint",
+        "impact": (
+            "Disclosed server or framework versions help an attacker choose "
+            "known exploits for that exact version. Hiding the version does "
+            "not fix missing patches."),
+        "condition": (
+            "Responses do not disclose exact product versions; patch level "
+            "is tracked separately; not tested."),
+        "permanent": [
+            "Remove or generalise version details from Server, "
+            "X-Powered-By, and generator headers and meta tags.",
+            "Keep the disclosed product patched even after hiding the "
+            "version.",
+        ],
+        "mitigation": [
+            "Configure the web server or framework to suppress version "
+            "banners while patching is planned.",
         ],
     },
 }
@@ -1384,6 +1481,311 @@ def _tls_issue_findings(host: HostResult, port: PortResult,
     return findings
 
 
+def _http_audit(service: ServiceInfo) -> Dict[str, Any]:
+    details = service.details if isinstance(service.details, dict) else {}
+    audit = details.get("http") if isinstance(details.get("http"), dict) \
+        else {}
+    return audit
+
+
+def _http_facts(service: ServiceInfo) -> List[str]:
+    audit = _http_audit(service)
+    facts: List[str] = []
+    if not audit:
+        return facts
+    scheme = _one_line(audit.get("scheme")).lower() or "http"
+    status = audit.get("status")
+    title = _one_line(audit.get("title"))
+    head = f"{scheme.upper()} {status}" if status else scheme.upper()
+    if title:
+        head += f" (page title: {title})"
+    facts.append(head)
+    if scheme == "http":
+        if audit.get("https_redirect"):
+            facts.append(
+                "Redirects to HTTPS: "
+                + _one_line(audit.get("redirect_location")))
+        elif audit.get("redirect_location"):
+            facts.append(
+                "Redirect location: "
+                + _one_line(audit.get("redirect_location"))
+                + " (not HTTPS)")
+        else:
+            facts.append("No redirect to HTTPS observed")
+    security = (audit.get("security_headers")
+                if isinstance(audit.get("security_headers"), dict) else {})
+    missing = [str(item) for item in (security.get("missing") or []) if item]
+    present = [str(item) for item in (security.get("present") or []) if item]
+    if missing:
+        facts.append("Missing security headers: " + ", ".join(missing))
+    if present:
+        facts.append("Present security headers: " + ", ".join(present))
+    cookie_text = cookie_summary(audit.get("cookies"))
+    if cookie_text:
+        facts.append("Cookies: " + cookie_text)
+    fp_text = fingerprint_summary(audit.get("fingerprints"))
+    if fp_text:
+        facts.append("Version fingerprint: " + fp_text)
+    return facts
+
+
+def _http_conditions(issue: Dict[str, Any], service: ServiceInfo,
+                     rule: Dict[str, Any],
+                     endpoint_text: str) -> List[Dict[str, str]]:
+    label = service.label or rule["display"]
+    detail = _clip(issue.get("detail"), 300).rstrip(".")
+    return [
+        {
+            "status": "observed",
+            "text": (f"{label} answered an HTTP request on {endpoint_text} "
+                     "from the scan point."),
+        },
+        {
+            "status": "observed",
+            "text": f"HTTP check reported: {detail or rule['title']}.",
+        },
+        {
+            "status": "unknown",
+            "text": ("Clients receive the same HTTP response and browser "
+                     "security behaviour applies as observed; not tested in "
+                     "a browser."),
+        },
+        {
+            "status": "unknown",
+            "text": rule["condition"],
+        },
+        {
+            "status": "not_applicable",
+            "text": ("A CVE match is not required for this HTTP "
+                     "configuration finding; patch-level matching is tracked "
+                     "separately."),
+        },
+    ]
+
+
+def _http_entry_point(host, port, service: ServiceInfo,
+                      rule: Dict[str, Any], issue: Dict[str, Any]
+                      ) -> Dict[str, Any]:
+    target = _target_url(host, port, service)
+    label = f"{rule['display']} on port {port.port}"
+    detail = _clip(issue.get("detail"), 300)
+    summary = (
+        f"Candidate entry: {label} at {target}. HTTP finding: {detail} "
+        "This is an HTTP response finding without a CVE match, based on "
+        "one passive GET / request; no exploitation was performed.")
+    return {
+        "status": "candidate",
+        "label": label,
+        "target": target,
+        "advisory_focus": "",
+        "summary": summary,
+        "note": (
+            "Inferred from the passive HTTP response headers, cookies, and "
+            "page body. Not confirmed by login or exploitation."),
+    }
+
+
+def _http_impact(issue: Dict[str, Any], service: ServiceInfo,
+                 rule: Dict[str, Any]) -> Dict[str, Any]:
+    basis = [f"HTTP rule: {rule['display']}"]
+    detail = _clip(issue.get("detail"), 300)
+    if detail:
+        basis.append("Observed: " + detail)
+    facts = _http_facts(service)
+    if facts:
+        basis.append("HTTP evidence: " + "; ".join(facts))
+    return {
+        "summary": _clip(rule["impact"], 600),
+        "cvss_score": None,
+        "cvss_severity": "",
+        "cvss_vector": "",
+        "cvss_version": "",
+        "cwes": [],
+        "kev": None,
+        "epss": None,
+        "basis": basis,
+        "note": (
+            "HTTP impact is based on the passive GET / response observed, "
+            "not on proof of exploitation. No login or configuration change "
+            "was attempted."),
+    }
+
+
+def _http_safe_evidence(service: ServiceInfo, issue: Dict[str, Any],
+                        rule: Dict[str, Any], endpoint_text: str,
+                        observed_text: str) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    lines = [_one_line(line) for line in str(service.evidence or "").splitlines()
+             if _one_line(line)]
+    if lines:
+        items.append({
+            "kind": "banner",
+            "label": "Passive service evidence",
+            "value": _clip(" | ".join(lines[:4]), 500),
+            "source": "external probe",
+        })
+    tls = service.tls if isinstance(service.tls, dict) else {}
+    tls_bits = [f"{key}={tls.get(key)}" for key in ("version", "cipher", "alpn")
+                if tls.get(key)]
+    if tls_bits:
+        items.append({
+            "kind": "tls",
+            "label": "TLS observation",
+            "value": "; ".join(tls_bits),
+            "source": "TLS handshake",
+        })
+    audit = _http_audit(service)
+    if audit:
+        bits = [f"{str(audit.get('scheme') or 'http').upper()} "
+                f"{audit.get('status') or '-'}"]
+        if audit.get("title"):
+            bits.append(f"title={audit.get('title')}")
+        if audit.get("redirect_location"):
+            bits.append(f"redirect={audit.get('redirect_location')}")
+        items.append({
+            "kind": "http",
+            "label": "HTTP response",
+            "value": _clip("; ".join(bits), 500),
+            "source": "HTTP GET /",
+        })
+        cookie_text = cookie_summary(audit.get("cookies"))
+        if cookie_text:
+            items.append({
+                "kind": "http_cookies",
+                "label": "Cookie attributes",
+                "value": _clip(cookie_text, 500),
+                "source": "HTTP GET /",
+            })
+        fp_text = fingerprint_summary(audit.get("fingerprints"))
+        if fp_text:
+            items.append({
+                "kind": "http_fingerprint",
+                "label": "Version fingerprint",
+                "value": _clip(fp_text, 500),
+                "source": "HTTP GET /",
+            })
+        checks = audit.get("checks")
+        if isinstance(checks, list) and checks:
+            items.append({
+                "kind": "http_checks",
+                "label": "HTTP checks",
+                "value": _clip("; ".join(
+                    http_check_summary(check) for check in checks
+                    if check), 500),
+                "source": "HTTP GET /",
+            })
+    detail = _clip(issue.get("detail"), 500)
+    items.append({
+        "kind": "http_check",
+        "label": "HTTP finding",
+        "value": _clip(
+            f"{issue.get('title') or rule['title']}: "
+            f"{detail or 'HTTP check reported an issue'}", 500),
+        "source": "HTTP GET /",
+    })
+    items.append({
+        "kind": "exposure",
+        "label": "Reachable from the scan point",
+        "value": f"{endpoint_text} open at {observed_text or 'scan time'}",
+        "source": "host scan",
+    })
+    items.append({
+        "kind": "rule",
+        "label": "HTTP rule",
+        "value": _clip(rule["condition"], 400),
+        "source": "XHackGuard",
+    })
+    items.append({
+        "kind": "safety",
+        "label": "Not performed",
+        "value": EXPOSURE_SAFE_EVIDENCE_NOTE,
+        "source": "XHackGuard",
+    })
+    return items
+
+
+def _http_remediation(service: ServiceInfo, issue: Dict[str, Any],
+                      rule: Dict[str, Any]) -> Dict[str, Any]:
+    permanent = list(rule.get("permanent") or [])
+    mitigation = list(rule.get("mitigation") or [])
+    if not mitigation:
+        mitigation.append(
+            "Restrict access to the service until the HTTP configuration is "
+            "fixed.")
+    verify = [
+        "Re-scan the host and confirm this HTTP check passes for the "
+        "service.",
+        "Confirm the web server or application sends the required header or "
+        "cookie attribute on every response.",
+        "Confirm plain HTTP redirects to HTTPS and no version banner is "
+        "exposed where that is required.",
+    ]
+    return {
+        "permanent": permanent,
+        "mitigation": mitigation,
+        "verify": verify,
+        "sources": [],
+        "kev_required_action": "",
+        "note": ("No CVE is matched. This card is based on the observed HTTP "
+                 "response; fixed version numbers do not apply."),
+    }
+
+
+def _build_http_finding(host: HostResult, port: PortResult,
+                        service: ServiceInfo, issue: Dict[str, Any],
+                        rule_key: str, rule: Dict[str, Any],
+                        observed_text: str) -> Dict[str, Any]:
+    ip = str(host.ip or port.ip or "")
+    endpoint_text = f"{_endpoint(ip, port.port)}/{port.protocol}"
+    confidence = _one_line(issue.get("confidence")).lower()
+    if confidence not in _CONFIDENCE_RANK:
+        confidence = _exposure_confidence(service)
+    reasons = [
+        f"HTTP rule for {rule['display']} (no CVE match is required).",
+    ]
+    detail = _clip(issue.get("detail"), 220)
+    if detail:
+        reasons.append(detail)
+    if service.reason:
+        reasons.append(_clip(service.reason, 200))
+    return {
+        "kind": "exposure",
+        "title": rule["title"],
+        "rule": rule_key,
+        "confidence": confidence,
+        "confidence_reasons": list(reasons),
+        "entry_point": _http_entry_point(host, port, service, rule, issue),
+        "conditions": _http_conditions(
+            issue, service, rule, endpoint_text),
+        "impact": _http_impact(issue, service, rule),
+        "safe_evidence": _http_safe_evidence(
+            service, issue, rule, endpoint_text, observed_text),
+        "remediation": _http_remediation(service, issue, rule),
+    }
+
+
+def _http_issue_findings(host: HostResult, port: PortResult,
+                         service: ServiceInfo, observed_text: str
+                         ) -> List[Dict[str, Any]]:
+    audit = _http_audit(service)
+    issues = audit.get("issues")
+    if not isinstance(issues, list):
+        return []
+    findings: List[Dict[str, Any]] = []
+    seen = set()
+    for issue in issues:
+        if not isinstance(issue, dict):
+            continue
+        rule_key = _one_line(issue.get("rule")).lower()
+        rule = _HTTP_RULES.get(rule_key)
+        if rule is None or rule_key in seen:
+            continue
+        seen.add(rule_key)
+        findings.append(_build_http_finding(
+            host, port, service, issue, rule_key, rule, observed_text))
+    return findings
+
+
 def _build_exposure_finding(host: HostResult, port: PortResult,
                             service: ServiceInfo, rule_key: str,
                             rule: Dict[str, Any], observed_text: str,
@@ -1483,6 +1885,7 @@ def _build_card(host: HostResult, port: PortResult, service: ServiceInfo,
     lines = [_one_line(line) for line in str(service.evidence or "").splitlines()
              if _one_line(line)]
     tls = dict(service.tls) if isinstance(service.tls, dict) else {}
+    http_audit = _http_audit(service)
     visible = {
         "summary": (
             f"{service.label} was reachable at {endpoint_text} from the scan "
@@ -1499,6 +1902,8 @@ def _build_card(host: HostResult, port: PortResult, service: ServiceInfo,
         "tls": tls,
         "observed_at": observed_text,
     }
+    if http_audit:
+        visible["http"] = dict(http_audit)
     confidence = (findings[0]["confidence"] if findings
                   else service.confidence)
     return {
@@ -1543,6 +1948,10 @@ def build_entry_paths(hosts: Optional[List[HostResult]], *,
                 host, port, service, observed_text)
             if tls_findings:
                 findings.extend(tls_findings)
+            http_findings = _http_issue_findings(
+                host, port, service, observed_text)
+            if http_findings:
+                findings.extend(http_findings)
             if not findings:
                 rule_key, rule = _exposure_rule(service, port.port)
                 if rule is not None:

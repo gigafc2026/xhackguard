@@ -77,9 +77,16 @@ def main() -> int:
                 ("host json path entry", app.hostscan_tab.entry_json),
                 ("host md path entry", app.hostscan_tab.entry_md),
                 ("host sarif path entry", app.hostscan_tab.entry_sarif),
+                ("host html path entry", app.hostscan_tab.entry_html),
+                ("host csv path entry", app.hostscan_tab.entry_csv),
+                ("host open html button", app.hostscan_tab.btn_open_html),
+                ("host open csv button", app.hostscan_tab.btn_open_csv),
+                ("host baseline entry", app.hostscan_tab.entry_baseline),
+                ("host exceptions entry", app.hostscan_tab.entry_exceptions),
                 ("host fail-on selector", app.hostscan_tab.cmb_fail_on),
                 ("host port tree", app.hostscan_tab.port_tree),
                 ("jalur masuk tree", app.hostscan_tab.entry_tree),
+                ("accepted tree", app.hostscan_tab.accepted_tree),
                 ("host log text", app.hostscan_tab.log_text),
         ):
             if not widget.winfo_exists():

@@ -35,6 +35,11 @@ from .service import (
     format_endpoint,
     parse_scan_options,
 )
+from .httpcheck import (
+    check_summary as http_check_summary,
+    cookie_summary as http_cookie_summary,
+    fingerprint_summary as http_fingerprint_summary,
+)
 from .tlscheck import certificate_summary, check_summary
 
 # HostScanner is re-exported here so tests can patch
@@ -44,8 +49,10 @@ HOSTSCAN_FLAGS = (
     "hostscan_scope", "hostscan_ports", "hostscan_rate", "hostscan_jitter",
     "hostscan_timeout", "hostscan_workers", "hostscan_max_hosts",
     "hostscan_out", "hostscan_json", "hostscan_md", "hostscan_sarif",
-    "hostscan_fail_on", "hostscan_diff", "hostscan_cve",
-    "hostscan_cve_offline", "hostscan_cve_cache", "hostscan_cve_max_age",
+    "hostscan_html", "hostscan_csv",
+    "hostscan_fail_on", "hostscan_baseline", "hostscan_exceptions",
+    "hostscan_diff", "hostscan_cve", "hostscan_cve_offline",
+    "hostscan_cve_cache", "hostscan_cve_max_age",
 )
 
 # Shared constants live in hostscan.service; the names above are re-exported
@@ -89,10 +96,22 @@ def add_arguments(parser) -> None:
                        help="write the host scan or diff Markdown report")
     group.add_argument("--hostscan-sarif", metavar="FILE",
                        help="write the host scan SARIF 2.1.0 report")
+    group.add_argument("--hostscan-html", metavar="FILE",
+                       help="write the standalone host scan HTML report")
+    group.add_argument("--hostscan-csv", metavar="FILE",
+                       help="write the host scan CSV inventory")
     group.add_argument("--hostscan-fail-on", metavar="LEVEL",
                        help="exit 1 when a host scan finding meets the level: "
                             "kev, critical, high, medium, low or any "
                             "(CVSS for critical..low; any = CVE or exposure)")
+    group.add_argument("--hostscan-baseline", metavar="FILE",
+                       help="old host-report.json; accept its Jalur Masuk "
+                            "findings (excluded from Jalur Masuk and fail-on)")
+    group.add_argument("--hostscan-exceptions", metavar="FILE",
+                       help="exception file (JSON exceptions list or text "
+                            "lines: HOST PORT RULE [REASON]); accepted "
+                            "findings are excluded from Jalur Masuk and "
+                            "fail-on")
     group.add_argument("--hostscan-diff", nargs=2, metavar=("OLD", "NEW"),
                        help="compare two host-report.json files (OLD -> NEW) "
                             "without scanning; show new, removed and changed "
@@ -175,15 +194,18 @@ def _print_cve_summary(results, summary) -> None:
                     print(f"      {first_line}")
 
 
-def _print_entry_summary(paths, summary) -> None:
+def _print_entry_summary(paths, summary, accepted_count: int = 0) -> None:
     totals = summary.get("totals") or {}
     by_conf = totals.get("by_confidence") or {}
     by_kind = summary.get("by_kind") or {}
-    print(f"\nJalur Masuk: paths={totals.get('paths', len(paths))}  "
-          f"findings={totals.get('findings', 0)}  "
-          f"high={by_conf.get('high', 0)} medium={by_conf.get('medium', 0)} "
-          f"low={by_conf.get('low', 0)}  KEV={totals.get('kev', 0)}  "
-          f"exposure={by_kind.get('exposure', 0)}")
+    line = (f"\nJalur Masuk: paths={totals.get('paths', len(paths))}  "
+            f"findings={totals.get('findings', 0)}  "
+            f"high={by_conf.get('high', 0)} medium={by_conf.get('medium', 0)} "
+            f"low={by_conf.get('low', 0)}  KEV={totals.get('kev', 0)}  "
+            f"exposure={by_kind.get('exposure', 0)}")
+    if accepted_count:
+        line += f"  accepted={accepted_count}"
+    print(line)
     if not paths:
         print("  no CVE or exposure findings; no entry path cards")
         return
@@ -195,6 +217,39 @@ def _print_entry_summary(paths, summary) -> None:
               f"({path.get('ip')}) {path.get('port')}/tcp "
               f"{path.get('service')}  [confidence: {path.get('confidence')}]  "
               f"findings={len(findings)}  top={top_label}")
+
+
+def _print_baseline(baseline) -> None:
+    if not isinstance(baseline, dict):
+        return
+    print(f"\nBaseline: entries={baseline.get('entries', 0)}  "
+          f"accepted={baseline.get('accepted_count', 0)}  "
+          f"unmatched={baseline.get('unmatched_count', 0)}")
+    for source in baseline.get("sources") or []:
+        if not isinstance(source, dict):
+            continue
+        print(f"  source {source.get('type') or '-'}: "
+              f"{source.get('path') or '-'} "
+              f"({source.get('entries', 0)} entr"
+              f"{'y' if source.get('entries') == 1 else 'ies'})")
+    for item in baseline.get("accepted") or []:
+        if not isinstance(item, dict):
+            continue
+        label = (item.get("title") or item.get("cve_id")
+                 or item.get("rule") or "finding")
+        source = str(item.get("source") or "-")
+        if item.get("source_file"):
+            source += f": {item.get('source_file')}"
+        print(f"  accepted  {item.get('endpoint') or '-'}  {label}  "
+              f"[confidence: {item.get('confidence') or '-'}]  "
+              f"{source}  reason: {item.get('reason') or '-'}")
+    for item in baseline.get("unmatched") or []:
+        if not isinstance(item, dict):
+            continue
+        print(f"  unmatched {item.get('rule') or '-'} "
+              f"host={item.get('host') or '*'} "
+              f"port={item.get('port') or '*'} "
+              f"({item.get('source') or '-'})")
 
 
 def _print_diff(diff_data) -> None:
@@ -252,6 +307,12 @@ def _cmd_hostscan_diff(args, paths) -> int:
         print("hostscan error: --hostscan-diff cannot be combined with "
               "--hostscan", file=sys.stderr)
         return 2
+    for flag in ("hostscan_html", "hostscan_csv"):
+        if getattr(args, flag, None):
+            print(
+                f"diff error: --{flag.replace('_', '-')} is only for "
+                "--hostscan", file=sys.stderr)
+            return 2
     old_path, new_path = paths
     try:
         outcome = execute_diff(
@@ -307,7 +368,13 @@ def cmd_hostscan(args) -> int:
             json_path=getattr(args, "hostscan_json", None) or "",
             md_path=getattr(args, "hostscan_md", None) or "",
             sarif_path=getattr(args, "hostscan_sarif", None) or "",
+            html_path=getattr(args, "hostscan_html", None) or "",
+            csv_path=getattr(args, "hostscan_csv", None) or "",
             fail_on=getattr(args, "hostscan_fail_on", None) or "",
+            baseline_report=(getattr(args, "hostscan_baseline", None)
+                             or ""),
+            exceptions_file=(getattr(args, "hostscan_exceptions", None)
+                             or ""),
             cve_enabled=cve_requested,
             cve_offline=bool(getattr(args, "hostscan_cve_offline", False)),
             cve_cache=getattr(args, "hostscan_cve_cache", None),
@@ -412,13 +479,48 @@ def cmd_hostscan(args) -> int:
                         if isinstance(check, dict):
                             print("         TLS check "
                                   + check_summary(check))
+                details = (service.details
+                           if isinstance(service.details, dict) else {})
+                http_audit = details.get("http")
+                if isinstance(http_audit, dict) and http_audit:
+                    scheme = str(http_audit.get("scheme") or "http").upper()
+                    head = (f"{scheme} {http_audit.get('status')}"
+                            if http_audit.get("status") else scheme)
+                    if http_audit.get("title"):
+                        head += f"; title: {http_audit.get('title')}"
+                    if scheme == "HTTP":
+                        location = http_audit.get("redirect_location") or ""
+                        if http_audit.get("https_redirect"):
+                            head += f"; redirect to HTTPS: {location}"
+                        elif location:
+                            head += f"; redirect: {location} (not HTTPS)"
+                        else:
+                            head += "; no HTTPS redirect"
+                    print("         HTTP: " + head[:300])
+                    fingerprints = http_fingerprint_summary(
+                        http_audit.get("fingerprints"))
+                    if fingerprints:
+                        print("         Version fingerprint: "
+                              + fingerprints[:300])
+                    cookies = http_cookie_summary(http_audit.get("cookies"))
+                    if cookies:
+                        print("         Cookies: " + cookies[:300])
+                    for check in http_audit.get("checks") or []:
+                        if isinstance(check, dict):
+                            print("         HTTP check "
+                                  + http_check_summary(check))
         for error in host.errors:
             print(f"  error: {error}")
 
     if cve_summary is not None:
         _print_cve_summary(results, cve_summary)
+    baseline = outcome.payload.get("baseline")
+    accepted_count = (int(baseline.get("accepted_count") or 0)
+                      if isinstance(baseline, dict) else 0)
     if entry_summary is not None:
-        _print_entry_summary(entry_paths or [], entry_summary)
+        _print_entry_summary(entry_paths or [], entry_summary,
+                             accepted_count)
+    _print_baseline(baseline)
 
     if outcome.json_path is not None:
         print(f"JSON      -> {outcome.json_path}")
@@ -426,12 +528,18 @@ def cmd_hostscan(args) -> int:
         print(f"MD        -> {outcome.md_path}")
     if outcome.sarif_path is not None:
         print(f"SARIF     -> {outcome.sarif_path}")
+    if outcome.html_path is not None:
+        print(f"HTML      -> {outcome.html_path}")
+    if outcome.csv_path is not None:
+        print(f"CSV       -> {outcome.csv_path}")
     if outcome.fail_on:
         if outcome.threshold_exceeded:
             print(f"FAIL      : fail-on={outcome.fail_on} matched "
                   f"{outcome.threshold_hits} finding(s)")
         else:
+            suffix = (f" ({accepted_count} accepted excluded)"
+                      if accepted_count else "")
             print(f"PASS      : fail-on={outcome.fail_on}; no finding at or "
-                  "above threshold")
+                  f"above threshold{suffix}")
     print(f"Artifacts -> {outcome.out_dir}")
     return 1 if outcome.threshold_exceeded else 0

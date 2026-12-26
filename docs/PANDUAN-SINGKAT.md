@@ -33,7 +33,7 @@ standar (`tkinter` sudah termasuk di Python untuk Windows).
 | **Scan** | Isi path target, filter file, pilih level keparahan minimum, centang modul yang mau dijalankan |
 | **Findings** | Daftar temuan. Bisa diurutkan dan difilter. Double-click untuk detail lengkap |
 | **PoC** | Verifikasi aktif ke URL yang Anda miliki, lengkap dengan request dan artefak |
-| **Host Scan** | Scan host eksternal (read-only): port TCP, banner protokol, CVE opsional, dan kartu Jalur Masuk (CVE dan paparan) |
+| **Host Scan** | Scan host eksternal (read-only): port TCP, banner protokol, cek pasif HTTP/HTTPS `GET /` (judul halaman, redirect ke HTTPS, header keamanan, atribut cookie, fingerprint versi), cek sertifikat TLS lewat HTTPS, WinRM TLS, STARTTLS SMTP/POP3/IMAP, dan PostgreSQL SSLRequest, CVE opsional, dan kartu Jalur Masuk (CVE dan paparan) |
 | **Host Diff** | Banding dua file `host-report.json` tanpa scan jaringan; bisa menyimpan `host-diff.json` dan `host-diff.md` |
 | **Modules** | Daftar semua plugin yang terpasang beserta versi dan statusnya |
 | **Log** | Catatan proses scan: jumlah file, waktu per modul, error |
@@ -47,11 +47,13 @@ standar (`tkinter` sudah termasuk di Python untuk Windows).
 4. Atur **Output folder** bila perlu. Kosong berarti `host_out/`.
 5. Centang **Match CVEs** untuk kartu CVE. **Offline cache only** memakai cache lokal tanpa unduhan. Kartu paparan (mis. RDP, SMB, FTP, Telnet, VNC) tetap dibuat tanpa CVE.
 6. Klik **Run Host Scan**. Tombol **Stop** menghentikan scan dan menyimpan hasil sebagian.
-7. Lihat hasil di sub-tab **Open Ports** dan **Jalur Masuk**. Pilih baris untuk detail.
+7. Lihat hasil di sub-tab **Open Ports**, **Jalur Masuk**, dan **Accepted**. Pilih baris untuk detail.
 8. Klik **Open output folder** atau **Open Markdown** untuk membuka `host-report.json` dan `host-report.md`.
+   Isi **Baseline report (optional)** dengan `host-report.json` lama atau **Exceptions file (optional)** (JSON `{"exceptions": [...]}` atau teks `HOST PORT RULE [REASON]`) untuk menandai temuan diterima. Temuan itu masuk sub-tab **Accepted**, dikeluarkan dari **Jalur Masuk**, dan tidak dihitung `fail-on`. Di CLI pakai `--hostscan-baseline FILE` dan `--hostscan-exceptions FILE`.
+   Setiap scan juga menulis `host-report.html` (laporan mandiri, tanpa aset eksternal) dan `host-inventory.csv` (inventaris port terbuka) di folder output. Isi **HTML report (optional)** dan **CSV inventory (optional)** untuk menyalin ke path lain, lalu pakai tombol **Open HTML** dan **Open CSV**. Di CLI pakai `--hostscan-html FILE` dan `--hostscan-csv FILE`.
 9. Untuk membandingkan, buka tab **Host Diff**, pilih laporan lama dan baru, isi folder output bila ingin menyimpan file diff, lalu klik **Compare Reports**.
 
-Scan host hanya boleh dijalankan ke host yang Anda miliki atau kelola. Tidak ada exploit, login, brute force, atau perubahan target.
+Scan host hanya boleh dijalankan ke host yang Anda miliki atau kelola. Tidak ada exploit, login, brute force, atau perubahan target. Cek HTTP/HTTPS hanya mengirim satu permintaan `GET /` dan menampilkan temuan header, cookie, redirect, dan versi di laporan serta kartu Jalur Masuk.
 
 Daftar cek manual singkat untuk kedua tab ada di `docs/CHECKLIST-HOSTSCAN-GUI.md`.
 

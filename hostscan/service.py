@@ -15,6 +15,11 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from . import report as report_writer
+from .baseline import (
+    BaselineError,
+    apply_exclusions,
+    load_baseline_sources,
+)
 from .diff import (
     diff_reports,
     load_report,
@@ -63,9 +68,13 @@ NOTES = (
     "this machine.",
     "No exploitation, authentication, brute force or state changes are "
     "performed.",
-    "TLS certificates are inspected from the handshake (expiry, self-signed, "
+    "TLS certificates are inspected from the handshake (HTTPS, WinRM TLS, "
+    "SMTP/POP3/IMAP STARTTLS, and PostgreSQL SSLRequest: expiry, self-signed, "
     "hostname match, weak protocol support); no trust chain verification or "
     "target change is performed.",
+    "HTTP/HTTPS probes send one passive GET / request for the page title, "
+    "redirect to HTTPS, security headers, cookie attributes, and version "
+    "fingerprints; no login, form submit, or target change is performed.",
     "Service and version labels carry confidence levels; low means a "
     "standard-port hint only.",
 )
@@ -109,7 +118,11 @@ class ScanOptions:
     json_path: str = ""
     md_path: str = ""
     sarif_path: str = ""
+    html_path: str = ""
+    csv_path: str = ""
     fail_on: str = ""
+    baseline_report: str = ""
+    exceptions_file: str = ""
     cve_enabled: bool = False
     cve_offline: bool = False
     cve_cache: str = DEFAULT_CVE_CACHE
@@ -129,6 +142,8 @@ class ScanOutcome:
     json_path: Optional[Path] = None
     md_path: Optional[Path] = None
     sarif_path: Optional[Path] = None
+    html_path: Optional[Path] = None
+    csv_path: Optional[Path] = None
     fail_on: str = ""
     threshold_exceeded: bool = False
     threshold_hits: int = 0
@@ -180,7 +195,11 @@ def parse_scan_options(
     json_path: Any = "",
     md_path: Any = "",
     sarif_path: Any = "",
+    html_path: Any = "",
+    csv_path: Any = "",
     fail_on: Any = "",
+    baseline_report: Any = "",
+    exceptions_file: Any = "",
     cve_enabled: bool = False,
     cve_offline: bool = False,
     cve_cache: Any = "",
@@ -239,7 +258,11 @@ def parse_scan_options(
         json_path=str(json_path or "").strip(),
         md_path=str(md_path or "").strip(),
         sarif_path=str(sarif_path or "").strip(),
+        html_path=str(html_path or "").strip(),
+        csv_path=str(csv_path or "").strip(),
         fail_on=fail_on_value,
+        baseline_report=str(baseline_report or "").strip(),
+        exceptions_file=str(exceptions_file or "").strip(),
         cve_enabled=bool(cve_enabled or offline),
         cve_offline=offline,
         cve_cache=str(cve_cache or "").strip() or DEFAULT_CVE_CACHE,
@@ -288,7 +311,8 @@ def execute_scan(
     on_event: Optional[EventCallback] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> ScanOutcome:
-    """Run one external host scan and write host-report.json/.md.
+    """Run one external host scan and write host-report.json/.md/.html
+    and host-inventory.csv.
 
     Emits presentation-neutral events:
     ``target``, ``scope``, ``ports``, ``cve_setup``, ``open``, ``cancelled``.
@@ -321,6 +345,21 @@ def execute_scan(
     except (HostScopeError, ScopeViolation) as exc:
         raise ScanInputError(
             f"Scope: {exc}", field="scope", detail=str(exc)) from None
+
+    baseline_path = (resolve_against(base_dir, options.baseline_report)
+                     if options.baseline_report else None)
+    exceptions_path = (resolve_against(base_dir, options.exceptions_file)
+                       if options.exceptions_file else None)
+    baseline_entries = []
+    baseline_sources = []
+    if baseline_path is not None or exceptions_path is not None:
+        try:
+            baseline_entries, baseline_sources = load_baseline_sources(
+                str(baseline_path) if baseline_path is not None else "",
+                str(exceptions_path) if exceptions_path is not None else "")
+        except BaselineError as exc:
+            raise ScanInputError(
+                str(exc), field=exc.field, detail=str(exc)) from None
 
     cve_engine = None
     if options.cve_enabled:
@@ -389,6 +428,15 @@ def execute_scan(
         notes.append(CVE_NOTE)
 
     entry_paths = build_entry_paths(results, observed_at=finished)
+    baseline_info = None
+    if baseline_path is not None or exceptions_path is not None:
+        entry_paths, baseline_info = apply_exclusions(
+            entry_paths, baseline_entries, baseline_sources)
+        if baseline_info is not None:
+            notes.append(
+                "Baseline/exclusions: "
+                f"{baseline_info.get('accepted_count', 0)} finding(s) "
+                "accepted; they are excluded from Jalur Masuk and fail-on.")
     entry_summary = summarize_entry_paths(entry_paths)
 
     report = HostScanReport(
@@ -410,6 +458,7 @@ def execute_scan(
         cve_summary=cve_summary,
         entry_paths=entry_paths,
         entry_summary=entry_summary,
+        baseline=baseline_info,
     )
     folder = resolve_out_dir(options.out_dir, base_dir, target, now=finished)
     custom_json = (resolve_against(base_dir, options.json_path)
@@ -418,11 +467,17 @@ def execute_scan(
                  if options.md_path else None)
     custom_sarif = (resolve_against(base_dir, options.sarif_path)
                     if options.sarif_path else None)
+    custom_html = (resolve_against(base_dir, options.html_path)
+                   if options.html_path else None)
+    custom_csv = (resolve_against(base_dir, options.csv_path)
+                  if options.csv_path else None)
     write_target = folder
     try:
         folder.mkdir(parents=True, exist_ok=True)
         report_writer.write_json(report, folder / "host-report.json")
         report_writer.write_markdown(report, folder / "host-report.md")
+        report_writer.write_html(report, folder / "host-report.html")
+        report_writer.write_csv(report, folder / "host-inventory.csv")
         if custom_json is not None:
             write_target = custom_json
             report_writer.write_json(report, custom_json)
@@ -432,6 +487,12 @@ def execute_scan(
         if custom_sarif is not None:
             write_target = custom_sarif
             report_writer.write_sarif(report, custom_sarif)
+        if custom_html is not None:
+            write_target = custom_html
+            report_writer.write_html(report, custom_html)
+        if custom_csv is not None:
+            write_target = custom_csv
+            report_writer.write_csv(report, custom_csv)
     except OSError as exc:
         raise ScanInputError(
             f"Cannot write reports to {write_target}: {exc}", field="output",
@@ -450,6 +511,8 @@ def execute_scan(
         json_path=custom_json,
         md_path=custom_md,
         sarif_path=custom_sarif,
+        html_path=custom_html,
+        csv_path=custom_csv,
         fail_on=options.fail_on,
         threshold_exceeded=bool(threshold.get("exceeded")),
         threshold_hits=int(threshold.get("hits") or 0),

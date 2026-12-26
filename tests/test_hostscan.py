@@ -835,10 +835,12 @@ class HostScanCliTests(unittest.TestCase):
                 (out / "host-report.json").read_text(encoding="utf-8"))
             md = (out / "host-report.md").read_text(encoding="utf-8")
             printed = stdout.getvalue()
-        self.assertIn("FAIL      : fail-on=any matched 1 finding(s)", printed)
-        self.assertIn("top=Self-signed TLS certificate", printed)
+        self.assertIn("FAIL      : fail-on=any matched 3 finding(s)", printed)
+        self.assertIn("top=HTTP version disclosed", printed)
         self.assertIn("TLS certificate: subject=CN=localhost", printed)
         self.assertIn("TLS check self-signed: issue", printed)
+        self.assertIn("HTTP check header-hsts: issue", printed)
+        self.assertIn("Version fingerprint: Server: nginx 1.24.0", printed)
         service = data["hosts"][0]["ports"][0]["service"]
         self.assertEqual(service["name"], "https")
         tls = service["tls"]
@@ -848,15 +850,31 @@ class HostScanCliTests(unittest.TestCase):
         self.assertEqual(tls["weak_protocols"], [])
         self.assertEqual({item["rule"] for item in tls["issues"]},
                          {"tls-self-signed"})
+        http_audit = service["details"]["http"]
+        self.assertEqual(http_audit["scheme"], "https")
+        self.assertEqual({item["rule"] for item in http_audit["issues"]},
+                         {"http-missing-security-headers",
+                          "http-version-disclosure"})
         card = data["entry_paths"][0]
-        self.assertEqual(card["findings"][0]["rule"], "tls-self-signed")
+        self.assertEqual(
+            {finding["rule"] for finding in card["findings"]},
+            {"tls-self-signed", "http-missing-security-headers",
+             "http-version-disclosure"})
+        self.assertEqual(card["findings"][0]["rule"],
+                         "http-version-disclosure")
         self.assertEqual(card["findings"][0]["kind"], "exposure")
         self.assertEqual(data["entry_summary"]["by_kind"],
-                         {"cve": 0, "exposure": 1})
+                         {"cve": 0, "exposure": 3})
         self.assertIn("TLS certificate:", md)
         self.assertIn("TLS check self-signed: **issue**", md)
+        self.assertIn("HTTP check header-hsts: **issue**", md)
         self.assertIn(
             "#### Self-signed TLS certificate - finding confidence: high", md)
+        self.assertIn(
+            "#### Missing HTTP security headers - finding confidence: high",
+            md)
+        self.assertIn(
+            "#### HTTP version disclosed - finding confidence: high", md)
 
     def test_hostscan_option_without_target_is_an_error(self):
         stdout = io.StringIO()

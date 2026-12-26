@@ -208,7 +208,7 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(info.details["http_status"], 200)
         self.assertEqual(info.details["server_header"], "Apache/2.4.57 (Ubuntu)")
         self.assertIn("Apache/2.4.57 (Ubuntu)", info.reason)
-        self.assertTrue(requests[0].startswith(b"HEAD / HTTP/1.0\r\n"))
+        self.assertTrue(requests[0].startswith(b"GET / HTTP/1.0\r\n"))
         self.assertIn(b"Host: vps.example.com\r\n", requests[0])
         self.assertIn(b"User-Agent: XHackGuard-HostScan/1.0", requests[0])
 
@@ -262,7 +262,7 @@ class TlsTests(unittest.TestCase):
         self.assertEqual(info.details["http_status"], 200)
         self.assertIn("TLS handshake succeeded", info.reason)
         self.assertTrue(info.evidence.startswith("TLS:"))
-        self.assertTrue(requests[0].startswith(b"HEAD / HTTP/1.0\r\n"))
+        self.assertTrue(requests[0].startswith(b"GET / HTTP/1.0\r\n"))
 
     def test_probe_tls_without_http_returns_tls_service(self):
         ctx = tls_context()

@@ -30,11 +30,13 @@ from hostscan.service import (
 )
 from hostscan.gui_backend import (
     HostScanInputError,
+    build_accepted_rows,
     build_entry_rows,
     build_port_rows,
     diff_rows,
     diff_summary_text,
     entry_summary_text,
+    format_accepted_detail,
     format_diff_text,
     format_entry_card,
     format_port_detail,
@@ -91,6 +93,7 @@ class HostScanTab(ttk.Frame):
         self._cancel_event = None
         self._port_rows = {}
         self._entry_rows = {}
+        self._accepted_rows = {}
         self._build()
         self.after(80, self._drain)
 
@@ -114,7 +117,11 @@ class HostScanTab(ttk.Frame):
         self.var_json = tk.StringVar()
         self.var_md = tk.StringVar()
         self.var_sarif = tk.StringVar()
+        self.var_html = tk.StringVar()
+        self.var_csv = tk.StringVar()
         self.var_fail_on = tk.StringVar(value="none")
+        self.var_baseline = tk.StringVar()
+        self.var_exceptions = tk.StringVar()
         self.var_cve = tk.BooleanVar(value=False)
         self.var_cve_offline = tk.BooleanVar(value=False)
         self.var_cve_cache = tk.StringVar(value=DEFAULT_CVE_CACHE)
@@ -195,6 +202,37 @@ class HostScanTab(ttk.Frame):
             text="kev = CISA KEV; critical..low = CVSS; any = CVE or exposure",
             style="Dim.TLabel").pack(side=LEFT)
 
+        # Row 5a: optional standalone HTML report and CSV inventory paths.
+        row = ttk.Frame(self)
+        row.pack(fill=X, pady=(0, 5))
+        ttk.Label(row, text="HTML report (optional)").pack(side=LEFT)
+        self.entry_html = ttk.Entry(row, textvariable=self.var_html, width=30)
+        self.entry_html.pack(side=LEFT, fill=X, expand=True, padx=(4, 4))
+        ttk.Button(row, text="Browse...", command=self._pick_html).pack(
+            side=LEFT, padx=(0, 10))
+        ttk.Label(row, text="CSV inventory (optional)").pack(side=LEFT)
+        self.entry_csv = ttk.Entry(row, textvariable=self.var_csv, width=30)
+        self.entry_csv.pack(side=LEFT, fill=X, expand=True, padx=(4, 4))
+        ttk.Button(row, text="Browse...", command=self._pick_csv).pack(
+            side=LEFT)
+
+        # Row 5b: baseline report and exception file.
+        row = ttk.Frame(self)
+        row.pack(fill=X, pady=(0, 5))
+        ttk.Label(row, text="Baseline report (optional)").pack(side=LEFT)
+        self.entry_baseline = ttk.Entry(row, textvariable=self.var_baseline,
+                                        width=26)
+        self.entry_baseline.pack(side=LEFT, fill=X, expand=True, padx=(4, 4))
+        ttk.Button(row, text="Browse...", command=self._pick_baseline).pack(
+            side=LEFT, padx=(0, 10))
+        ttk.Label(row, text="Exceptions file (optional)").pack(side=LEFT)
+        self.entry_exceptions = ttk.Entry(
+            row, textvariable=self.var_exceptions, width=26)
+        self.entry_exceptions.pack(side=LEFT, fill=X, expand=True,
+                                   padx=(4, 4))
+        ttk.Button(row, text="Browse...",
+                   command=self._pick_exceptions).pack(side=LEFT)
+
         # Row 6: CVE cache settings and hint.
         row = ttk.Frame(self)
         row.pack(fill=X, pady=(0, 4))
@@ -234,6 +272,14 @@ class HostScanTab(ttk.Frame):
                                       command=self.open_markdown,
                                       state="disabled")
         self.btn_open_md.pack(side=LEFT, padx=(0, 6))
+        self.btn_open_html = ttk.Button(actions, text="Open HTML",
+                                        command=self.open_html,
+                                        state="disabled")
+        self.btn_open_html.pack(side=LEFT, padx=(0, 6))
+        self.btn_open_csv = ttk.Button(actions, text="Open CSV",
+                                       command=self.open_csv,
+                                       state="disabled")
+        self.btn_open_csv.pack(side=LEFT, padx=(0, 6))
         self.btn_copy = ttk.Button(actions, text="Copy summary",
                                    command=self.copy_summary,
                                    state="disabled")
@@ -248,6 +294,7 @@ class HostScanTab(ttk.Frame):
         self.result_nb.pack(fill=BOTH, expand=True)
         self._build_ports_pane()
         self._build_entry_pane()
+        self._build_accepted_pane()
         self._build_log_pane()
 
     def _build_ports_pane(self):
@@ -351,6 +398,58 @@ class HostScanTab(ttk.Frame):
         sb.pack(side=RIGHT, fill=Y)
         self.entry_tree.bind(_ev("TreeviewSelect"), self._on_entry_select)
 
+    def _build_accepted_pane(self):
+        pane = ttk.Frame(self.result_nb)
+        self.accepted_pane = pane
+        self.result_nb.add(pane, text="  Accepted  ")
+        ttk.Label(
+            pane,
+            text="Accepted findings from baseline/exceptions are excluded "
+                 "from Jalur Masuk and fail-on.",
+            style="Dim.TLabel").pack(anchor="w", padx=2, pady=(4, 2))
+        detail_wrap = ttk.Frame(pane)
+        detail_wrap.pack(side="bottom", fill=X, pady=(4, 0))
+        self.accepted_detail = tk.Text(
+            detail_wrap, bg=BG_TEXT, fg="#c8d4e0", insertbackground=FG,
+            font=("Consolas", 9), relief="flat", wrap="word", height=8,
+            padx=8, pady=6)
+        sb = ttk.Scrollbar(detail_wrap, orient=VERTICAL,
+                           command=self.accepted_detail.yview)
+        self.accepted_detail.configure(yscrollcommand=sb.set)
+        self.accepted_detail.pack(side=LEFT, fill=BOTH, expand=True)
+        sb.pack(side=RIGHT, fill=Y)
+        self._set_detail(
+            self.accepted_detail,
+            "Accepted findings appear here after a scan with a baseline "
+            "report or exceptions file.")
+        wrap = ttk.Frame(pane)
+        wrap.pack(side="top", fill=BOTH, expand=True, padx=2, pady=2)
+        cols = ("host", "ip", "port", "service", "finding", "confidence",
+                "source", "reason")
+        self.accepted_tree = ttk.Treeview(
+            wrap, columns=cols, show="headings", selectmode="browse",
+            height=6)
+        for col, text, width, stretch in (
+                ("host", "Host", 120, False),
+                ("ip", "IP", 100, False),
+                ("port", "Port", 55, False),
+                ("service", "Service", 150, True),
+                ("finding", "Accepted finding", 200, True),
+                ("confidence", "Conf", 60, False),
+                ("source", "Source", 90, False),
+                ("reason", "Reason", 240, True)):
+            self.accepted_tree.heading(col, text=text)
+            self.accepted_tree.column(col, width=width, anchor="w",
+                                      stretch=stretch)
+        self.accepted_tree.tag_configure("accepted", foreground=FG_DIM)
+        sb = ttk.Scrollbar(wrap, orient=VERTICAL,
+                           command=self.accepted_tree.yview)
+        self.accepted_tree.configure(yscrollcommand=sb.set)
+        self.accepted_tree.pack(side=LEFT, fill=BOTH, expand=True)
+        sb.pack(side=RIGHT, fill=Y)
+        self.accepted_tree.bind(_ev("TreeviewSelect"),
+                                self._on_accepted_select)
+
     def _build_log_pane(self):
         pane = ttk.Frame(self.result_nb)
         self.log_pane = pane
@@ -390,7 +489,8 @@ class HostScanTab(ttk.Frame):
 
     def _clear_results(self):
         for tree, store in ((self.port_tree, self._port_rows),
-                            (self.entry_tree, self._entry_rows)):
+                            (self.entry_tree, self._entry_rows),
+                            (self.accepted_tree, self._accepted_rows)):
             for iid in tree.get_children():
                 tree.delete(iid)
             store.clear()
@@ -401,6 +501,10 @@ class HostScanTab(ttk.Frame):
         self._set_detail(
             self.entry_detail,
             "Jalur Masuk cards (CVE and exposure) appear here after a scan.")
+        self._set_detail(
+            self.accepted_detail,
+            "Accepted findings appear here after a scan with a baseline "
+            "report or exceptions file.")
         self.var_entry_summary.set(
             "Jalur Masuk cards appear after a host scan.")
 
@@ -441,6 +545,38 @@ class HostScanTab(ttk.Frame):
         if path:
             self.var_sarif.set(path)
 
+    def _pick_html(self):
+        path = filedialog.asksaveasfilename(
+            title="Choose host scan HTML report path",
+            defaultextension=".html",
+            filetypes=[("HTML report", "*.html"), ("All files", "*.*")])
+        if path:
+            self.var_html.set(path)
+
+    def _pick_csv(self):
+        path = filedialog.asksaveasfilename(
+            title="Choose host scan CSV inventory path",
+            defaultextension=".csv",
+            filetypes=[("CSV inventory", "*.csv"), ("All files", "*.*")])
+        if path:
+            self.var_csv.set(path)
+
+    def _pick_baseline(self):
+        path = filedialog.askopenfilename(
+            title="Choose old host scan report as baseline",
+            filetypes=[("Host scan report", "*.json"),
+                       ("All files", "*.*")])
+        if path:
+            self.var_baseline.set(path)
+
+    def _pick_exceptions(self):
+        path = filedialog.askopenfilename(
+            title="Choose finding exception file",
+            filetypes=[("Exception file", "*.json *.txt"),
+                       ("All files", "*.*")])
+        if path:
+            self.var_exceptions.set(path)
+
     # ------------------------------------------------------------------ #
     # Run / stop / drain
     # ------------------------------------------------------------------ #
@@ -461,7 +597,11 @@ class HostScanTab(ttk.Frame):
                 json_path=self.var_json.get(),
                 md_path=self.var_md.get(),
                 sarif_path=self.var_sarif.get(),
+                html_path=self.var_html.get(),
+                csv_path=self.var_csv.get(),
                 fail_on=self.var_fail_on.get(),
+                baseline_report=self.var_baseline.get(),
+                exceptions_file=self.var_exceptions.get(),
                 cve_enabled=bool(self.var_cve.get()),
                 cve_offline=bool(self.var_cve_offline.get()),
                 cve_cache=self.var_cve_cache.get(),
@@ -480,6 +620,8 @@ class HostScanTab(ttk.Frame):
         self.btn_stop.config(state="normal")
         self.btn_open_dir.config(state="disabled")
         self.btn_open_md.config(state="disabled")
+        self.btn_open_html.config(state="disabled")
+        self.btn_open_csv.config(state="disabled")
         self.btn_copy.config(state="disabled")
         self.var_status.set("Scanning...")
         self.progress.start(12)
@@ -543,6 +685,8 @@ class HostScanTab(ttk.Frame):
         self.btn_stop.config(state="disabled")
         self.btn_open_dir.config(state="normal")
         self.btn_open_md.config(state="normal")
+        self.btn_open_html.config(state="normal")
+        self.btn_open_csv.config(state="normal")
         self.btn_copy.config(state="normal")
         self.progress.stop()
         self._populate_results(result)
@@ -554,8 +698,13 @@ class HostScanTab(ttk.Frame):
             else:
                 status = f"PASS (fail-on={result.fail_on}) · " + status
         self.var_status.set(status)
+        baseline = result.payload.get("baseline")
+        accepted = (baseline.get("accepted") or []
+                    if isinstance(baseline, dict) else [])
         if result.entry_paths:
             self.result_nb.select(self.entry_pane)
+        elif accepted:
+            self.result_nb.select(self.accepted_pane)
         elif result.payload.get("totals", {}).get("open_ports"):
             self.result_nb.select(self.ports_pane)
         else:
@@ -588,8 +737,11 @@ class HostScanTab(ttk.Frame):
     def _populate_results(self, result):
         self._clear_results()
         payload = result.payload
+        baseline = payload.get("baseline")
+        accepted_count = (int(baseline.get("accepted_count") or 0)
+                          if isinstance(baseline, dict) else 0)
         self.var_entry_summary.set(entry_summary_text(
-            result.entry_summary, len(result.entry_paths)))
+            result.entry_summary, len(result.entry_paths), accepted_count))
         for row in build_port_rows(payload):
             tags = []
             if row["confidence"] in CONF_COLOR:
@@ -615,6 +767,17 @@ class HostScanTab(ttk.Frame):
                         row["service"], row["confidence"], row["findings"],
                         row["top"]))
             self._entry_rows[iid] = row
+        for row in build_accepted_rows(payload):
+            iid = self.accepted_tree.insert(
+                "", END, tags=("accepted",),
+                values=(row["host"], row["ip"], row["port"],
+                        row["service"], row["finding"], row["confidence"],
+                        row["source"], row["reason"]))
+            self._accepted_rows[iid] = row
+        accepted_children = self.accepted_tree.get_children()
+        if accepted_children:
+            self.accepted_tree.selection_set(accepted_children[0])
+            self._show_accepted(accepted_children[0])
         children = self.entry_tree.get_children()
         if children:
             self.entry_tree.selection_set(children[0])
@@ -645,6 +808,18 @@ class HostScanTab(ttk.Frame):
         if selection:
             self._show_entry(selection[0])
 
+    def _on_accepted_select(self, _event=None):
+        selection = self.accepted_tree.selection()
+        if selection:
+            self._show_accepted(selection[0])
+
+    def _show_accepted(self, iid):
+        row = self._accepted_rows.get(iid)
+        if not row:
+            return
+        self._set_detail(self.accepted_detail,
+                         format_accepted_detail(row["item"]))
+
     def _show_entry(self, iid):
         row = self._entry_rows.get(iid)
         if not row:
@@ -671,6 +846,34 @@ class HostScanTab(ttk.Frame):
                 return
         messagebox.showinfo(
             "Host scan", "Markdown report not found. Run a host scan first.")
+
+    def open_html(self):
+        candidates = []
+        if self._result is not None and getattr(
+                self._result, "html_path", None):
+            candidates.append(Path(self._result.html_path))
+        if self._out_dir:
+            candidates.append(Path(self._out_dir) / "host-report.html")
+        for path in candidates:
+            if path.exists():
+                webbrowser.open(path.resolve().as_uri())
+                return
+        messagebox.showinfo(
+            "Host scan", "HTML report not found. Run a host scan first.")
+
+    def open_csv(self):
+        candidates = []
+        if self._result is not None and getattr(
+                self._result, "csv_path", None):
+            candidates.append(Path(self._result.csv_path))
+        if self._out_dir:
+            candidates.append(Path(self._out_dir) / "host-inventory.csv")
+        for path in candidates:
+            if path.exists():
+                _open_path(str(path))
+                return
+        messagebox.showinfo(
+            "Host scan", "CSV inventory not found. Run a host scan first.")
 
     def copy_summary(self):
         if self._result is None:

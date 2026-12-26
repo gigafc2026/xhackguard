@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
+import html
+import io
 import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -14,6 +17,10 @@ from .models import (
     CONFIDENCE_MEDIUM,
     HostScanReport,
     iso_utc,
+)
+from .httpcheck import (
+    cookie_summary as http_cookie_summary,
+    fingerprint_summary as http_fingerprint_summary,
 )
 from .tlscheck import certificate_summary
 
@@ -270,8 +277,14 @@ def _entry_paths_section(report: HostScanReport) -> list:
         f"{by_conf.get('low', 0)}; CISA KEV {totals.get('kev', 0)}",
         f"- Findings by source: CVE {by_kind.get('cve', 0)}, exposure "
         f"{by_kind.get('exposure', 0)}",
-        "",
     ]
+    baseline = report.baseline if isinstance(report.baseline, dict) else {}
+    if baseline:
+        lines.append(
+            "- Accepted by baseline/exclusions: "
+            f"{baseline.get('accepted_count', 0)} (excluded from Jalur "
+            "Masuk and fail-on)")
+    lines.append("")
     if not paths:
         lines += [
             "No services with CVE matches or exposure findings were "
@@ -307,6 +320,9 @@ def _entry_paths_section(report: HostScanReport) -> list:
         tls = visible.get("tls") or {}
         if isinstance(tls, dict) and tls:
             lines += _tls_markdown_lines(tls)
+        http_audit = visible.get("http") or {}
+        if isinstance(http_audit, dict) and http_audit:
+            lines += _http_markdown_lines(http_audit)
         lines.append("")
         for finding in path.get("findings") or []:
             cve_id = (finding.get("cve_id") or finding.get("title")
@@ -453,6 +469,107 @@ def _tls_markdown_lines(tls: Dict[str, Any],
     return lines
 
 
+def _http_markdown_lines(http: Dict[str, Any],
+                         prefix: str = "- ") -> List[str]:
+    if not isinstance(http, dict) or not http:
+        return []
+    lines: List[str] = []
+    scheme = str(http.get("scheme") or "http").upper()
+    status = http.get("status")
+    bits = [f"{scheme} {status}" if status else scheme]
+    if http.get("title"):
+        bits.append(f"title: {_cell(http.get('title'), 200)}")
+    if scheme == "HTTP":
+        if http.get("https_redirect"):
+            bits.append(
+                "redirect to HTTPS: "
+                f"{_cell(http.get('redirect_location'), 200)}")
+        elif http.get("redirect_location"):
+            bits.append(
+                f"redirect: {_cell(http.get('redirect_location'), 200)} "
+                "(not HTTPS)")
+        else:
+            bits.append("no redirect to HTTPS")
+    lines.append(f"{prefix}HTTP: {_cell('; '.join(bits), 400)}")
+    fingerprints = http_fingerprint_summary(http.get("fingerprints"))
+    if fingerprints:
+        lines.append(
+            f"{prefix}Version fingerprint: {_cell(fingerprints, 400)}")
+    cookies = http_cookie_summary(http.get("cookies"))
+    if cookies:
+        lines.append(f"{prefix}Cookies: {_cell(cookies, 400)}")
+    checks = http.get("checks")
+    if isinstance(checks, list):
+        for check in checks:
+            if not isinstance(check, dict):
+                continue
+            check_id = _cell(check.get("id") or "check", 40)
+            status_text = _cell(check.get("status") or "unknown", 20)
+            detail = _cell(check.get("detail"), 300)
+            lines.append(
+                f"{prefix}HTTP check {check_id}: **{status_text}** - "
+                f"{detail}")
+    return lines
+
+
+def _baseline_section(report: HostScanReport) -> list:
+    """Markdown lines for accepted baseline and exception findings."""
+    data = report.baseline if isinstance(report.baseline, dict) else {}
+    if not data:
+        return []
+    accepted = data.get("accepted") or []
+    unmatched = data.get("unmatched") or []
+    lines = [
+        "## Baseline and exclusions",
+        "",
+        f"- Accepted findings: {data.get('accepted_count', len(accepted))} "
+        f"(excluded from Jalur Masuk and fail-on)",
+        f"- Exception entries: {data.get('entries', 0)}; unmatched entries: "
+        f"{data.get('unmatched_count', len(unmatched))}",
+    ]
+    for source in data.get("sources") or []:
+        if not isinstance(source, dict):
+            continue
+        lines.append(
+            f"- Source {_cell(source.get('type') or '-')}: "
+            f"`{source.get('path') or '-'}` "
+            f"({source.get('entries', 0)} entr"
+            f"{'y' if source.get('entries') == 1 else 'ies'})")
+    lines.append("")
+    if not accepted:
+        lines += ["No baseline or exclusion entry matched a finding.", ""]
+    else:
+        lines += [
+            "| Endpoint | Service | Finding | Confidence | Source | Reason |",
+            "|---|---|---|---|---|---|",
+        ]
+        for item in accepted:
+            if not isinstance(item, dict):
+                continue
+            finding = (item.get("title") or item.get("cve_id")
+                       or item.get("rule") or "Finding")
+            source = _cell(item.get("source") or "-")
+            if item.get("source_file"):
+                source += f" ({_cell(item.get('source_file'), 80)})"
+            lines.append(
+                f"| {_cell(item.get('endpoint'))} | "
+                f"{_cell(item.get('service'))} | {_cell(finding)} | "
+                f"{_cell(item.get('confidence'))} | {source} | "
+                f"{_cell(item.get('reason'), 300)} |")
+        lines.append("")
+    if unmatched:
+        lines += ["**Unmatched exception entries**", ""]
+        for entry in unmatched:
+            if not isinstance(entry, dict):
+                continue
+            lines.append(
+                f"- `{entry.get('rule')}` host={entry.get('host')} "
+                f"port={entry.get('port')} protocol={entry.get('protocol')} "
+                f"({_cell(entry.get('source'))})")
+        lines.append("")
+    return lines
+
+
 def write_markdown(report: HostScanReport, path) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -540,6 +657,10 @@ def write_markdown(report: HostScanReport, path) -> None:
             ]
             if service.tls:
                 lines += _tls_markdown_lines(service.tls)
+            http_audit = (service.details.get("http")
+                          if isinstance(service.details, dict) else None)
+            if isinstance(http_audit, dict) and http_audit:
+                lines += _http_markdown_lines(http_audit)
             for key in ("selected_protocol", "failure_code", "smb_dialect",
                         "smb_security_mode", "ssh_protocol", "software"):
                 value = service.details.get(key) if service.details else None
@@ -556,11 +677,864 @@ def write_markdown(report: HostScanReport, path) -> None:
     if report.entry_paths is not None:
         lines += _entry_paths_section(report)
 
+    if report.baseline is not None:
+        lines += _baseline_section(report)
+
     if report.notes:
         lines += ["## Notes", ""]
         lines += [f"- {note}" for note in report.notes]
         lines.append("")
     target.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+
+
+# --------------------------------------------------------------------------- #
+# Standalone HTML report and CSV inventory
+# --------------------------------------------------------------------------- #
+INVENTORY_COLUMNS = (
+    "host", "ip", "port", "protocol", "state", "service", "product",
+    "version", "confidence", "version_confidence",
+    "tls", "tls_version", "tls_certificate_subject",
+    "tls_certificate_issuer", "tls_certificate_not_after",
+    "tls_certificate_expired", "tls_issues",
+    "http_status", "http_title", "http_https_redirect",
+    "http_missing_security_headers", "http_cookies", "http_fingerprints",
+    "http_issues", "cve_count", "cve_ids", "entry_path_rank",
+    "entry_path_confidence", "top_finding",
+)
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _port_int(value: Any):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return value
+
+
+def _inventory_path_map(payload: Dict[str, Any]) -> Dict[tuple, Dict[str, Any]]:
+    mapping: Dict[tuple, Dict[str, Any]] = {}
+    for path in payload.get("entry_paths") or []:
+        if not isinstance(path, dict):
+            continue
+        key = (
+            str(path.get("host") or ""),
+            str(path.get("ip") or ""),
+            _port_int(path.get("port")),
+            str(path.get("protocol") or "tcp").lower(),
+        )
+        mapping[key] = path
+    return mapping
+
+
+def inventory_rows(payload: Dict[str, Any]) -> List[Dict[str, str]]:
+    """One CSV inventory row per open port in a report dictionary."""
+    data = payload if isinstance(payload, dict) else {}
+    paths = _inventory_path_map(data)
+    rows: List[Dict[str, str]] = []
+    for host in data.get("hosts") or []:
+        if not isinstance(host, dict):
+            continue
+        host_name = str(host.get("host") or "")
+        ip = str(host.get("ip") or "")
+        for port_entry in host.get("ports") or []:
+            if not isinstance(port_entry, dict):
+                continue
+            port = port_entry.get("port")
+            protocol = str(port_entry.get("protocol") or "tcp").lower()
+            service = (port_entry.get("service")
+                       if isinstance(port_entry.get("service"), dict) else {})
+            tls = (service.get("tls")
+                   if isinstance(service.get("tls"), dict) else {})
+            certificate = (tls.get("certificate")
+                           if isinstance(tls.get("certificate"), dict) else {})
+            tls_issues = [
+                str(item.get("rule") or item.get("title") or "")
+                for item in tls.get("issues") or []
+                if isinstance(item, dict)
+                and (item.get("rule") or item.get("title"))]
+            details = (service.get("details")
+                       if isinstance(service.get("details"), dict) else {})
+            http_audit = (details.get("http")
+                          if isinstance(details.get("http"), dict) else {})
+            security = (http_audit.get("security_headers")
+                        if isinstance(http_audit.get("security_headers"),
+                                      dict) else {})
+            http_issues = [
+                str(item.get("rule") or item.get("title") or "")
+                for item in http_audit.get("issues") or []
+                if isinstance(item, dict)
+                and (item.get("rule") or item.get("title"))]
+            assessment = (port_entry.get("cve")
+                          if isinstance(port_entry.get("cve"), dict) else {})
+            matches = [item for item in assessment.get("matches") or []
+                       if isinstance(item, dict)]
+            cve_ids = [str(item.get("cve_id")) for item in matches
+                       if item.get("cve_id")]
+            path = paths.get((host_name, ip, _port_int(port), protocol), {})
+            findings = (path.get("findings")
+                        if isinstance(path.get("findings"), list) else [])
+            top = (findings[0] if findings and isinstance(findings[0], dict)
+                   else {})
+            scheme = str(http_audit.get("scheme") or "").lower()
+            if not http_audit:
+                redirect_cell = ""
+            elif scheme == "https":
+                redirect_cell = "n/a"
+            else:
+                redirect_cell = ("yes" if http_audit.get("https_redirect")
+                                 else "no")
+            expired = ("" if "expired" not in certificate
+                       else ("yes" if certificate.get("expired") else "no"))
+            rows.append({
+                "host": host_name,
+                "ip": ip,
+                "port": "" if port is None else str(port),
+                "protocol": protocol,
+                "state": str(port_entry.get("state") or "open"),
+                "service": str(service.get("label")
+                               or service.get("name") or ""),
+                "product": str(service.get("product") or ""),
+                "version": str(service.get("version") or ""),
+                "confidence": str(service.get("confidence") or ""),
+                "version_confidence": str(
+                    service.get("version_confidence") or ""),
+                "tls": "yes" if tls else "no",
+                "tls_version": str(tls.get("version") or ""),
+                "tls_certificate_subject": str(
+                    certificate.get("subject") or ""),
+                "tls_certificate_issuer": str(
+                    certificate.get("issuer") or ""),
+                "tls_certificate_not_after": str(
+                    certificate.get("not_after") or ""),
+                "tls_certificate_expired": expired,
+                "tls_issues": "; ".join(tls_issues),
+                "http_status": ("" if http_audit.get("status") in (None, "")
+                                else str(http_audit.get("status"))),
+                "http_title": str(http_audit.get("title") or ""),
+                "http_https_redirect": redirect_cell,
+                "http_missing_security_headers": "; ".join(
+                    str(item) for item in security.get("missing") or []
+                    if item),
+                "http_cookies": http_cookie_summary(
+                    http_audit.get("cookies")),
+                "http_fingerprints": http_fingerprint_summary(
+                    http_audit.get("fingerprints")),
+                "http_issues": "; ".join(http_issues),
+                "cve_count": str(len(matches)),
+                "cve_ids": "; ".join(cve_ids),
+                "entry_path_rank": ("" if path.get("rank") in (None, "")
+                                    else str(path.get("rank"))),
+                "entry_path_confidence": str(path.get("confidence") or ""),
+                "top_finding": str(top.get("cve_id") or top.get("title")
+                                   or ""),
+            })
+    return rows
+
+
+def _csv_safe(value: Any) -> str:
+    text = "" if value is None else str(value)
+    if text and text[0] in _CSV_FORMULA_PREFIXES:
+        return "'" + text
+    return text
+
+
+def render_csv(payload: Dict[str, Any]) -> str:
+    """Return the CSV inventory text for a host scan report dictionary."""
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(INVENTORY_COLUMNS)
+    for row in inventory_rows(payload):
+        writer.writerow([_csv_safe(row.get(column, ""))
+                         for column in INVENTORY_COLUMNS])
+    return buffer.getvalue()
+
+
+def write_csv(report: Any, path) -> None:
+    """Write the CSV inventory for a HostScanReport or payload dict."""
+    payload = (report.to_dict() if isinstance(report, HostScanReport)
+               else report)
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("w", encoding="utf-8", newline="") as handle:
+        handle.write(render_csv(payload))
+
+
+_HTML_STYLE = """
+:root { color-scheme: light dark; }
+body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI",
+  Roboto, Arial, sans-serif; line-height: 1.5; background: #f5f7fa;
+  color: #18212b; }
+.page { max-width: 1100px; margin: 0 auto; padding: 24px 20px 48px; }
+header { margin-bottom: 20px; }
+.eyebrow { margin: 0; text-transform: uppercase; letter-spacing: .08em;
+  font-size: 12px; color: #5b6b7b; }
+h1 { margin: 4px 0 6px; font-size: 28px; }
+h2 { margin: 28px 0 10px; font-size: 21px; border-bottom: 1px solid #ccd6e0;
+  padding-bottom: 4px; }
+h3 { margin: 20px 0 6px; font-size: 17px; }
+h4 { margin: 16px 0 6px; font-size: 15px; }
+h5 { margin: 12px 0 4px; font-size: 13px; text-transform: uppercase;
+  letter-spacing: .05em; color: #45576a; }
+p { margin: 6px 0; }
+.muted { color: #5b6b7b; }
+.cards { display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0; }
+.card-metric { background: #fff; border: 1px solid #d4dde6; border-radius: 6px;
+  padding: 10px 14px; min-width: 120px; }
+.card-metric strong { display: block; font-size: 20px; }
+.card-metric span { font-size: 12px; color: #5b6b7b; }
+table { width: 100%; border-collapse: collapse; margin: 8px 0 14px;
+  background: #fff; font-size: 13px; }
+th, td { border: 1px solid #d4dde6; padding: 5px 8px; text-align: left;
+  vertical-align: top; }
+th { background: #e9eff5; font-weight: 600; }
+code { background: #e9eff5; padding: 1px 4px; border-radius: 3px;
+  font-size: 12px; word-break: break-word; }
+pre { background: #101820; color: #e6edf3; padding: 10px; border-radius: 5px;
+  overflow-x: auto; font-size: 12px; white-space: pre-wrap; }
+details { background: #fff; border: 1px solid #d4dde6; border-radius: 6px;
+  margin: 8px 0; padding: 8px 12px; }
+summary { cursor: pointer; font-weight: 600; }
+.badge { display: inline-block; padding: 1px 7px; border-radius: 10px;
+  font-size: 11px; background: #e1e9f1; }
+.badge.issue { background: #ffe1df; color: #8a1c17; }
+.badge.ok { background: #dff3e4; color: #1c5c2b; }
+.badge.not_applicable { background: #eceff3; color: #465566; }
+.finding { background: #fff; border: 1px solid #d4dde6; border-radius: 6px;
+  padding: 12px 14px; margin: 10px 0; }
+ul { margin: 4px 0 8px; padding-left: 22px; }
+a { color: #1b5fa8; }
+@media (prefers-color-scheme: dark) {
+  body { background: #0e141a; color: #e6edf3; }
+  .eyebrow, .muted, .card-metric span, h5 { color: #93a1b0; }
+  .card-metric, table, details, .finding { background: #151d26;
+    border-color: #2a3745; }
+  th { background: #1d2833; }
+  th, td { border-color: #2a3745; }
+  h2 { border-color: #2a3745; }
+  code { background: #1d2833; }
+  a { color: #7cb7ff; }
+  .badge { background: #243140; }
+  .badge.issue { background: #4a1f1c; color: #ffb4ad; }
+  .badge.ok { background: #1c3a25; color: #a9e6b8; }
+}
+"""
+
+
+def _html(value: Any) -> str:
+    return html.escape("" if value is None else str(value), quote=True)
+
+
+def _html_table(headers: List[str], rows: List[List[str]]) -> List[str]:
+    parts = ["<table><thead><tr>"]
+    parts += [f"<th>{_html(cell)}</th>" for cell in headers]
+    parts.append("</tr></thead><tbody>")
+    for row in rows:
+        parts.append("<tr>" + "".join(f"<td>{cell}</td>" for cell in row)
+                     + "</tr>")
+    parts.append("</tbody></table>")
+    return parts
+
+
+def _html_lists(items: Any) -> List[str]:
+    values = [str(item) for item in items or [] if str(item or "").strip()]
+    if not values:
+        return []
+    return ["<ul>"] + [f"<li>{_html(item)}</li>" for item in values] + ["</ul>"]
+
+
+def _html_link(url: Any) -> str:
+    text = str(url or "").strip()
+    if not text:
+        return ""
+    if text.lower().startswith(("http://", "https://")):
+        return (f'<a href="{_html(text)}" rel="noopener noreferrer">'
+                f"{_html(text)}</a>")
+    return _html(text)
+
+
+def _html_status_badge(status: Any) -> str:
+    value = str(status or "unknown")
+    css = value if value in ("ok", "issue", "not_applicable") else ""
+    return f'<span class="badge {_html(css)}">{_html(value)}</span>'
+
+
+def _html_tls_block(tls: Any) -> List[str]:
+    if not isinstance(tls, dict) or not tls:
+        return []
+    parts = ['<div class="subblock">', "<h5>TLS</h5>"]
+    base = " / ".join(str(item) for item in (
+        tls.get("version"), tls.get("cipher"), tls.get("alpn")) if item)
+    if base:
+        parts.append(f"<p>TLS: {_html(base)}</p>")
+    certificate = tls.get("certificate")
+    if isinstance(certificate, dict) and certificate:
+        parts.append(
+            "<p>TLS certificate: "
+            f"<code>{_html(certificate_summary(certificate))}</code></p>")
+    weak = [str(item) for item in tls.get("weak_protocols") or [] if item]
+    if weak:
+        parts.append(
+            f"<p>Weak TLS protocols: {_html(', '.join(weak))}</p>")
+    checks = tls.get("checks")
+    if isinstance(checks, list) and checks:
+        rows = []
+        for check in checks:
+            if not isinstance(check, dict):
+                continue
+            rows.append([
+                _html(check.get("id") or "check"),
+                _html_status_badge(check.get("status")),
+                _html(check.get("detail")),
+            ])
+        parts += _html_table(["TLS check", "Status", "Detail"], rows)
+    parts.append("</div>")
+    return parts
+
+
+def _html_http_block(http: Any) -> List[str]:
+    if not isinstance(http, dict) or not http:
+        return []
+    parts = ['<div class="subblock">', "<h5>HTTP</h5>"]
+    scheme = str(http.get("scheme") or "http").upper()
+    status = http.get("status")
+    bits = [f"{scheme} {status}" if status else scheme]
+    if http.get("title"):
+        bits.append(f"title: {http.get('title')}")
+    if scheme == "HTTP":
+        if http.get("https_redirect"):
+            bits.append(
+                f"redirect to HTTPS: {http.get('redirect_location') or ''}")
+        elif http.get("redirect_location"):
+            bits.append(
+                f"redirect: {http.get('redirect_location')} (not HTTPS)")
+        else:
+            bits.append("no redirect to HTTPS")
+    parts.append(f"<p>HTTP: {_html('; '.join(bits))}</p>")
+    fingerprints = http_fingerprint_summary(http.get("fingerprints"))
+    if fingerprints:
+        parts.append(f"<p>Version fingerprint: {_html(fingerprints)}</p>")
+    cookies = http_cookie_summary(http.get("cookies"))
+    if cookies:
+        parts.append(f"<p>Cookies: {_html(cookies)}</p>")
+    checks = http.get("checks")
+    if isinstance(checks, list) and checks:
+        rows = []
+        for check in checks:
+            if not isinstance(check, dict):
+                continue
+            rows.append([
+                _html(check.get("id") or "check"),
+                _html_status_badge(check.get("status")),
+                _html(check.get("detail")),
+            ])
+        parts += _html_table(["HTTP check", "Status", "Detail"], rows)
+    parts.append("</div>")
+    return parts
+
+
+def _html_finding(finding: Dict[str, Any]) -> List[str]:
+    title = (finding.get("cve_id") or finding.get("title")
+             or "Exposure finding")
+    heading = (f"{title} - finding confidence: "
+               f"{finding.get('confidence') or 'low'}")
+    if finding.get("rank") is not None:
+        heading += f" (rank {finding.get('rank')})"
+    parts = ['<div class="finding">', f"<h4>{_html(heading)}</h4>"]
+    entry_point = (finding.get("entry_point")
+                   if isinstance(finding.get("entry_point"), dict) else {})
+    parts.append("<h5>Entry point</h5>")
+    parts.append(
+        f"<p>Status: {_html(entry_point.get('status') or 'candidate')}; "
+        f"target: <code>{_html(entry_point.get('target') or '-')}</code></p>")
+    if entry_point.get("summary"):
+        parts.append(f"<p>{_html(entry_point.get('summary'))}</p>")
+    if entry_point.get("advisory_focus"):
+        parts.append(
+            f"<p>Advisory focus: {_html(entry_point.get('advisory_focus'))}</p>")
+    if entry_point.get("note"):
+        parts.append(f"<p class=\"muted\">{_html(entry_point.get('note'))}</p>")
+    conditions = [item for item in finding.get("conditions") or []
+                  if isinstance(item, dict)]
+    if conditions:
+        parts.append("<h5>Conditions for success</h5>")
+        rows = []
+        for item in conditions:
+            status = str(item.get("status") or "unknown")
+            label = _STATUS_LABELS.get(status, status)
+            rows.append([_html(label), _html(item.get("text"))])
+        parts += _html_table(["Status", "Condition"], rows)
+    impact = (finding.get("impact")
+              if isinstance(finding.get("impact"), dict) else {})
+    parts.append("<h5>Impact</h5>")
+    parts.append(
+        f"<p>{_html(impact.get('summary') or 'No impact description is available.')}</p>")
+    if impact.get("cvss_score") is not None:
+        cvss = f"CVSS {_fmt_num(impact.get('cvss_score'))}"
+        if impact.get("cvss_severity"):
+            cvss += f" {impact.get('cvss_severity')}"
+        if impact.get("cvss_vector"):
+            cvss += f" ({impact.get('cvss_vector')})"
+        parts.append(f"<p>{_html(cvss)}</p>")
+    if impact.get("cwes"):
+        parts.append(
+            f"<p>CWE: {_html(', '.join(str(item) for item in impact['cwes']))}</p>")
+    kev = impact.get("kev")
+    if isinstance(kev, dict) and kev:
+        bits = []
+        if kev.get("date_added"):
+            bits.append(f"added {kev['date_added']}")
+        if kev.get("due_date"):
+            bits.append(f"due {kev['due_date']}")
+        if kev.get("ransomware"):
+            bits.append(f"ransomware: {kev['ransomware']}")
+        parts.append(
+            "<p>CISA KEV: "
+            + _html(", ".join(bits) if bits else "listed") + "</p>")
+    epss = impact.get("epss")
+    if isinstance(epss, dict) and epss:
+        parts.append(
+            f"<p>EPSS: {_fmt_float(epss.get('score'))} "
+            f"(percentile {_fmt_float(epss.get('percentile'))})</p>")
+    if impact.get("basis"):
+        parts.append("<p>Basis:</p>")
+        parts += _html_lists(impact.get("basis"))
+    if impact.get("note"):
+        parts.append(f"<p class=\"muted\">{_html(impact.get('note'))}</p>")
+    evidence = [item for item in finding.get("safe_evidence") or []
+                if isinstance(item, dict)]
+    if evidence:
+        parts.append("<h5>Safe evidence</h5>")
+        rows = []
+        for item in evidence:
+            label = str(item.get("label") or item.get("kind") or "evidence")
+            value = (item.get("url") if item.get("kind") == "link"
+                     else item.get("value"))
+            if item.get("kind") == "link" and item.get("url"):
+                rendered = _html_link(item.get("url"))
+            else:
+                rendered = _html(value)
+            rows.append([_html(label), rendered])
+        parts += _html_table(["Evidence", "Value"], rows)
+    remediation = (finding.get("remediation")
+                   if isinstance(finding.get("remediation"), dict) else {})
+    if remediation:
+        parts.append("<h5>Remediation</h5>")
+        for label, key in (("Permanent fix", "permanent"),
+                           ("Temporary mitigation", "mitigation"),
+                           ("Verify after fix", "verify")):
+            values = remediation.get(key) or []
+            if not values:
+                continue
+            parts.append(f"<p><strong>{_html(label)}</strong></p>")
+            parts += _html_lists(values)
+        sources = [str(url) for url in (remediation.get("sources") or [])
+                   if str(url or "").strip()]
+        if sources:
+            parts.append("<p>Sources: " + ", ".join(
+                _html_link(url) for url in sources) + "</p>")
+        if remediation.get("note"):
+            parts.append(
+                f"<p class=\"muted\">{_html(remediation.get('note'))}</p>")
+    parts.append("</div>")
+    return parts
+
+
+def render_html(payload: Dict[str, Any]) -> str:
+    """Return a standalone HTML report for a host scan dictionary."""
+    data = payload if isinstance(payload, dict) else {}
+    target = str(data.get("target") or "-")
+    generated = str(data.get("generated_at") or "-")
+    duration = data.get("duration")
+    scope = data.get("scope") if isinstance(data.get("scope"), dict) else {}
+    settings = (data.get("settings")
+                if isinstance(data.get("settings"), dict) else {})
+    totals = data.get("totals") if isinstance(data.get("totals"), dict) else {}
+    confidence = (totals.get("confidence")
+                  if isinstance(totals.get("confidence"), dict) else {})
+    hosts = [item for item in data.get("hosts") or []
+             if isinstance(item, dict)]
+    entry_paths = [item for item in data.get("entry_paths") or []
+                   if isinstance(item, dict)]
+    entry_summary = (data.get("entry_summary")
+                     if isinstance(data.get("entry_summary"), dict) else {})
+    entry_totals = (entry_summary.get("totals")
+                    if isinstance(entry_summary.get("totals"), dict) else {})
+    entry_by_kind = (entry_summary.get("by_kind")
+                     if isinstance(entry_summary.get("by_kind"), dict) else {})
+    cve_summary = data.get("cve") if isinstance(data.get("cve"), dict) else {}
+    baseline = (data.get("baseline")
+                if isinstance(data.get("baseline"), dict) else {})
+    notes = [str(note) for note in data.get("notes") or [] if note]
+
+    parts: List[str] = [
+        "<!DOCTYPE html>",
+        '<html lang="en">',
+        "<head>",
+        '<meta charset="utf-8">',
+        '<meta name="viewport" content="width=device-width, initial-scale=1">',
+        f"<title>{_html(HOST_SCAN_NAME)} - {_html(target)}</title>",
+        f"<style>{_HTML_STYLE}</style>",
+        "</head>",
+        "<body>",
+        '<main class="page">',
+        "<header>",
+        f'<p class="eyebrow">{_html(HOST_SCAN_NAME)} '
+        f"{_html(HOST_SCAN_VERSION)}</p>",
+        f"<h1>Host Scan: {_html(target)}</h1>",
+        f'<p class="muted">Generated {_html(generated)}'
+        + (f" &middot; duration {_html(duration)}s"
+           if duration is not None else "") + "</p>",
+        "</header>",
+    ]
+
+    parts.append("<h2>Summary</h2>")
+    parts.append('<div class="cards">')
+    for value, label in (
+            (totals.get("hosts", len(hosts)), "Hosts"),
+            (totals.get("open_ports", 0), "Open ports"),
+            (totals.get("ports_scanned", 0), "Ports scanned"),
+            (entry_totals.get("findings", 0), "Jalur Masuk findings"),
+            (cve_summary.get("totals", {}).get("matched_cves", 0)
+             if isinstance(cve_summary.get("totals"), dict) else 0,
+             "CVE matches"),
+            (baseline.get("accepted_count", 0), "Accepted findings")):
+        parts.append(
+            f'<div class="card-metric"><strong>{_html(value)}</strong>'
+            f"<span>{_html(label)}</span></div>")
+    parts.append("</div>")
+    summary_rows = [
+        [_html("Target"), _html(target)],
+        [_html("Scope"), _html(scope.get("summary") or "-")],
+        [_html("Confidence"), _html(
+            f"high {confidence.get('high', 0)}, "
+            f"medium {confidence.get('medium', 0)}, "
+            f"low {confidence.get('low', 0)}")],
+        [_html("Settings"), _html(
+            f"ports={len(settings.get('ports') or [])}; "
+            f"rate={settings.get('rate', '-')}/s; "
+            f"timeout={settings.get('timeout', '-')}s; "
+            f"workers={settings.get('workers', '-')}; "
+            f"max_hosts={settings.get('max_hosts', '-')}")],
+        [_html("Jalur Masuk"), _html(
+            f"paths {entry_totals.get('paths', len(entry_paths))}; "
+            f"findings {entry_totals.get('findings', 0)} "
+            f"(CVE {entry_by_kind.get('cve', 0)}, "
+            f"exposure {entry_by_kind.get('exposure', 0)}); "
+            f"KEV {entry_totals.get('kev', 0)}")],
+    ]
+    scope_rules = [str(rule) for rule in scope.get("rules") or [] if rule]
+    if scope_rules:
+        summary_rows.append([_html("Scope rules"), _html("; ".join(scope_rules))])
+    parts += _html_table(["Item", "Value"], summary_rows)
+
+    parts.append("<h2>Hosts</h2>")
+    if not hosts:
+        parts.append('<p class="muted">No hosts were scanned.</p>')
+    for host in hosts:
+        name = str(host.get("host") or host.get("ip") or "-")
+        ip = str(host.get("ip") or "-")
+        heading = name if name == ip else f"{name} ({ip})"
+        parts.append(f"<h3>{_html(heading)}</h3>")
+        counts = (host.get("counts")
+                  if isinstance(host.get("counts"), dict) else {})
+        parts.append(
+            f'<p class="muted">Open: {_html(counts.get("open", 0))} '
+            f"&middot; closed: {_html(counts.get('closed', 0))} "
+            f"&middot; filtered: {_html(counts.get('filtered', 0))}</p>")
+        errors = [str(item) for item in host.get("errors") or [] if item]
+        if errors:
+            parts.append("<p>Errors: " + _html("; ".join(errors)) + "</p>")
+        ports = [item for item in host.get("ports") or []
+                 if isinstance(item, dict)]
+        if not ports:
+            parts.append(
+                '<p class="muted">No open TCP ports found in the scanned set.</p>')
+            continue
+        rows = []
+        for port_entry in ports:
+            service = (port_entry.get("service")
+                       if isinstance(port_entry.get("service"), dict) else None)
+            if service is None:
+                rows.append([
+                    _html(f"{port_entry.get('port', '?')}/"
+                          f"{port_entry.get('protocol') or 'tcp'}"),
+                    _html(port_entry.get("state") or "open"),
+                    _html("- not probed -"), _html("-"), _html("-"),
+                    _html("-"), _html("not probed")])
+                continue
+            product_version = " ".join(str(item) for item in (
+                service.get("product"), service.get("version")) if item)
+            rows.append([
+                _html(f"{port_entry.get('port', '?')}/"
+                      f"{port_entry.get('protocol') or 'tcp'}"),
+                _html(port_entry.get("state") or "open"),
+                _html(service.get("label") or service.get("name")
+                      or "unknown"),
+                _html(product_version or "-"),
+                _html(service.get("confidence") or "-"),
+                _html(service.get("version_confidence") or "-"),
+                _html(service.get("reason") or "-"),
+            ])
+        parts += _html_table(
+            ["Port", "State", "Service", "Product / version",
+             "Confidence", "Version confidence", "Reason"], rows)
+        for port_entry in ports:
+            service = (port_entry.get("service")
+                       if isinstance(port_entry.get("service"), dict) else None)
+            if service is None:
+                continue
+            port_label = (f"{port_entry.get('port', '?')}/"
+                          f"{port_entry.get('protocol') or 'tcp'}")
+            service_text = (service.get("label") or service.get("name")
+                            or "unknown")
+            parts.append(
+                f"<details><summary>{_html(port_label)} "
+                f"{_html(service_text)} "
+                f"(confidence: {_html(service.get('confidence') or '-')})"
+                "</summary>")
+            if service.get("reason"):
+                parts.append(f"<p>Reason: {_html(service.get('reason'))}</p>")
+            parts += _html_tls_block(service.get("tls"))
+            details = (service.get("details")
+                       if isinstance(service.get("details"), dict) else {})
+            parts += _html_http_block(details.get("http"))
+            if service.get("evidence"):
+                parts.append("<h5>Evidence</h5>")
+                parts.append(f"<pre>{_html(service.get('evidence'))}</pre>")
+            parts.append("</details>")
+
+    if cve_summary:
+        parts.append("<h2>CVE matches</h2>")
+        cve_totals = (cve_summary.get("totals")
+                      if isinstance(cve_summary.get("totals"), dict) else {})
+        cve_conf = (cve_totals.get("by_confidence")
+                    if isinstance(cve_totals.get("by_confidence"),
+                                  dict) else {})
+        cve_rows = [
+            [_html("Offline cache only"),
+             _html("yes" if cve_summary.get("offline") else "no")],
+            [_html("Cache"), _html(
+                f"{cve_summary.get('cache_dir') or '-'} "
+                f"(max age {cve_summary.get('max_age_hours', 0)}h)")],
+            [_html("Services checked"), _html(
+                f"{cve_totals.get('services_checked', 0)} of "
+                f"{cve_totals.get('services_seen', 0)}; with matches: "
+                f"{cve_totals.get('services_with_matches', 0)}")],
+            [_html("CVE matches"), _html(
+                f"{cve_totals.get('matched_cves', 0)} "
+                f"({cve_totals.get('unique_cves', 0)} unique); confidence "
+                f"high {cve_conf.get('high', 0)}, "
+                f"medium {cve_conf.get('medium', 0)}, "
+                f"low {cve_conf.get('low', 0)}")],
+            [_html("CISA KEV / EPSS"), _html(
+                f"KEV {cve_totals.get('kev', 0)}; "
+                f"EPSS {cve_totals.get('epss', 0)}; suppressed by vendor "
+                f"advisory: {cve_totals.get('suppressed_by_vendor', 0)}")],
+        ]
+        parts += _html_table(["Item", "Value"], cve_rows)
+        feeds = cve_summary.get("feeds")
+        if isinstance(feeds, dict) and feeds:
+            feed_rows = []
+            for key, feed in feeds.items():
+                feed = feed if isinstance(feed, dict) else {}
+                feed_rows.append([
+                    _html(key), _html(feed.get("status") or "-"),
+                    _html(feed.get("count", 0)),
+                    _html(feed.get("fetched_at") or "-"),
+                    _html(feed.get("error") or "")])
+            parts += _html_table(
+                ["Feed", "Status", "Records", "Fetched", "Note"],
+                feed_rows)
+        warnings = [str(item) for item in cve_summary.get("warnings") or []
+                    if item]
+        if warnings:
+            parts.append("<h4>Feed warnings</h4>")
+            parts += _html_lists(warnings)
+        for host in hosts:
+            cve_ports = [item for item in host.get("ports") or []
+                         if isinstance(item, dict)
+                         and isinstance(item.get("cve"), dict)]
+            if not cve_ports:
+                continue
+            host_name = str(host.get("host") or host.get("ip") or "-")
+            ip = str(host.get("ip") or "")
+            label = (host_name if not ip or ip == host_name
+                     else f"{host_name} ({ip})")
+            parts.append(f"<h3>{_html(label)}</h3>")
+            for port_entry in cve_ports:
+                assessment = port_entry["cve"]
+                service = (port_entry.get("service")
+                           if isinstance(port_entry.get("service"), dict)
+                           else {})
+                service_text = (service.get("label") or service.get("name")
+                                or "unknown")
+                port_heading = (f"{port_entry.get('port', '?')}/"
+                                f"{port_entry.get('protocol') or 'tcp'} "
+                                f"{service_text}")
+                matches = [item for item in assessment.get("matches") or []
+                           if isinstance(item, dict)]
+                if not assessment.get("checked"):
+                    parts.append(
+                        f'<p><strong>{_html(port_heading)}</strong>: '
+                        f"not checked - {_html(assessment.get('reason'))}</p>")
+                    continue
+                if not matches:
+                    reason = str(assessment.get("reason") or "")
+                    parts.append(
+                        f'<p><strong>{_html(port_heading)}</strong>: '
+                        f"0 matches"
+                        + (f" - {_html(reason)}" if reason else "") + "</p>")
+                    continue
+                parts.append(
+                    f'<h4>{_html(port_heading)}: {len(matches)} '
+                    f"match(es) [{_html(assessment.get('display_product') or assessment.get('product') or '-')} "
+                    f"{_html(assessment.get('version') or '')}]</h4>")
+                match_rows = []
+                for match in matches:
+                    kev = match.get("kev")
+                    epss = match.get("epss")
+                    flags = []
+                    if isinstance(kev, dict) and kev:
+                        flags.append("CISA KEV")
+                    if isinstance(epss, dict) and epss.get("score") is not None:
+                        flags.append(f"EPSS {_fmt_float(epss.get('score'))}")
+                    cvss = "-"
+                    if match.get("cvss_score") is not None:
+                        cvss = _fmt_num(match.get("cvss_score"))
+                        if match.get("cvss_severity"):
+                            cvss += f" {match.get('cvss_severity')}"
+                    match_rows.append([
+                        _html(match.get("cve_id") or "CVE"),
+                        _html(match.get("confidence") or "-"),
+                        _html(cvss),
+                        _html(", ".join(flags) or "-"),
+                        _html(match.get("description") or ""),
+                    ])
+                parts += _html_table(
+                    ["CVE", "Confidence", "CVSS", "Flags", "Description"],
+                    match_rows)
+        if not any(isinstance(port.get("cve"), dict)
+                   for host in hosts for port in host.get("ports") or []
+                   if isinstance(port, dict)):
+            parts.append('<p class="muted">No CVE assessments in hosts.</p>')
+
+    parts.append("<h2>Jalur Masuk</h2>")
+    note = entry_summary.get("note")
+    if note:
+        parts.append(f'<p class="muted">{_html(note)}</p>')
+    parts.append(
+        f'<p>Paths: {_html(entry_totals.get("paths", len(entry_paths)))}; '
+        f"findings: {_html(entry_totals.get('findings', 0))}; "
+        f"CVE {_html(entry_by_kind.get('cve', 0))}, "
+        f"exposure {_html(entry_by_kind.get('exposure', 0))}</p>")
+    if baseline:
+        parts.append(
+            f"<p>Accepted by baseline/exclusions: "
+            f"{_html(baseline.get('accepted_count', 0))} (excluded from "
+            "Jalur Masuk and fail-on)</p>")
+    if not entry_paths:
+        parts.append(
+            '<p class="muted">No services with CVE matches or exposure '
+            "findings were available for entry path cards.</p>")
+    for path in entry_paths:
+        heading = (f"Jalur Masuk {path.get('rank', '?')}: "
+                   f"{path.get('host') or '-'}")
+        if path.get("ip") and path.get("ip") != path.get("host"):
+            heading += f" ({path.get('ip')})"
+        heading += (f" - {path.get('port', '?')}/"
+                    f"{path.get('protocol') or 'tcp'} "
+                    f"{path.get('service') or '-'} "
+                    f"[confidence: {path.get('confidence') or '-'}]")
+        parts.append(f'<article class="card"><h3>{_html(heading)}</h3>')
+        visible = (path.get("visible")
+                   if isinstance(path.get("visible"), dict) else {})
+        if visible.get("summary"):
+            parts.append(f"<p>{_html(visible.get('summary'))}</p>")
+        if visible.get("endpoint"):
+            parts.append(
+                f"<p>Endpoint: <code>{_html(visible.get('endpoint'))}</code>"
+                + (f" &middot; observed {_html(visible.get('observed_at'))}"
+                   if visible.get("observed_at") else "") + "</p>")
+        if visible.get("reason"):
+            parts.append(
+                f"<p>Probe reason: {_html(visible.get('reason'))}</p>")
+        if visible.get("banner"):
+            parts.append(
+                f"<p>Banner/header evidence: {_html(visible.get('banner'))}</p>")
+        parts += _html_tls_block(visible.get("tls"))
+        parts += _html_http_block(visible.get("http"))
+        for finding in path.get("findings") or []:
+            if isinstance(finding, dict):
+                parts += _html_finding(finding)
+        parts.append("</article>")
+
+    if baseline:
+        parts.append("<h2>Baseline and exclusions</h2>")
+        accepted = [item for item in baseline.get("accepted") or []
+                    if isinstance(item, dict)]
+        unmatched = [item for item in baseline.get("unmatched") or []
+                     if isinstance(item, dict)]
+        parts.append(
+            f"<p>Accepted findings: {_html(baseline.get('accepted_count', len(accepted)))} "
+            f"(excluded from Jalur Masuk and fail-on); exception entries: "
+            f"{_html(baseline.get('entries', 0))}; unmatched entries: "
+            f"{_html(baseline.get('unmatched_count', len(unmatched)))}</p>")
+        sources = [item for item in baseline.get("sources") or []
+                   if isinstance(item, dict)]
+        if sources:
+            parts.append("<h4>Sources</h4>")
+            rows = [[
+                _html(item.get("type") or "-"),
+                _html(item.get("path") or "-"),
+                _html(item.get("entries", 0)),
+            ] for item in sources]
+            parts += _html_table(["Type", "Path", "Entries"], rows)
+        if accepted:
+            rows = []
+            for item in accepted:
+                source = str(item.get("source") or "-")
+                if item.get("source_file"):
+                    source += f": {item.get('source_file')}"
+                label = (item.get("title") or item.get("cve_id")
+                         or item.get("rule") or "finding")
+                rows.append([
+                    _html(item.get("endpoint") or "-"),
+                    _html(label),
+                    _html(item.get("confidence") or "-"),
+                    _html(source),
+                    _html(item.get("reason") or "-"),
+                ])
+            parts += _html_table(
+                ["Endpoint", "Finding", "Confidence", "Source", "Reason"],
+                rows)
+        if unmatched:
+            parts.append("<h4>Unmatched entries</h4>")
+            rows = [[
+                _html(item.get("rule") or "-"),
+                _html(item.get("host") or "*"),
+                _html(item.get("port") if item.get("port") is not None
+                      else "*"),
+                _html(item.get("reason") or ""),
+                _html(item.get("source") or "-"),
+            ] for item in unmatched]
+            parts += _html_table(
+                ["Rule", "Host", "Port", "Reason", "Source"], rows)
+
+    if notes:
+        parts.append("<h2>Notes</h2>")
+        parts += _html_lists(notes)
+
+    parts += ["</main>", "</body>", "</html>"]
+    return "\n".join(parts) + "\n"
+
+
+def write_html(report: Any, path) -> None:
+    """Write the standalone HTML report for a HostScanReport or payload."""
+    payload = (report.to_dict() if isinstance(report, HostScanReport)
+               else report)
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(render_html(payload), encoding="utf-8")
 
 
 # --------------------------------------------------------------------------- #
@@ -629,6 +1603,8 @@ def evaluate_fail_on(payload: Dict[str, Any], fail_on: str) -> Dict[str, Any]:
     total = 0
     for path in payload.get("entry_paths") or []:
         for finding in path.get("findings") or []:
+            if finding.get("accepted") or finding.get("suppression"):
+                continue
             total += 1
             if threshold and _finding_matches(finding, threshold):
                 hits += 1
@@ -844,6 +1820,40 @@ def _result_from_finding(finding: Dict[str, Any], path: Dict[str, Any],
     }
 
 
+def _accepted_sarif_result(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Build a suppressed SARIF result for one accepted finding."""
+    finding = item.get("finding")
+    if not isinstance(finding, dict) or not finding:
+        return None
+    rule_id = _finding_rule_id(finding)
+    path = {
+        "host": item.get("host") or "",
+        "ip": item.get("ip") or "",
+        "port": item.get("port"),
+        "protocol": item.get("protocol") or "tcp",
+        "service": item.get("service") or "",
+        "rank": item.get("entry_path_rank"),
+    }
+    result = _result_from_finding(finding, path, rule_id)
+    suppression = (finding.get("suppression")
+                   if isinstance(finding.get("suppression"), dict) else {})
+    reason = str(suppression.get("reason") or item.get("reason")
+                 or "Accepted in baseline or exceptions").strip()
+    source = str(suppression.get("source") or item.get("source") or "")
+    supp = {"kind": "external", "justification": reason[:1000]}
+    if source or item.get("source_file"):
+        supp["properties"] = {}
+        if source:
+            supp["properties"]["source"] = source
+        if item.get("source_file"):
+            supp["properties"]["source_file"] = str(item.get("source_file"))
+    result["suppressions"] = [supp]
+    result["properties"]["accepted"] = True
+    if source:
+        result["properties"]["baseline_source"] = source
+    return result
+
+
 def build_sarif(payload: Dict[str, Any]) -> Dict[str, Any]:
     """Build a SARIF 2.1.0 document from a host scan report dictionary."""
     rules: Dict[str, Dict[str, Any]] = {}
@@ -854,10 +1864,35 @@ def build_sarif(payload: Dict[str, Any]) -> Dict[str, Any]:
             if rule_id not in rules:
                 rules[rule_id] = _rule_from_finding(finding, rule_id)
             results.append(_result_from_finding(finding, path, rule_id))
+    active_count = len(results)
+    baseline = payload.get("baseline")
+    accepted = (baseline.get("accepted")
+                if isinstance(baseline, dict) else None)
+    accepted_count = 0
+    for item in accepted or []:
+        if not isinstance(item, dict):
+            continue
+        finding = item.get("finding")
+        if not isinstance(finding, dict) or not finding:
+            continue
+        rule_id = _finding_rule_id(finding)
+        if rule_id not in rules:
+            rules[rule_id] = _rule_from_finding(finding, rule_id)
+        result = _accepted_sarif_result(item)
+        if result is None:
+            continue
+        results.append(result)
+        accepted_count += 1
     invocation: Dict[str, Any] = {"executionSuccessful": True}
     generated = str(payload.get("generated_at") or "").strip()
     if generated:
         invocation["endTimeUtc"] = generated
+    run_properties: Dict[str, Any] = {
+        "target": str(payload.get("target") or ""),
+        "total_findings": active_count,
+    }
+    if accepted_count:
+        run_properties["accepted_findings"] = accepted_count
     return {
         "$schema": _SARIF_SCHEMA,
         "version": "2.1.0",
@@ -872,10 +1907,7 @@ def build_sarif(payload: Dict[str, Any]) -> Dict[str, Any]:
             },
             "results": results,
             "invocations": [invocation],
-            "properties": {
-                "target": str(payload.get("target") or ""),
-                "total_findings": len(results),
-            },
+            "properties": run_properties,
         }],
     }
 
