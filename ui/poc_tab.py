@@ -3,6 +3,8 @@
 Two result panes: findings and raw exchanges. Selecting a finding shows its
 write-up; selecting an exchange shows the request and response. Replay refetches
 the selected finding's URL so a payload can be tuned without rerunning a module.
+Replay is an active send, so it passes the same safety guard (ownership,
+scope, request limit and plan summary) before its single request leaves.
 
 The action row is packed from the bottom first, so it stays visible when the
 window is short and the trees shrink instead.
@@ -40,6 +42,8 @@ from core.display_trim import trim_result
 from core.http_client import HttpClient
 from core.scope import Scope, ScopeError
 from poc import profiles
+from poc.safety import (DEFAULT_MAX_REQUESTS, HARD_MAX_REQUESTS, GuardError,
+                        load_guard, plan_active, plan_replay)
 from .poc_ext import PocExt
 from poc.engine import PocEngine, PocOptions
 from poc.registry import PocRegistry
@@ -277,6 +281,18 @@ class PocTab(PocExt, ttk.Frame):
         ttk.Checkbutton(guard, text="No TLS verify",
                         variable=self.var_insecure).pack(side="left")
 
+        safety = self._row(self, (0, 6))
+        self.var_confirm = tk.BooleanVar(value=False)
+        self.chk_confirm = ttk.Checkbutton(
+            safety, text="I confirm I own or may test this target",
+            variable=self.var_confirm)
+        self.chk_confirm.pack(side="left")
+        ttk.Label(
+            safety,
+            text=(f"Active run: scope file required, request limit "
+                  f"{DEFAULT_MAX_REQUESTS} (max {HARD_MAX_REQUESTS})"),
+            foreground=FG_DIM).pack(side="left", padx=(10, 0))
+
         bottom = ttk.Frame(self)
         bottom.pack(side="bottom", fill="x", pady=(4, 0))
         ttk.Button(bottom, text="Replay", command=self.replay).pack(side="left")
@@ -487,9 +503,33 @@ class PocTab(PocExt, ttk.Frame):
             messagebox.showerror("PoC", "Pilih minimal satu modul.")
             return
 
+        dry_run = bool(self.var_dry_run.get())
+        try:
+            rate = self._int_or_none(self.var_rate.get())
+            max_requests = self._int_or_none(self.var_max.get())
+            module_budget = self._int_or_none(self.var_module_budget.get())
+            map_limit = self._int_or_none(self.var_map_limit.get())
+            spec_limit = self._int_or_none(self.var_spec_limit.get())
+        except ValueError as exc:
+            messagebox.showerror("PoC", str(exc))
+            return
+
         scope = None
         scope_path = self.var_scope.get().strip()
-        if scope_path:
+        guard = None
+        if not dry_run:
+            try:
+                guard = load_guard(
+                    confirmed=bool(self.var_confirm.get()),
+                    scope_path=scope_path,
+                    max_requests=max_requests,
+                    target=url)
+            except GuardError as exc:
+                messagebox.showerror("PoC safety", str(exc))
+                return
+            scope = guard.scope
+            max_requests = guard.max_requests
+        elif scope_path:
             try:
                 scope = Scope.from_file(scope_path, url)
             except ScopeError as exc:
@@ -533,26 +573,9 @@ class PocTab(PocExt, ttk.Frame):
                 messagebox.showerror("PoC", raw + " must be user:password")
                 return
 
-        try:
-            rate = self._int_or_none(self.var_rate.get())
-            max_requests = self._int_or_none(self.var_max.get())
-            module_budget = self._int_or_none(self.var_module_budget.get())
-            map_limit = self._int_or_none(self.var_map_limit.get())
-            spec_limit = self._int_or_none(self.var_spec_limit.get())
-        except ValueError as exc:
-            messagebox.showerror("PoC", str(exc))
-            return
-
-        self.tree.delete(*self.tree.get_children())
-        self.req_tree.delete(*self.req_tree.get_children())
-        self._items.clear()
-        self._exchanges.clear()
-        self.detail.delete("1.0", "end")
-
-        dry_run = bool(self.var_dry_run.get())
         host = url.split("//")[-1].split("/")[0].replace(":", "_")
-        self.artifacts_dir = (None if dry_run
-                              else Path("poc_out") / host)
+        artifacts_dir = (None if dry_run
+                         else Path("poc_out") / host)
 
         options = PocOptions(
             url=url,
@@ -580,10 +603,32 @@ class PocTab(PocExt, ttk.Frame):
             auto_login=auto,
             account_a=as_a,
             account_b=as_b,
-            artifacts_dir=self.artifacts_dir,
+            artifacts_dir=artifacts_dir,
             plugin_ids=module_ids,
             dry_run=dry_run,
         )
+
+        if guard is not None:
+            try:
+                _plan_report, summary = plan_active(
+                    self.registry, options, guard, module_ids,
+                    len(self.plugins))
+            except Exception as exc:
+                messagebox.showerror("PoC safety", "Plan failed: " + str(exc))
+                self.var_status.set("plan failed")
+                return
+            if not messagebox.askokcancel(
+                    "Confirm active PoC",
+                    summary + "\n\nStart active run?"):
+                self.var_status.set("cancelled before active run")
+                return
+
+        self.tree.delete(*self.tree.get_children())
+        self.req_tree.delete(*self.req_tree.get_children())
+        self._items.clear()
+        self._exchanges.clear()
+        self.detail.delete("1.0", "end")
+        self.artifacts_dir = artifacts_dir
 
         self.engine = PocEngine(self.registry)
         self.btn_run.config(state="disabled")
@@ -800,12 +845,33 @@ class PocTab(PocExt, ttk.Frame):
         self._replay_url(finding.method or "GET", finding.url)
 
     def _replay_url(self, method, url):
+        try:
+            max_requests = self._int_or_none(self.var_max.get())
+        except ValueError as exc:
+            messagebox.showerror("PoC", str(exc))
+            return
+        try:
+            guard = load_guard(
+                confirmed=bool(self.var_confirm.get()),
+                scope_path=self.var_scope.get().strip(),
+                max_requests=max_requests,
+                target=url)
+            summary = plan_replay(guard, method, url)
+        except GuardError as exc:
+            messagebox.showerror("PoC safety", str(exc))
+            self.var_status.set("replay refused")
+            return
+        if not messagebox.askokcancel(
+                "Confirm replay", summary + "\n\nSend this request?"):
+            self.var_status.set("cancelled before replay")
+            return
+        verb = str(method or "GET").strip().upper() or "GET"
         client = HttpClient(
             timeout=10.0, verify_tls=not self.var_insecure.get(), rate=0.0,
             max_requests=1, cookie=self.var_cookie.get())
         self.var_status.set("replaying " + url[:80])
         try:
-            result = client.request(method, url)
+            result = client.request(verb, url)
         finally:
             client.close()
         self._add_exchange(result)

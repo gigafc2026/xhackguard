@@ -5,6 +5,11 @@ requests to a target you own.
 
 ## Safety contract
 
+- Active runs need explicit target ownership confirmation, an explicit scope
+  allowlist that contains the target, and a bounded request limit. Dry-run mode
+  sends nothing and is exempt from these checks.
+- Before an active run sends a request, it prints a dry-run plan summary. In the
+  GUI the same summary opens in a confirmation dialog with OK / Cancel.
 - GET/HEAD/OPTIONS by default; POST/PUT/DELETE only with `--state-changing`.
 - The one exception is the login submit, which is a POST and runs whenever a
   login is configured, `--state-changing` or not.
@@ -45,21 +50,74 @@ Rules match `host + path`. A rule with a path is compared against that pair, so
 `!staging.example.com/logout` works while a bare `/logout` does not. Include the
 port when the target runs on one.
 
+For an active run the scope file is required, must contain at least one allow
+rule, and must allow the target URL. A deny-only or empty file is refused.
+
+## Active-mode safety guard
+
+Every active run (`--poc` without `--poc-dry-run`) passes through the same guard
+in the CLI and the GUI before the first request or scheme probe is sent:
+
+| Check | CLI | GUI | Refused when |
+|---|---|---|---|
+| Ownership confirmation | `--poc-confirm-owned` | tick `I confirm I own or may test this target` | missing |
+| Scope allowlist | `--scope FILE` | `Scope file` field | missing, unreadable, no allow rule, or target not allowed |
+| Request limit | `--max-requests N` | `Max req` field | less than 1 or above 500; default is 200 |
+| Plan summary | printed before the active run | confirmation dialog before the run | planning fails |
+
+The CLI prints the plan summary and then `Guard ok: starting active run.` The
+summary shows the target, ownership status, scope source and rule count, the
+request limit, selected modules, and up to 10 planned requests from a dry-run
+plan (the plan sends nothing). In the GUI, Cancel in the confirmation dialog
+stops before any request and keeps the old results on screen.
+
+A refused CLI run exits with code `2`, prints `guard error: ...` on stderr, and
+sends no request. Bare hosts are checked against the scope before the scheme
+resolution probe. The limit defaults to 200 even for profiles with a higher
+budget, and 500 is the hard maximum. `--poc-dry-run` does not need the guard
+flags.
+
+The guard also covers the two other active senders:
+
+- **GUI `Replay`** uses the same ownership checkbox, `Scope file` and `Max req`
+  fields. The selected finding or request URL must be allowed by the scope, and
+  the limit must be valid (empty means 200). A confirmation dialog titled
+  `Confirm replay` shows an `Active PoC plan (replay)` summary with the target,
+  method, scope, request limit and the one planned request. Cancel sends
+  nothing; OK sends exactly one request with a single-request client. The
+  status line shows `replay refused` or `cancelled before replay`.
+- **Active `--poc-follow`** (every mode except `--poc-follow list` / `ls`) needs
+  `--poc-confirm-owned`, `--scope FILE` and `--max-requests N` under the same
+  rules. Every follow-up URL is checked against the scope before sqlmap runs;
+  one out-of-scope target refuses the whole command with exit code `2` and no
+  request. sqlmap has no request cap of its own, so each follow-up step (one
+  sqlmap invocation) counts as one request and the limit caps the total steps:
+  `--follow-all` leaves later endpoints unrun, and `--follow-auto` stops
+  mid-chain when the limit is reached. Before sqlmap starts, the CLI prints an
+  `Active PoC plan (follow-up)` summary (target, ownership, scope, request
+  limit, action and up to 10 planned steps) and then
+  `Guard ok: starting active follow-up.` `--poc-follow list` stays read-only
+  and needs no guard flags.
+
 ## Running
 
 ```console
 $ python tests/fixtures/poc_server.py
 fixture listening on http://127.0.0.1:<port>/
 
-$ python main.py --poc http://127.0.0.1:<port>/ --profile safe --scope scope.txt
+$ python main.py --poc http://127.0.0.1:<port>/ --poc-confirm-owned \
+    --scope scope.txt --profile safe --max-requests 100
 ```
 
-`--poc` takes the base URL only. Everything else is optional and defaults to
-the profile. Useful limits when a target is fragile:
+`--poc` takes the base URL only. Every active example in this guide needs
+`--poc-confirm-owned --scope scope.txt`; add both flags when you copy a
+snippet, together with any other flags shown. Dry-run mode needs neither.
 
 | Flag | Effect |
 |---|---|
-| `--max-requests N` | hard budget for the whole run |
+| `--poc-confirm-owned` | confirm you own or have permission to test the target; required for active runs |
+| `--scope FILE` | scope allowlist; required for active runs and must allow the target |
+| `--max-requests N` | hard request cap for the whole run (active default 200, safety maximum 500) |
 | `--max-pages N` | crawl ceiling |
 | `--rate N` | requests per second |
 | `--http-timeout S` | per-request timeout |
@@ -82,6 +140,8 @@ A manual login URL still shows planned `GET` and `POST` requests. The request
 body is never printed or stored in `planned_requests`, so a password in `--as-a`
 does not appear in the output. A bare host is rejected in dry-run mode, because
 resolving its scheme would itself send a probe; pass an absolute `http(s)://` URL.
+Dry run is exempt from the active safety guard: it needs no ownership flag, no
+scope file and no request limit.
 
 Crawl links cannot be discovered without responses, so a dry run only plans the
 target URL. Add `--from-spec`, `--from-scan` or `--from-har` to plan requests for
@@ -230,8 +290,10 @@ A gate that fires on findings you already accepted gets switched off within a
 week. Record them once, then gate only on what is new:
 
 ```console
-$ python main.py --poc https://staging.example.com/ --write-baseline poc-baseline.json
 $ python main.py --poc https://staging.example.com/ \
+    --poc-confirm-owned --scope scope.txt --write-baseline poc-baseline.json
+$ python main.py --poc https://staging.example.com/ \
+    --poc-confirm-owned --scope scope.txt \
     --baseline poc-baseline.json --fail-on high
 ```
 
@@ -268,6 +330,7 @@ comparison.
 
 ```console
 $ python main.py --poc https://staging.example.com/ \
+    --poc-confirm-owned --scope scope.txt \
     --from-spec openapi.json --spec-limit 100
 ```
 
@@ -280,6 +343,7 @@ JSON only — convert YAML first. `--spec-limit` caps the route count.
 
 ```console
 $ python main.py --poc https://staging.example.com/ \
+    --poc-confirm-owned --scope scope.txt \
     --from-har session.har --har-limit 100
 ```
 
@@ -295,6 +359,7 @@ back to the crawler when crawling is allowed.
 
 ```console
 $ python main.py --poc https://staging.example.com/ \
+    --poc-confirm-owned --scope scope.txt \
     --from-scan report.json --map-root ./src
 ```
 
@@ -307,6 +372,7 @@ no route annotation (PHP, ASP, JSP) use their own path as the route. Pass
 
 ```console
 $ python main.py --poc https://staging.example.com/ \
+    --poc-confirm-owned --scope scope.txt \
     --login-url https://staging.example.com/login \
     --login-field user={user} --login-field pass={pass} \
     --as-a alice:secret --login-ok "Sign out"
@@ -328,7 +394,9 @@ and the rest of the run proceeds normally.
 ### Finding the form instead of naming it
 
 ```console
-$ python main.py --poc https://staging.example.com/ --auto-login --as-a alice:secret
+$ python main.py --poc https://staging.example.com/ \
+    --poc-confirm-owned --scope scope.txt \
+    --auto-login --as-a alice:secret
 ```
 
 `--auto-login` drops `--login-url` and looks for the form itself, in three
@@ -378,6 +446,7 @@ came from a guess is distinguishable from one that was configured.
 
 ```console
 $ python main.py --poc https://staging.example.com/ \
+    --poc-confirm-owned --scope scope.txt \
     --login-url https://staging.example.com/login \
     --as-a alice:secret --as-b bob:secret --idor-limit 30
 ```
@@ -391,7 +460,8 @@ refuse A while serving B, and endpoints both can read with different bodies.
 ## Out-of-band listener
 
 ```console
-$ python main.py --poc https://staging.example.com/ --oob \
+$ python main.py --poc https://staging.example.com/ \
+    --poc-confirm-owned --scope scope.txt --oob \
     --oob-advertise 203.0.113.10 --oob-port 8899
 ```
 
@@ -406,7 +476,8 @@ on another machine.
 ## Resume and cache
 
 ```console
-$ python main.py --poc https://staging.example.com/ --resume run.json
+$ python main.py --poc https://staging.example.com/ \
+    --poc-confirm-owned --scope scope.txt --resume run.json
 ```
 
 Completed modules are skipped, their responses are reused for `--cache-ttl`
@@ -417,7 +488,8 @@ after every module, so an interrupted run is resumable.
 ## CI gate
 
 ```console
-$ python main.py --poc https://staging.example.com/ --profile normal \
+$ python main.py --poc https://staging.example.com/ \
+    --poc-confirm-owned --profile normal \
     --scope scope.txt --baseline poc-baseline.json \
     --fail-on high --poc-sarif poc.sarif
 $ echo $?
@@ -428,14 +500,14 @@ The gate only trips on `confirmed` findings at or above the named severity that
 are absent from the baseline. `--fail-on none` never trips. Windows equivalent:
 
 ```bat
-python main.py --poc %TARGET% --fail-on high --poc-sarif poc.sarif
+python main.py --poc %TARGET% --poc-confirm-owned --scope scope.txt --fail-on high --poc-sarif poc.sarif
 if errorlevel 3 goto blocked
 ```
 
 GitHub Actions:
 
 ```yaml
-- run: python main.py --poc ${{ vars.TARGET }} --fail-on high --poc-sarif poc.sarif
+- run: python main.py --poc ${{ vars.TARGET }} --poc-confirm-owned --scope scope.txt --fail-on high --poc-sarif poc.sarif
 - uses: github/codeql-action/upload-sarif@v3
   if: always()
   with:
@@ -450,12 +522,23 @@ The PoC tab mirrors the flags above and adds a Requests pane:
   pane lists every planned request as `dry-run`, selecting one shows its request
   headers without the body, and `Replay` is disabled until a real run
 - planned dry-run requests are never sent and no artifacts are written
+- for an active run, tick `I confirm I own or may test this target`, fill
+  `Scope file`, and set `Max req` (empty means 200, maximum 500). The guard
+  refuses a missing checkbox, missing or non-matching scope file, or a limit
+  outside 1-500 with an error dialog and sends nothing
+- when the guard passes, a dry-run plan summary opens in a `Confirm active PoC`
+  dialog. OK starts the active run; Cancel stops before any request is sent and
+  keeps the previous results
 
 - `Auto` next to the login fields replaces the Login URL box; it still needs
   account A, and the manual URL wins if both are filled
 - the Requests pane lists every exchange; selecting one shows headers and body
 - `Replay` refetches the selected finding or request with a fresh single-request
-  client, so a payload can be tuned without rerunning a module
+  client, so a payload can be tuned without rerunning a module. It applies the
+  active guard first: tick the ownership checkbox, fill `Scope file` and set a
+  valid `Max req`. The selected URL must be allowed by the scope, and a
+  `Confirm replay` dialog shows the `Active PoC plan (replay)` summary before
+  the one request is sent; Cancel sends nothing
 - `Open artifacts` and `Export JSON` act on the finished run
 - the status line reports `login via manual` or `login via discovered`
 - stored bodies are trimmed to 8 KB and the pane keeps the newest 1500 rows,

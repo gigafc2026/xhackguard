@@ -37,6 +37,7 @@ COMPILE_TARGETS = [
     os.path.join(ROOT, "poc", "spec.py"),
     os.path.join(ROOT, "poc", "har.py"),
     os.path.join(ROOT, "poc", "target.py"),
+    os.path.join(ROOT, "poc", "safety.py"),
     os.path.join(ROOT, "poc", "creds.py"),
     os.path.join(ROOT, "poc", "exporters.py"),
     os.path.join(ROOT, "ui", "poc_tab.py"),

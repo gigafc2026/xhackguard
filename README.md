@@ -35,6 +35,7 @@ python main.py --hostscan TARGET --hostscan-cve --hostscan-cve-cache cve_cache
 python main.py --hostscan-diff host_out/old/host-report.json host_out/new/host-report.json --hostscan-out host_out/diff
 python main.py --hostscan-diff host_out/old/host-report.json host_out/new/host-report.json --hostscan-zip diff.zip
 python main.py --poc http://127.0.0.1:8000/ --poc-dry-run   # list planned requests, send nothing
+python main.py --poc http://127.0.0.1:8000/ --poc-confirm-owned --scope scope.txt --max-requests 200   # active PoC
 python main.py --list-plugins
 python main.py --self-test
 ```
@@ -77,7 +78,7 @@ artifact for each one.
 |---|---|
 | **Scan** | Target path, include/exclude globs, severity floor, per-module checkboxes, Run/Cancel |
 | **Findings** | Sortable, filterable list. Every row carries severity, title, `file:line`, category, CWE and confidence. Double-click for the full write-up |
-| **PoC** | Active verification against a running URL you own, with requests and artifacts. The `Dry run` checkbox lists planned requests and sends nothing (CLI: `--poc-dry-run`) |
+| **PoC** | Active verification against a running URL you own, with requests and artifacts. The `Dry run` checkbox lists planned requests and sends nothing (CLI: `--poc-dry-run`). Active runs need an ownership confirmation (`--poc-confirm-owned` or the GUI checkbox), a scope allowlist (`--scope FILE` or `Scope file`), and a request limit (default 200, max 500). A dry-run plan summary is printed or shown in a confirmation dialog before the first request. GUI `Replay` and active `--poc-follow` use the same guard: scope check, request limit and plan summary before sending (`--poc-follow list` stays read-only) |
 | **Host Scan** | External, read-only TCP connect scan and protocol banners. Optional CVE matching (NVD, CISA KEV, EPSS, vendor advisories) uses a local cache. Passive HTTP/HTTPS `GET /` checks report the page title, HTTPS redirect, security headers, cookie attributes, and version fingerprints. TLS certificates are also inspected over SMTP, POP3, and IMAP STARTTLS and PostgreSQL SSLRequest. Sub-tabs show **Open Ports**, **Jalur Masuk** cards (CVE and exposure for RDP, SMB, FTP, Telnet, HTTP/HTTPS, databases and more), **Accepted** findings from a baseline report or exception file, and the run log. Writes `host-report.json`, `host-report.md`, standalone `host-report.html`, `host-inventory.csv`, and the `host-report.zip` bundle (JSON, Markdown, HTML, CSV, SARIF) to the chosen output folder or `host_out/` |
 | **Host Diff** | Compare two existing `host-report.json` files without network access. Shows added, removed and changed ports, services, CVE, KEV and EPSS; optionally writes `host-diff.json`, `host-diff.md`, standalone `host-diff.html`, and `host-diff.zip`. `--hostscan-html FILE` and `--hostscan-zip FILE` work for scans and diffs |
 | **Modules** | Every discovered plugin, its version, category and load status. This is where you confirm a new feature is installed |

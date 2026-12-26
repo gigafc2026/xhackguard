@@ -28,7 +28,10 @@ Follow-up actions (databases, tables, columns, dump, SQL query) run on one
 finding through ``follow_up``. They skip ``--flush-session`` so sqlmap reuses
 the session saved by the first run and does not test the parameter again.
 ``auto_follow`` chains dbs, tables, columns and a bounded dump on one finding.
-Follow-up history is kept in ``follow-history.json`` next to the sqlmap
+Both accept an optional ``budget`` object (``take() -> bool``): each sqlmap
+invocation consumes one unit and is refused with ``LIMIT_REACHED`` when the
+budget is exhausted, so an active follow-up stays inside the guard request
+limit. Follow-up history is kept in ``follow-history.json`` next to the sqlmap
 artifacts, and every saved command has the cookie value redacted.
 """
 
@@ -78,6 +81,7 @@ AUTO_MAX_DBS = 2
 AUTO_MAX_TABLES = 3
 AUTO_MAX_ROWS = 25
 AUTO_MAX_COLUMNS = 30
+LIMIT_REACHED = "request limit reached"
 SQLMAP_PARAM_HINTS = tuple(dict.fromkeys(
     PARAM_HINTS.get("sqli", ()) + (
         "q", "s", "search", "query", "keyword", "keywords", "filter",
@@ -760,14 +764,20 @@ def _stream_follow(say, command: list, limit: int, cancel=None) -> tuple:
 def follow_up(url: str, action: str, value: str = "", *, cookie: str = "",
               headers=None, outdir=None, limit: int = None,
               log=None, where: str = "", rows: int = 0, start: int = 0,
-              cancel=None) -> dict:
-    """Run one follow-up action on a known URL, reusing sqlmap's session."""
+              cancel=None, budget=None) -> dict:
+    """Run one follow-up action on a known URL, reusing sqlmap's session.
+
+    When ``budget`` is given (an object with ``take() -> bool``), one
+    invocation consumes one unit and the step is refused when the budget is
+    exhausted, so a follow-up run stays inside the guard request limit.
+    """
     say = log or (lambda _message: None)
     base = _tool()
     label = FOLLOW_ACTIONS.get(action, action)
     empty = {"ok": False, "error": "", "command": [], "output": "",
              "rows": [], "lists": [], "file": "", "timed_out": False,
-             "cancelled": False, "label": label, "value": value or ""}
+             "cancelled": False, "label": label, "value": value or "",
+             "limit_reached": False}
     if not base:
         return dict(empty, error="sqlmap tidak ditemukan; isi Path sqlmap di "
                                   "tab PoC")
@@ -783,6 +793,10 @@ def follow_up(url: str, action: str, value: str = "", *, cookie: str = "",
                                  headers, where=where, rows=rows, start=start)
     except ValueError as exc:
         return dict(empty, error=str(exc))
+    if budget is not None and not budget.take():
+        say("sqlmap: request limit reached; follow-up stopped")
+        return dict(empty, error=LIMIT_REACHED, command=command,
+                    limit_reached=True)
     before = _csv_snapshot(folder)
     say("sqlmap: tindak lanjut " + label.lower() + " di " + url)
     try:
@@ -835,20 +849,25 @@ def auto_follow(url: str, *, cookie: str = "", headers=None, outdir=None,
                 start: int = 0, cancel=None, max_dbs: int = AUTO_MAX_DBS,
                 max_tables: int = AUTO_MAX_TABLES,
                 max_rows: int = AUTO_MAX_ROWS,
-                max_columns: int = AUTO_MAX_COLUMNS) -> dict:
+                max_columns: int = AUTO_MAX_COLUMNS, budget=None) -> dict:
     """Chain dbs, tables, columns and a bounded dump on one finding.
 
     System databases are skipped. At most ``max_dbs`` databases and
     ``max_tables`` tables are visited; each dump stops after ``rows`` rows
     (``max_rows`` when zero). The chain stops on cancel, timeout or error,
-    but ``steps`` keeps every attempt made so far.
+    but ``steps`` keeps every attempt made so far. When ``budget`` is given,
+    every step consumes one unit and the chain stops at the request limit.
     """
     steps = []
 
     def finish(ok: bool, error: str = "", cancelled: bool = False,
                timed_out: bool = False) -> dict:
+        limit_reached = any(
+            bool((step.get("result") or {}).get("limit_reached"))
+            for step in steps)
         return {"ok": ok, "error": error, "cancelled": cancelled,
-                "timed_out": timed_out, "steps": steps, "url": url}
+                "timed_out": timed_out, "steps": steps, "url": url,
+                "limit_reached": limit_reached}
 
     if cancel is not None and cancel.is_set():
         return finish(False, "dibatalkan", cancelled=True)
@@ -856,7 +875,8 @@ def auto_follow(url: str, *, cookie: str = "", headers=None, outdir=None,
     def run(action: str, value: str, dump_rows: int = 0) -> dict:
         result = follow_up(url, action, value, cookie=cookie, headers=headers,
                            outdir=outdir, limit=limit, log=log, where=where,
-                           rows=dump_rows, start=start, cancel=cancel)
+                           rows=dump_rows, start=start, cancel=cancel,
+                           budget=budget)
         steps.append({"action": action, "value": value, "result": result})
         return result
 

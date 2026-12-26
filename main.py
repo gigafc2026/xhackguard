@@ -7,7 +7,7 @@ Usage
     python main.py --scan PATH         # headless scan, print summary
     python main.py --scan PATH --html out.html
     python main.py --scan PATH --show-evidence
-    python main.py --poc URL           # active PoC verification
+    python main.py --poc URL --poc-confirm-owned --scope scope.txt  # active PoC
     python main.py --poc URL --poc-dry-run  # list planned requests, send nothing
     python main.py --hostscan HOST     # external host scan (stage 1)
     python main.py --hostscan-diff OLD NEW  # compare two host scan reports

@@ -50,6 +50,9 @@ def add_arguments(parser) -> None:
     group.add_argument("--poc-dry-run", action="store_true",
                        help="plan only: list the requests that would be sent "
                             "and send nothing")
+    group.add_argument("--poc-confirm-owned", action="store_true",
+                       help="confirm you own or have permission to test the "
+                            "target; required for active runs")
     group.add_argument("--creds", metavar="FILE",
                        help="credential store; fills login URL, user and cookie")
     group.add_argument("--poc-only", help="comma separated module ids to run")
@@ -58,7 +61,8 @@ def add_arguments(parser) -> None:
     group.add_argument("--poc-md", metavar="FILE", help="write Markdown results")
     group.add_argument("--poc-follow", metavar="FINDING",
                        help="run a sqlmap follow-up on a finding from poc-report.json "
-                            "(fingerprint, number, URL, or 'list')")
+                            "(fingerprint, number, URL, or 'list'); 'list' is "
+                            "read-only, active follow-ups need the safety guard")
     group.add_argument("--follow-action",
                        choices=["dbs", "tables", "columns", "dump", "query"],
                        default="dbs",
@@ -119,7 +123,9 @@ def add_arguments(parser) -> None:
                        default=profiles.DEFAULT_PROFILE,
                        help="pacing/reach preset (default: normal)")
     group.add_argument("--scope", metavar="FILE",
-                       help="scope file; URLs outside it are never requested")
+                       help="scope allowlist file; required for active runs "
+                            "and active --poc-follow; URLs outside it are "
+                            "never requested")
     group.add_argument("--resume", metavar="FILE",
                        help="state file; skip completed modules and reuse cache")
     group.add_argument("--no-cache", action="store_true",
@@ -143,7 +149,9 @@ def add_arguments(parser) -> None:
     group.add_argument("--map-limit", type=int, default=200,
                        help="maximum mapped URLs (default 200)")
     group.add_argument("--rate", type=float, default=None, help="requests per second")
-    group.add_argument("--max-requests", type=int, default=None)
+    group.add_argument("--max-requests", type=int, default=None,
+                       help="request cap for the whole run (active default "
+                            "200, safety maximum 500; also caps follow-up steps)")
     group.add_argument("--max-pages", type=int, default=None)
     group.add_argument("--module-budget", type=int, default=None,
                        help="request cap per module (default: a share of the budget)")
@@ -374,25 +382,29 @@ def _pick_columns(names, raw) -> list:
 
 
 def _follow_picker(sqlmap_plugin, url, outdir, cookie, headers, args, say,
-                   ask=None, cancel=None) -> dict:
+                   ask=None, cancel=None, budget=None) -> dict:
     """Interactive dbs -> tables -> columns -> dump picker for the CLI."""
     ask = ask or _ask
     steps = []
 
-    def result_dict(ok, error="", cancelled=False, timed_out=False):
+    def result_dict(ok, error="", cancelled=False, timed_out=False,
+                    limit_reached=False):
         return {"ok": ok, "error": error, "cancelled": cancelled,
-                "timed_out": timed_out, "steps": steps, "url": url}
+                "timed_out": timed_out, "steps": steps, "url": url,
+                "limit_reached": limit_reached}
 
     def stop(result):
         return result_dict(False, str(result.get("error") or "gagal"),
                            bool(result.get("cancelled")),
-                           bool(result.get("timed_out")))
+                           bool(result.get("timed_out")),
+                           bool(result.get("limit_reached")))
 
     def run(action, value, dump_rows=0):
         result = sqlmap_plugin.follow_up(
             url, action, value, cookie=cookie, headers=headers, outdir=outdir,
             where=args.follow_where or "", rows=dump_rows,
-            start=args.follow_start or 0, log=say, cancel=cancel)
+            start=args.follow_start or 0, log=say, cancel=cancel,
+            budget=budget)
         steps.append({"action": action, "value": value, "result": result})
         return result
 
@@ -545,14 +557,18 @@ def _print_session_step(action, result) -> None:
 
 
 def _follow_session(sqlmap_plugin, url, outdir, cookie, headers, args, say,
-                    ask=None, cancel=None) -> dict:
+                    ask=None, cancel=None, budget=None) -> dict:
     """Run several sqlmap follow-up actions interactively on one finding."""
     ask = ask or _ask
     steps = []
 
     def finish(ok, error="", cancelled=False, timed_out=False):
+        limit_reached = any(
+            bool((step.get("result") or {}).get("limit_reached"))
+            for step in steps)
         return {"ok": ok, "error": error, "cancelled": cancelled,
-                "timed_out": timed_out, "steps": steps, "url": url}
+                "timed_out": timed_out, "steps": steps, "url": url,
+                "limit_reached": limit_reached}
 
     if cancel is not None and cancel.is_set():
         return finish(False, "dibatalkan", cancelled=True)
@@ -594,14 +610,16 @@ def _follow_session(sqlmap_plugin, url, outdir, cookie, headers, args, say,
             chain = sqlmap_plugin.auto_follow(
                 url, cookie=cookie, headers=headers, outdir=outdir,
                 where=args.follow_where or "", rows=args.follow_rows or 0,
-                start=args.follow_start or 0, cancel=cancel, log=say)
+                start=args.follow_start or 0, cancel=cancel, log=say,
+                budget=budget)
             stopped = save_chain(chain)
             if stopped is not None:
                 return stopped
             continue
         if name in ("pick", "picker", "pilih"):
             chain = _follow_picker(sqlmap_plugin, url, outdir, cookie,
-                                   headers, args, say, ask=ask, cancel=cancel)
+                                   headers, args, say, ask=ask, cancel=cancel,
+                                   budget=budget)
             stopped = save_chain(chain)
             if stopped is not None:
                 return stopped
@@ -628,7 +646,8 @@ def _follow_session(sqlmap_plugin, url, outdir, cookie, headers, args, say,
         result = sqlmap_plugin.follow_up(
             url, name, value, cookie=cookie, headers=headers, outdir=outdir,
             where=args.follow_where or "", rows=args.follow_rows or 0,
-            start=args.follow_start or 0, log=say, cancel=cancel)
+            start=args.follow_start or 0, log=say, cancel=cancel,
+            budget=budget)
         steps.append({"action": name, "value": value, "result": result})
         _print_session_step(name, result)
         if not result.get("ok"):
@@ -645,11 +664,26 @@ def _poc_follow(args) -> int:
         from core.poc_api import finding_fingerprints
         from . import report as report_writer
         from . import retest as retest_mod
+        from . import safety as guard_mod
         from . import session_store
         from .plugins import sqlmap as sqlmap_plugin
     except Exception as exc:
         print(f"poc import failed: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
+
+    wanted = str(getattr(args, "poc_follow", "") or "").strip()
+    read_only_list = wanted.lower() in ("list", "ls")
+    guard = None
+    if not read_only_list:
+        try:
+            guard = guard_mod.load_guard(
+                confirmed=bool(getattr(args, "poc_confirm_owned", False)),
+                scope_path=getattr(args, "scope", "") or "",
+                max_requests=getattr(args, "max_requests", None),
+                target="")
+        except guard_mod.GuardError as exc:
+            print(f"guard error: {exc}", file=sys.stderr)
+            return 2
 
     folder = _follow_folder(args)
     if folder is None:
@@ -673,8 +707,7 @@ def _poc_follow(args) -> int:
 
     candidates = [finding for finding in report.findings
                   if sqlmap_plugin.is_followable(finding)]
-    wanted = str(args.poc_follow or "").strip()
-    if wanted.lower() in ("list", "ls"):
+    if read_only_list:
         for index, finding in enumerate(candidates, 1):
             print(f"{index:>3}  {finding.fingerprint()}  "
                   f"{finding.title}  {finding.url}")
@@ -727,6 +760,42 @@ def _poc_follow(args) -> int:
         targets = [target]
 
     session = session_store.load(folder)
+    contexts = []
+    for item in targets:
+        ctx = _follow_target_context(item, folder, args, session)
+        try:
+            guard.check_target(ctx["url"])
+        except guard_mod.GuardError as exc:
+            print(f"guard error: {exc}", file=sys.stderr)
+            return 2
+        contexts.append((item, ctx))
+
+    plan_steps = []
+    for _item, ctx in contexts:
+        if auto:
+            step_action, step_value = "auto", ""
+        elif pick:
+            step_action, step_value = "pick", ""
+        elif session_mode:
+            step_action, step_value = "session", ""
+        else:
+            step_action, step_value = action, value
+        plan_steps.append({"action": step_action, "value": step_value,
+                           "url": ctx["url"]})
+    if auto:
+        action_label = "auto chain (dbs -> tables -> columns -> dump)"
+    elif pick:
+        action_label = "picker (dbs -> tables -> columns -> dump)"
+    elif session_mode:
+        action_label = "interactive session"
+    else:
+        action_label = (f"{action} "
+                        f"({sqlmap_plugin.FOLLOW_ACTIONS.get(action, action)})")
+    print(guard_mod.follow_plan_summary(guard, plan_steps, action_label),
+          flush=True)
+    print("Guard ok: starting active follow-up.", flush=True)
+    budget = guard_mod.RequestBudget(guard.max_requests)
+
     new_findings = []
 
     def save_step(target_finding, target_outdir, step_action, step_value,
@@ -753,12 +822,14 @@ def _poc_follow(args) -> int:
             done = 0
             failed = 0
             stopped = ""
-            total = len(targets)
-            for index, item in enumerate(targets, 1):
+            total = len(contexts)
+            for index, (item, ctx) in enumerate(contexts, 1):
                 if cancel.is_set():
                     stopped = "cancelled"
                     break
-                ctx = _follow_target_context(item, folder, args, session)
+                if budget.exhausted:
+                    stopped = "limit"
+                    break
                 print(f"\n=== antrean {index}/{total}: {item.fingerprint()} "
                       f"{ctx['url']} ===")
                 item_steps = []
@@ -776,7 +847,8 @@ def _poc_follow(args) -> int:
                         headers=ctx["headers"], outdir=ctx["outdir"],
                         where=args.follow_where or "",
                         rows=args.follow_rows or 0,
-                        start=args.follow_start or 0, cancel=cancel, log=say)
+                        start=args.follow_start or 0, cancel=cancel, log=say,
+                        budget=budget)
                     for step in chain.get("steps") or []:
                         save_item_step(step.get("action", ""),
                                        step.get("value", ""),
@@ -786,11 +858,12 @@ def _poc_follow(args) -> int:
                     item_ok = bool(chain.get("ok"))
                     item_cancelled = bool(chain.get("cancelled"))
                     item_timed_out = bool(chain.get("timed_out"))
+                    item_limit = bool(chain.get("limit_reached"))
                 elif pick:
                     chain = _follow_picker(
                         sqlmap_plugin, ctx["url"], ctx["outdir"],
                         ctx["cookie"], ctx["headers"], args, say,
-                        cancel=cancel)
+                        cancel=cancel, budget=budget)
                     for step in chain.get("steps") or []:
                         save_item_step(step.get("action", ""),
                                        step.get("value", ""),
@@ -799,22 +872,28 @@ def _poc_follow(args) -> int:
                     item_ok = bool(chain.get("ok"))
                     item_cancelled = bool(chain.get("cancelled"))
                     item_timed_out = bool(chain.get("timed_out"))
+                    item_limit = bool(chain.get("limit_reached"))
                 else:
                     result = sqlmap_plugin.follow_up(
                         ctx["url"], action, value, cookie=ctx["cookie"],
                         headers=ctx["headers"], outdir=ctx["outdir"],
                         where=args.follow_where or "",
                         rows=args.follow_rows or 0,
-                        start=args.follow_start or 0, cancel=cancel, log=say)
+                        start=args.follow_start or 0, cancel=cancel, log=say,
+                        budget=budget)
                     save_item_step(action, value, result)
                     _print_session_step(action, result)
                     item_ok = bool(result.get("ok"))
                     item_cancelled = bool(result.get("cancelled"))
                     item_timed_out = bool(result.get("timed_out"))
+                    item_limit = bool(result.get("limit_reached"))
                 if item_cancelled or item_timed_out:
                     stopped = "cancelled" if item_cancelled else "timeout"
                     break
                 done += 1
+                if item_limit:
+                    stopped = "limit"
+                    break
                 if not item_ok:
                     failed += 1
             if cancel.is_set() and not stopped:
@@ -824,6 +903,11 @@ def _poc_follow(args) -> int:
                 print(f"\nantrean: dibatalkan ({done}/{total} endpoint)")
             elif stopped == "timeout":
                 print(f"\nantrean: timeout ({done}/{total} endpoint)")
+            elif stopped == "limit":
+                print(f"\nantrean: batas request tercapai "
+                      f"({done}/{total} endpoint)")
+                print(f"  request limit reached: {budget.used}/"
+                      f"{budget.limit} step(s) run")
             elif failed:
                 print(f"\nantrean: selesai, {failed} gagal "
                       f"({done}/{total} endpoint)")
@@ -835,7 +919,7 @@ def _poc_follow(args) -> int:
             touched = True
         else:
             target = targets[0]
-            ctx = _follow_target_context(target, folder, args, session)
+            ctx = contexts[0][1]
             url = ctx["url"]
             outdir = ctx["outdir"]
             cookie = ctx["cookie"]
@@ -843,7 +927,7 @@ def _poc_follow(args) -> int:
             if session_mode:
                 chain = _follow_session(
                     sqlmap_plugin, url, outdir, cookie, headers, args, say,
-                    cancel=cancel)
+                    cancel=cancel, budget=budget)
                 for step in chain.get("steps") or []:
                     save_step(target, outdir, step.get("action", ""),
                               step.get("value", ""),
@@ -857,12 +941,13 @@ def _poc_follow(args) -> int:
                         url, cookie=cookie, headers=headers, outdir=outdir,
                         where=args.follow_where or "",
                         rows=args.follow_rows or 0,
-                        start=args.follow_start or 0, cancel=cancel, log=say)
+                        start=args.follow_start or 0, cancel=cancel, log=say,
+                        budget=budget)
                     chain_title = "tindak lanjut otomatis"
                 else:
                     chain = _follow_picker(
                         sqlmap_plugin, url, outdir, cookie, headers, args, say,
-                        cancel=cancel)
+                        cancel=cancel, budget=budget)
                     chain_title = "picker tindak lanjut"
                 for step in chain.get("steps") or []:
                     save_step(target, outdir, step.get("action", ""),
@@ -876,7 +961,7 @@ def _poc_follow(args) -> int:
                     url, action, value, cookie=cookie, headers=headers,
                     outdir=outdir, where=args.follow_where or "",
                     rows=args.follow_rows or 0, start=args.follow_start or 0,
-                    cancel=cancel, log=say)
+                    cancel=cancel, log=say, budget=budget)
                 save_step(target, outdir, action, value, result)
                 label = result.get("label") or action
                 rows = result.get("rows") or []
@@ -972,6 +1057,7 @@ def cmd_poc(args) -> int:
         from core.scope import Scope, ScopeError
         from . import auth, crawler
         from . import creds as cred_store
+        from . import safety as guard_mod
         from . import exporters, report as report_writer
         from . import target as target_mod
         from .engine import PocEngine, PocOptions
@@ -1004,13 +1090,41 @@ def cmd_poc(args) -> int:
             print("dry-run error: --poc-dry-run cannot be combined with "
                   "--poc-follow", file=sys.stderr)
             return 2
+        wanted = str(getattr(args, "poc_follow", "") or "").strip().lower()
+        if wanted not in ("list", "ls") and not getattr(
+                args, "poc_confirm_owned", False):
+            print("guard error: " + guard_mod.CONFIRM_ERROR, file=sys.stderr)
+            return 2
         return _poc_follow(args)
+
+    guard = None
+    if not dry_run:
+        if not args.poc:
+            print("poc error: --poc URL is required for active mode",
+                  file=sys.stderr)
+            return 2
+        try:
+            guard = guard_mod.load_guard(
+                confirmed=bool(getattr(args, "poc_confirm_owned", False)),
+                scope_path=args.scope or "",
+                max_requests=args.max_requests,
+                target="" if target_mod.looks_bare(args.poc) else args.poc,
+            )
+        except guard_mod.GuardError as exc:
+            print(f"guard error: {exc}", file=sys.stderr)
+            return 2
 
     if args.poc and target_mod.looks_bare(args.poc):
         if dry_run:
             print("dry-run error: --poc needs an absolute http(s) URL; "
                   "no request was sent", file=sys.stderr)
             return 2
+        if guard is not None:
+            try:
+                guard.check_bare(args.poc)
+            except guard_mod.GuardError as exc:
+                print(f"guard error: {exc}", file=sys.stderr)
+                return 2
         try:
             args.poc, how = target_mod.normalize(
                 args.poc, timeout=args.http_timeout or 8.0,
@@ -1021,7 +1135,15 @@ def cmd_poc(args) -> int:
         print(f"target resolved: {args.poc} ({how} answered)")
 
     try:
-        scope = Scope.from_file(args.scope, args.poc) if args.scope else None
+        if guard is not None:
+            try:
+                guard = guard.with_target(args.poc)
+            except guard_mod.GuardError as exc:
+                print(f"guard error: {exc}", file=sys.stderr)
+                return 2
+            scope = guard.scope
+        else:
+            scope = Scope.from_file(args.scope, args.poc) if args.scope else None
     except ScopeError as exc:
         print(f"scope error: {exc}", file=sys.stderr)
         return 2
@@ -1105,7 +1227,8 @@ def cmd_poc(args) -> int:
         map_limit=args.map_limit,
         timeout=args.http_timeout,
         rate=args.rate,
-        max_requests=args.max_requests,
+        max_requests=(guard.max_requests if guard is not None
+                      else args.max_requests),
         max_pages=args.max_pages,
         module_budget=args.module_budget,
         workers=max(1, args.workers),
@@ -1144,6 +1267,17 @@ def cmd_poc(args) -> int:
     options, unknown = _build_options(PocOptions, values)
     if unknown:
         print("engine belum mengenal: " + ", ".join(unknown), file=sys.stderr)
+
+    if guard is not None:
+        try:
+            _plan_report, summary = guard_mod.plan_active(
+                registry, options, guard, options.plugin_ids, len(plugins))
+        except Exception as exc:
+            print(f"plan error: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 2
+        crawler.LEDGER.clear()
+        print(summary, flush=True)
+        print("Guard ok: starting active run.", flush=True)
 
     engine = PocEngine(registry)
     try:

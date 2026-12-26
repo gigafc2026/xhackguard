@@ -74,6 +74,7 @@ def main() -> int:
         for name, widget in (
                 ("poc run button", app.poc_tab.btn_run),
                 ("poc dry-run checkbox", app.poc_tab.btn_dry_run),
+                ("poc ownership checkbox", app.poc_tab.chk_confirm),
                 ("poc request tree", app.poc_tab.req_tree),
         ):
             if not widget.winfo_exists():

@@ -1109,6 +1109,8 @@ class AutoFollowCliTests(FakeSqlmapCase):
         self.folder = self.root / "poc_out" / "target"
         self.outdir = self.folder / "sqlmap"
         self.outdir.mkdir(parents=True)
+        self.scope = self.root / "scope.txt"
+        self.scope.write_text("target\n", "utf-8")
         self.parent = make_finding(extra={"sqlmap_url": self.URL,
                                           "sqlmap_out": str(self.outdir)})
         report = PocReport(target="http://target/",
@@ -1122,7 +1124,9 @@ class AutoFollowCliTests(FakeSqlmapCase):
         base = dict(poc=None, poc_out=str(self.folder), poc_follow="1",
                     follow_action="query", follow_value="", follow_where="",
                     follow_rows=4, follow_start=0, cookie="", header=[],
-                    follow_auto=True, poc_redact_sensitive=False)
+                    follow_auto=True, poc_redact_sensitive=False,
+                    poc_confirm_owned=True, scope=str(self.scope),
+                    max_requests=None)
         base.update(kw)
         return SimpleNamespace(**base)
 
@@ -1640,6 +1644,8 @@ class PickerCliTests(FakeSqlmapCase):
         self.folder = self.root / "poc_out" / "target"
         self.outdir = self.folder / "sqlmap"
         self.outdir.mkdir(parents=True)
+        self.scope = self.root / "scope.txt"
+        self.scope.write_text("target\n", "utf-8")
         self.parent = make_finding(extra={"sqlmap_url": self.URL,
                                           "sqlmap_out": str(self.outdir)})
         report = PocReport(target="http://target/",
@@ -1653,7 +1659,9 @@ class PickerCliTests(FakeSqlmapCase):
         base = dict(poc=None, poc_out=str(self.folder), poc_follow="1",
                     follow_action="dbs", follow_value="", follow_where="",
                     follow_rows=4, follow_start=0, cookie="", header=[],
-                    follow_auto=False, follow_pick=True)
+                    follow_auto=False, follow_pick=True,
+                    poc_confirm_owned=True, scope=str(self.scope),
+                    max_requests=None)
         base.update(kw)
         return SimpleNamespace(**base)
 
@@ -1759,6 +1767,8 @@ class FollowSessionCliTests(FakeSqlmapCase):
         self.folder = self.root / "poc_out" / "target"
         self.outdir = self.folder / "sqlmap"
         self.outdir.mkdir(parents=True)
+        self.scope = self.root / "scope.txt"
+        self.scope.write_text("target\n", "utf-8")
         self.parent = make_finding(extra={"sqlmap_url": self.URL,
                                           "sqlmap_out": str(self.outdir)})
         report = PocReport(target="http://target/",
@@ -1773,7 +1783,9 @@ class FollowSessionCliTests(FakeSqlmapCase):
                     follow_action="dbs", follow_value="", follow_where="",
                     follow_rows=4, follow_start=0, cookie="", header=[],
                     follow_auto=False, follow_pick=False, follow_all=False,
-                    follow_session=True, poc_redact_sensitive=False)
+                    follow_session=True, poc_redact_sensitive=False,
+                    poc_confirm_owned=True, scope=str(self.scope),
+                    max_requests=None)
         base.update(kw)
         return SimpleNamespace(**base)
 
@@ -1869,6 +1881,8 @@ class FollowBatchCliTests(FakeSqlmapCase):
         self.folder = self.root / "poc_out" / "target"
         self.outdir = self.folder / "sqlmap"
         self.outdir.mkdir(parents=True)
+        self.scope = self.root / "scope.txt"
+        self.scope.write_text("target\n", "utf-8")
         self.parents = []
         for url in ("http://target/item?id=1",
                     "http://target/search?q=hello",
@@ -1888,7 +1902,9 @@ class FollowBatchCliTests(FakeSqlmapCase):
                     follow_action="dbs", follow_value="", follow_where="",
                     follow_rows=4, follow_start=0, cookie="", header=[],
                     follow_auto=False, follow_pick=False, follow_all=True,
-                    follow_session=False, poc_redact_sensitive=False)
+                    follow_session=False, poc_redact_sensitive=False,
+                    poc_confirm_owned=True, scope=str(self.scope),
+                    max_requests=None)
         base.update(kw)
         return SimpleNamespace(**base)
 
@@ -2024,7 +2040,8 @@ class FollowCliFlagTests(unittest.TestCase):
 
     def test_follow_all_dispatches_without_poc_follow(self):
         from poc import cli
-        args = SimpleNamespace(list_poc=False, poc_follow=None, follow_all=True)
+        args = SimpleNamespace(list_poc=False, poc_follow=None, follow_all=True,
+                               poc_confirm_owned=True)
         with mock.patch.object(cli, "_poc_follow", return_value=0) as called:
             code = cli.cmd_poc(args)
         self.assertEqual(code, 0)
