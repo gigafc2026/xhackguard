@@ -36,6 +36,30 @@ IIS = ProductRef(
 LIGHTTPD = ProductRef(
     key="lighttpd:lighttpd", vendor="lighttpd", product="lighttpd",
     display="lighttpd")
+CADDY = ProductRef(
+    key="caddyserver:caddy", vendor="caddyserver", product="caddy",
+    display="Caddy")
+TOMCAT = ProductRef(
+    key="apache:tomcat", vendor="apache", product="tomcat",
+    display="Apache Tomcat")
+JETTY_ECLIPSE = ProductRef(
+    key="eclipse:jetty", vendor="eclipse", product="jetty",
+    display="Eclipse Jetty")
+JETTY_LEGACY = ProductRef(
+    key="mortbay:jetty", vendor="mortbay", product="jetty",
+    display="Jetty (legacy CPE)")
+OPENRESTY = ProductRef(
+    key="openresty:openresty", vendor="openresty", product="openresty",
+    display="OpenResty")
+WERKZEUG = ProductRef(
+    key="palletsprojects:werkzeug", vendor="palletsprojects",
+    product="werkzeug", display="Werkzeug")
+GUNICORN = ProductRef(
+    key="gunicorn:gunicorn", vendor="gunicorn", product="gunicorn",
+    display="Gunicorn")
+TORNADO = ProductRef(
+    key="tornadoweb:tornado", vendor="tornadoweb", product="tornado",
+    display="Tornado")
 
 _DISTRO_HINTS = (
     "ubuntu", "debian", "centos", "rhel", "red hat", "redhat", "fedora",
@@ -59,14 +83,30 @@ def products_for(service: ServiceInfo) -> List[ProductRef]:
     product = str(service.product or "").strip().lower()
     if name == "ssh" and product == "openssh":
         return [OPENSSH]
-    if product == "nginx" and name in ("http", "https"):
+    if name not in ("http", "https"):
+        return []
+    if product == "nginx":
         return [NGINX]
-    if product == "apache" and name in ("http", "https"):
+    if product == "apache":
         return [APACHE_HTTPD]
-    if product == "microsoft-iis" and name in ("http", "https"):
+    if product == "microsoft-iis":
         return [IIS]
-    if product == "lighttpd" and name in ("http", "https"):
+    if product == "lighttpd":
         return [LIGHTTPD]
+    if product == "caddy":
+        return [CADDY]
+    if product in ("tomcat", "apache tomcat", "apache-tomcat"):
+        return [TOMCAT]
+    if product == "jetty":
+        return [JETTY_ECLIPSE, JETTY_LEGACY]
+    if product == "openresty":
+        return [OPENRESTY]
+    if product == "werkzeug":
+        return [WERKZEUG]
+    if product == "gunicorn":
+        return [GUNICORN]
+    if product in ("tornadoserver", "tornado"):
+        return [TORNADO]
     return []
 
 

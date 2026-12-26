@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.parse
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parents[1]
@@ -16,6 +17,8 @@ if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
 import main  # noqa: E402
+from hostscan.cve.cache import CveCache  # noqa: E402
+from hostscan.cve.feeds import DEFAULT_EPSS_API  # noqa: E402
 from hostscan.cve.matcher import CveEngine  # noqa: E402
 from hostscan.models import (  # noqa: E402
     CONFIDENCE_HIGH,
@@ -111,6 +114,12 @@ class EngineSyncTests(unittest.TestCase):
         for name in ("nvd_f5_nginx.json", "vendor_nginx.json", "kev.json",
                      "epss.json"):
             self.assertTrue((self.cache_dir / name).is_file(), name)
+        epss_doc = json.loads(
+            (self.cache_dir / "epss.json").read_text(encoding="utf-8"))
+        self.assertEqual(sorted(epss_doc["entries"]), ["CVE-2026-123633"])
+        self.assertEqual(sorted(epss_doc["checked"]),
+                         ["CVE-2026-123633", "CVE-2026-99999"])
+        self.assertEqual(epss_doc["checked"]["CVE-2026-99999"], 2000.0)
         # The server is closed here: an offline engine must reuse the cache.
         offline = CveEngine(self.cache_dir, offline=True, now=2010.0,
                             fetcher=boom_fetcher, nvd_min_interval=0)
@@ -125,13 +134,124 @@ class EngineSyncTests(unittest.TestCase):
         self.assertEqual(offline.feed_status["vendor:nginx"]["status"],
                          "cache")
         self.assertEqual(offline.feed_status["kev"]["status"], "cache")
-        # CVE-2026-99999 has no EPSS row, so the cache is reported as
-        # partially stale in offline mode, but the known score stays attached.
-        self.assertEqual(offline.feed_status["epss"]["status"],
-                         "stale_cache")
-        self.assertIn("missing EPSS scores",
-                      offline.feed_status["epss"]["error"])
+        # CVE-2026-99999 has no EPSS row. The cache remembers that it was
+        # checked, so offline reuse is fresh rather than stale.
+        self.assertEqual(offline.feed_status["epss"]["status"], "cache")
+        self.assertEqual(offline.feed_status["epss"]["error"], "")
         self.assertIsNone(again.matches[1].epss)
+
+    def test_missing_epss_row_is_not_requested_again_per_service(self):
+        with FeedHTTPServer() as server:
+            engine = CveEngine(
+                self.cache_dir, offline=False, max_age_hours=24.0,
+                sources=server.sources(), now=3000.0, nvd_min_interval=0)
+            first = engine.assess_service(nginx_service("1.31.8"))
+            self.assertEqual([match.cve_id for match in first.matches],
+                             ["CVE-2026-123633", "CVE-2026-99999"])
+            self.assertEqual(len(server.requests_for("epss")), 1)
+            self.assertEqual(
+                server.requests_for("epss")[0]["query"]["cve"][0],
+                "CVE-2026-123633,CVE-2026-99999")
+            self.assertIsNone(first.matches[1].epss)
+            # A second service matches only CVE-2026-99999, which has no
+            # EPSS row. The remembered check prevents another API call.
+            second = engine.assess_service(nginx_service("1.30.8"))
+            self.assertEqual([match.cve_id for match in second.matches],
+                             ["CVE-2026-99999"])
+            self.assertIsNone(second.matches[0].epss)
+            self.assertEqual(len(server.requests_for("epss")), 1)
+            self.assertEqual(engine.feed_status["epss"]["status"], "cache")
+        epss_doc = json.loads(
+            (self.cache_dir / "epss.json").read_text(encoding="utf-8"))
+        self.assertEqual(sorted(epss_doc["entries"]), ["CVE-2026-123633"])
+        self.assertEqual(sorted(epss_doc["checked"]),
+                         ["CVE-2026-123633", "CVE-2026-99999"])
+        self.assertEqual(epss_doc["checked"]["CVE-2026-99999"], 3000.0)
+        offline = CveEngine(self.cache_dir, offline=True, now=3010.0,
+                            fetcher=boom_fetcher, nvd_min_interval=0)
+        again = offline.assess_service(nginx_service("1.31.8"))
+        self.assertEqual(offline.feed_status["epss"]["status"], "cache")
+        self.assertEqual(offline.feed_status["epss"]["error"], "")
+        self.assertIsNone(again.matches[1].epss)
+
+    def test_epss_checked_marker_is_persisted_and_expires(self):
+        calls = []
+
+        def fetcher(url, headers):
+            calls.append(url)
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+            ids = query.get("cve", [""])[0].split(",")
+            data = []
+            if "CVE-2099-0001" in ids:
+                data.append({"cve": "CVE-2099-0001", "epss": "0.5",
+                             "percentile": "0.9", "date": "2026-01-01"})
+            return json.dumps({"data": data}).encode("utf-8")
+
+        clock = {"now": 1000.0}
+        engine = CveEngine(
+            self.cache_dir, offline=False, now=lambda: clock["now"],
+            fetcher=fetcher, nvd_min_interval=0)
+        doc = engine.ensure_epss(["CVE-2099-0001", "CVE-2099-0002"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(sorted(doc["entries"]), ["CVE-2099-0001"])
+        self.assertEqual(doc["entries"]["CVE-2099-0001"]["score"], 0.5)
+        self.assertEqual(sorted(doc["checked"]),
+                         ["CVE-2099-0001", "CVE-2099-0002"])
+        self.assertEqual(doc["checked"]["CVE-2099-0002"], 1000.0)
+        self.assertEqual(engine.feed_status["epss"]["status"], "fetched")
+        self.assertEqual(engine.feed_status["epss"]["count"], 1)
+
+        # The same engine and a new engine instance reuse the marker.
+        engine.ensure_epss(["CVE-2099-0002"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(engine.feed_status["epss"]["status"], "cache")
+        clock["now"] = 1010.0
+        second = CveEngine(
+            self.cache_dir, offline=False, now=lambda: clock["now"],
+            fetcher=fetcher, nvd_min_interval=0)
+        second.ensure_epss(["CVE-2099-0001", "CVE-2099-0002"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(second.feed_status["epss"]["status"], "cache")
+
+        # After max age both the score and the "checked, absent" marker expire.
+        clock["now"] = 1000.0 + 2 * DAY
+        doc = second.ensure_epss(["CVE-2099-0001", "CVE-2099-0002"])
+        self.assertEqual(len(calls), 2)
+        query = urllib.parse.parse_qs(
+            urllib.parse.urlsplit(calls[1]).query)
+        self.assertEqual(query["cve"][0],
+                         "CVE-2099-0001,CVE-2099-0002")
+        self.assertEqual(doc["checked"]["CVE-2099-0002"], clock["now"])
+        self.assertEqual(doc["entries"]["CVE-2099-0001"]["fetched_at"],
+                         clock["now"])
+        self.assertEqual(second.feed_status["epss"]["status"], "fetched")
+        second.ensure_epss(["CVE-2099-0002"])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(second.feed_status["epss"]["status"], "cache")
+
+    def test_legacy_epss_cache_without_checked_markers_loads(self):
+        cache_dir = self.tmp / "legacy-cache"
+        cache = CveCache(cache_dir)
+        cache.write_epss({
+            "source": "first_epss", "source_url": DEFAULT_EPSS_API,
+            "fetched_at": 1000.0,
+            "entries": {
+                "CVE-2099-0001": {
+                    "score": 0.5, "percentile": 0.9,
+                    "date": "2026-01-01", "fetched_at": 1000.0,
+                },
+            },
+        })
+        engine = CveEngine(cache_dir, offline=True, now=1010.0,
+                           fetcher=boom_fetcher, nvd_min_interval=0)
+        doc = engine.ensure_epss(["CVE-2099-0001"])
+        self.assertEqual(engine.feed_status["epss"]["status"], "cache")
+        self.assertEqual(doc["checked"], {})
+        doc = engine.ensure_epss(["CVE-2099-0002"])
+        self.assertEqual(engine.feed_status["epss"]["status"], "stale_cache")
+        self.assertIn("no fresh EPSS check for 1 CVE(s)",
+                      engine.feed_status["epss"]["error"])
+        self.assertEqual(sorted(doc["entries"]), ["CVE-2099-0001"])
 
     def test_failed_refresh_uses_stale_cache_and_warns(self):
         prepare_cache(self.cache_dir, now=1000.0)

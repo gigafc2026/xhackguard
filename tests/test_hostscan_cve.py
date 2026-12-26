@@ -17,8 +17,16 @@ from hostscan.cve.cache import CveCache  # noqa: E402
 from hostscan.cve.feeds import parse_nginx_advisories  # noqa: E402
 from hostscan.cve.matcher import CveEngine, match_sort_key  # noqa: E402
 from hostscan.cve.products import (  # noqa: E402
+    CADDY,
+    GUNICORN,
+    JETTY_ECLIPSE,
+    JETTY_LEGACY,
     NGINX,
+    OPENRESTY,
     OPENSSH,
+    TOMCAT,
+    TORNADO,
+    WERKZEUG,
     has_distro_suffix,
     products_for,
 )
@@ -32,6 +40,7 @@ from hostscan.models import (  # noqa: E402
     PortResult,
     ServiceInfo,
 )
+from hostscan.probes import HttpObservation, service_from_http  # noqa: E402
 from tests.hostscan_cve_support import load_text, prepare_cache  # noqa: E402
 
 DAY = 86400.0
@@ -475,6 +484,135 @@ class EngineOfflineTests(unittest.TestCase):
                          "no service detected")
         self.assertEqual(engine.feed_status, {})
         self.assertFalse(empty_dir.exists())
+
+
+class ExpandedProductMapTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+
+    @staticmethod
+    def http_service(product, version, header=None, name="http"):
+        return ServiceInfo(
+            name=name, product=product, version=version,
+            confidence=CONFIDENCE_HIGH,
+            version_confidence=CONFIDENCE_HIGH if version else "none",
+            reason="HTTP Server header",
+            details={"server_header": header or f"{product}/{version}"})
+
+    def test_products_for_maps_additional_http_servers(self):
+        cases = [
+            (self.http_service("Caddy", "2.7.6"), [CADDY]),
+            (self.http_service("Caddy", "2.7.6", name="https"), [CADDY]),
+            (self.http_service("Apache Tomcat", "9.0.80"), [TOMCAT]),
+            (self.http_service("Tomcat", "9.0.80"), [TOMCAT]),
+            (self.http_service("Jetty", "9.4.53.v20231009",
+                               header="Jetty(9.4.53.v20231009)"),
+             [JETTY_ECLIPSE, JETTY_LEGACY]),
+            (self.http_service("openresty", "1.21.4.1"), [OPENRESTY]),
+            (self.http_service("Werkzeug", "2.0.3"), [WERKZEUG]),
+            (self.http_service("gunicorn", "20.1.0"), [GUNICORN]),
+            (self.http_service("TornadoServer", "6.3.3"), [TORNADO]),
+        ]
+        for service, expected in cases:
+            with self.subTest(product=service.product):
+                self.assertEqual(products_for(service), expected)
+        # Versionless banners and unrelated products stay unmapped.
+        self.assertEqual(products_for(self.http_service("Caddy", "")), [])
+        self.assertEqual(products_for(
+            self.http_service("Apache-Coyote", "1.1")), [])
+        self.assertEqual(products_for(
+            self.http_service("Caddy", "2.7.6", name="ssh")), [])
+
+    def test_banner_parser_feeds_product_map(self):
+        cases = [
+            ("Apache Tomcat/9.0.80", TOMCAT),
+            ("Tomcat/10.1.16", TOMCAT),
+            ("Jetty(9.4.53.v20231009)", JETTY_ECLIPSE),
+            ("Jetty/9.4.53.v20231009", JETTY_ECLIPSE),
+            ("Caddy/2.7.6", CADDY),
+            ("openresty/1.21.4.1", OPENRESTY),
+            ("Werkzeug/2.0.3 Python/3.9.7", WERKZEUG),
+            ("gunicorn/20.1.0", GUNICORN),
+            ("TornadoServer/6.3.3", TORNADO),
+        ]
+        for header, expected in cases:
+            with self.subTest(header=header):
+                obs = HttpObservation(version="1.1", status=200,
+                                      reason="OK", headers={"server": header})
+                info = service_from_http(obs)
+                self.assertIn(expected, products_for(info))
+        # The default Caddy banner has no version and must not be matched.
+        info = service_from_http(HttpObservation(
+            version="1.1", status=200, reason="OK",
+            headers={"server": "Caddy"}))
+        self.assertEqual(info.version, "")
+        self.assertEqual(info.version_confidence, "none")
+        self.assertEqual(products_for(info), [])
+
+    def test_engine_matches_caddy_tomcat_and_jetty_from_cache(self):
+        cache_dir = self.tmp / "cache"
+        cache = CveCache(cache_dir)
+
+        def doc_for(ref, cve_id, start, end):
+            entry = {
+                "criteria": (f"cpe:2.3:a:{ref.vendor}:{ref.product}:*"
+                             ":*:*:*:*:*:*:*"),
+                "version": "*",
+                "version_start_including": start,
+                "version_start_excluding": "",
+                "version_end_including": "",
+                "version_end_excluding": end,
+                "conditional": False,
+            }
+            return {
+                "source": "nvd", "vendor": ref.vendor,
+                "product": ref.product, "fetched_at": 1000.0,
+                "count": 1,
+                "cves": [{
+                    "id": cve_id,
+                    "description": f"{ref.display} fixture",
+                    "affected": [entry], "references": [],
+                    "vendor_advisories": [],
+                }],
+            }
+
+        cache.write_product(
+            CADDY, doc_for(CADDY, "CVE-2099-1001", "2.5.0", "2.8.0"))
+        cache.write_product(
+            TOMCAT, doc_for(TOMCAT, "CVE-2099-1002", "9.0.0", "9.0.90"))
+        cache.write_product(
+            JETTY_ECLIPSE,
+            doc_for(JETTY_ECLIPSE, "CVE-2099-1003", "9.4.0", "9.4.54"))
+        cache.write_product(
+            JETTY_LEGACY,
+            doc_for(JETTY_LEGACY, "CVE-2099-1004", "", "7.0.0"))
+        engine = CveEngine(cache_dir, offline=True, now=1010.0,
+                           fetcher=boom_fetcher, nvd_min_interval=0)
+        caddy = engine.assess_service(
+            self.http_service("Caddy", "2.7.6"))
+        self.assertTrue(caddy.checked)
+        self.assertEqual(caddy.product, "caddyserver:caddy")
+        self.assertEqual(match_ids(caddy), ["CVE-2099-1001"])
+        self.assertEqual(caddy.matches[0].confidence, CONFIDENCE_HIGH)
+        tomcat = engine.assess_service(
+            self.http_service("Apache Tomcat", "9.0.80"))
+        self.assertEqual(tomcat.product, "apache:tomcat")
+        self.assertEqual(match_ids(tomcat), ["CVE-2099-1002"])
+        jetty = engine.assess_service(self.http_service(
+            "Jetty", "9.4.53.v20231009",
+            header="Jetty(9.4.53.v20231009)"))
+        self.assertEqual(jetty.product, "eclipse:jetty, mortbay:jetty")
+        self.assertEqual(match_ids(jetty), ["CVE-2099-1003"])
+        self.assertEqual(engine.feed_status["nvd:caddyserver:caddy"]["status"],
+                         "cache")
+        self.assertEqual(engine.feed_status["nvd:apache:tomcat"]["status"],
+                         "cache")
+        self.assertEqual(engine.feed_status["nvd:eclipse:jetty"]["status"],
+                         "cache")
+        self.assertEqual(engine.feed_status["nvd:mortbay:jetty"]["status"],
+                         "cache")
 
 
 class ReportCveTests(unittest.TestCase):

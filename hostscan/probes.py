@@ -256,11 +256,31 @@ def parse_http_response(raw: bytes) -> Optional[HttpObservation]:
     )
 
 
+_SERVER_SLASH_RE = re.compile(
+    r"^([A-Za-z][A-Za-z0-9._-]*(?:\s+[A-Za-z][A-Za-z0-9._-]*)*)"
+    r"\s*/\s*([^\s()]+)")
+_SERVER_PAREN_RE = re.compile(
+    r"^([A-Za-z][A-Za-z0-9._-]*(?:\s+[A-Za-z][A-Za-z0-9._-]*)*)"
+    r"\s*\(\s*([^()\s]+)\s*\)")
+
+
 def parse_server_header(value: str):
-    """Split a Server header into (product, version)."""
+    """Split a Server header into (product, version).
+
+    Handles ``Product/1.2``, multi-word products such as
+    ``Apache Tomcat/9.0.80`` and parenthesized Jetty banners such as
+    ``Jetty(9.4.53.v20231009)``. A value without a version returns an empty
+    version string so callers keep version confidence at ``none``.
+    """
     text = str(value or "").strip()
     if not text:
         return "", ""
+    match = _SERVER_SLASH_RE.match(text)
+    if match:
+        return match.group(1).strip(), match.group(2).strip()
+    match = _SERVER_PAREN_RE.match(text)
+    if match:
+        return match.group(1).strip(), match.group(2).strip()
     token = text.split()[0]
     if "/" in token:
         product, version = token.split("/", 1)

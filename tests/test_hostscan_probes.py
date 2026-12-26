@@ -124,6 +124,27 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(probes.parse_server_header("cloudflare"), ("cloudflare", ""))
         self.assertEqual(probes.parse_server_header(""), ("", ""))
 
+    def test_parse_server_header_multi_word_and_parenthesized(self):
+        self.assertEqual(probes.parse_server_header("Apache Tomcat/9.0.80"),
+                         ("Apache Tomcat", "9.0.80"))
+        self.assertEqual(
+            probes.parse_server_header("Apache Tomcat/10.1.16 (Ubuntu)"),
+            ("Apache Tomcat", "10.1.16"))
+        self.assertEqual(
+            probes.parse_server_header("Jetty(9.4.53.v20231009)"),
+            ("Jetty", "9.4.53.v20231009"))
+        self.assertEqual(probes.parse_server_header("Jetty/12.0.5"),
+                         ("Jetty", "12.0.5"))
+        self.assertEqual(probes.parse_server_header("Caddy"), ("Caddy", ""))
+        self.assertEqual(probes.parse_server_header("Caddy/2.7.6"),
+                         ("Caddy", "2.7.6"))
+        self.assertEqual(
+            probes.parse_server_header("Werkzeug/2.0.3 Python/3.9.7"),
+            ("Werkzeug", "2.0.3"))
+        self.assertEqual(
+            probes.parse_server_header("TornadoServer/6.3.3"),
+            ("TornadoServer", "6.3.3"))
+
     def test_parse_http_response(self):
         raw = (b"HTTP/1.1 200 OK\r\nServer: nginx/1.24.0\r\n"
                b"X-Powered-By: PHP/8.2\r\n\r\nbody")
@@ -153,6 +174,19 @@ class HttpTests(unittest.TestCase):
         self.assertTrue(requests[0].startswith(b"HEAD / HTTP/1.0\r\n"))
         self.assertIn(b"Host: vps.example.com\r\n", requests[0])
         self.assertIn(b"User-Agent: XHackGuard-HostScan/1.0", requests[0])
+
+    def test_probe_http_reads_jetty_parenthesized_version(self):
+        response = (b"HTTP/1.1 200 OK\r\n"
+                    b"Server: Jetty(9.4.53.v20231009)\r\n"
+                    b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+        with RawTCPServer(http_handler(response)) as server:
+            info = probes.probe_http("127.0.0.1", server.port, timeout=1.0)
+        self.assertEqual(info.product, "Jetty")
+        self.assertEqual(info.version, "9.4.53.v20231009")
+        self.assertEqual(info.confidence, CONFIDENCE_HIGH)
+        self.assertEqual(info.version_confidence, CONFIDENCE_HIGH)
+        self.assertEqual(info.details["server_header"],
+                         "Jetty(9.4.53.v20231009)")
 
     def test_http_without_server_header_still_has_service_confidence(self):
         response = b"HTTP/1.0 403 Forbidden\r\nContent-Length: 0\r\n\r\n"

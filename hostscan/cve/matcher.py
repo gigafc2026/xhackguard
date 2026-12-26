@@ -603,12 +603,17 @@ class CveEngine:
         if self._epss_doc is _UNSET:
             cached = self._read_cache(self.cache.read_epss, key)
             if isinstance(cached, dict) and isinstance(cached.get("entries"), dict):
+                if not isinstance(cached.get("checked"), dict):
+                    cached["checked"] = {}
                 if cached.get("fetched_at") is None:
                     stamps = []
                     for entry in cached["entries"].values():
                         if (isinstance(entry, dict)
                                 and isinstance(entry.get("fetched_at"), (int, float))):
                             stamps.append(float(entry["fetched_at"]))
+                    for stamp in cached["checked"].values():
+                        if isinstance(stamp, (int, float)):
+                            stamps.append(float(stamp))
                     cached["fetched_at"] = max(stamps) if stamps else None
                 if not cached.get("source_url"):
                     cached["source_url"] = source_url
@@ -619,25 +624,42 @@ class CveEngine:
                     "source_url": source_url,
                     "fetched_at": None,
                     "entries": {},
+                    "checked": {},
                 }
         doc = self._epss_doc
         entries = doc["entries"]
+        checked = doc["checked"]
 
-        def entry_fresh(entry: Any) -> bool:
-            if not isinstance(entry, dict) or entry.get("fetched_at") is None:
+        def stamp_fresh(value: Any) -> bool:
+            if value is None:
                 return False
             try:
-                return (self._now() - float(entry["fetched_at"])) <= self.max_age
+                return (self._now() - float(value)) <= self.max_age
             except (TypeError, ValueError):
                 return False
 
-        missing = [cve for cve in ids if not entry_fresh(entries.get(cve))]
+        def result_fresh(cve: str) -> bool:
+            entry = entries.get(cve)
+            if isinstance(entry, dict):
+                return stamp_fresh(entry.get("fetched_at"))
+            # A remembered "checked, no EPSS row" marker is fresh too.
+            return cve in checked and stamp_fresh(checked.get(cve))
+
+        missing = [cve for cve in ids if not result_fresh(cve)]
         if missing and not self.offline:
             try:
-                fetched = fetch_epss(missing, self._http_get,
-                                     base_url=source_url, now=self._now())
-                entries.update(fetched)
                 stamp = self._now()
+                fetched = fetch_epss(missing, self._http_get,
+                                     base_url=source_url, now=stamp)
+                for cve in missing:
+                    entry = fetched.get(cve)
+                    if isinstance(entry, dict):
+                        entries[cve] = entry
+                    else:
+                        # No EPSS row: remember the check and drop any stale
+                        # score left from an earlier fetch.
+                        entries.pop(cve, None)
+                    checked[cve] = stamp
                 doc["fetched_at"] = stamp
                 doc["source_url"] = source_url
                 self._write_cache(
@@ -648,7 +670,7 @@ class CveEngine:
             except Exception as exc:
                 error = f"{type(exc).__name__}: {exc}"
                 self._record_feed(
-                    key, "stale_cache" if entries else "error",
+                    key, "stale_cache" if (entries or checked) else "error",
                     count=len(entries), fetched_at=doc.get("fetched_at"),
                     source_url=source_url, error=error)
                 self._warn(
@@ -656,10 +678,11 @@ class CveEngine:
                     f"({error})")
         elif missing and self.offline:
             self._record_feed(
-                key, "stale_cache" if entries else "missing",
+                key, "stale_cache" if (entries or checked) else "missing",
                 count=len(entries), fetched_at=doc.get("fetched_at"),
                 source_url=source_url,
-                error=f"offline and missing EPSS scores for {len(missing)} CVE(s)")
+                error=("offline and no fresh EPSS check for "
+                       f"{len(missing)} CVE(s)"))
         else:
             self._record_feed(
                 key, "cache", count=len(entries),

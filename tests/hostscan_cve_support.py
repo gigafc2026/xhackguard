@@ -183,6 +183,7 @@ def prepare_cache(cache_dir, *, now: float = None,
     """Write normalized fixture docs into a CveCache (offline test setup)."""
     stamp = float(now if now is not None else time.time())
     cache = CveCache(cache_dir)
+    checked_ids = set()
     for ref, name in (
         (OPENSSH, "nvd_openbsd_openssh.json"),
         (NGINX, "nvd_f5_nginx.json"),
@@ -190,12 +191,12 @@ def prepare_cache(cache_dir, *, now: float = None,
     ):
         doc = normalize_nvd_payload(load_json(name), ref, fetched_at=stamp)
         cache.write_product(ref, doc)
-    cache.write_kev(parse_kev_payload(load_json("kev.json"), fetched_at=stamp))
+        checked_ids.update(record["id"] for record in doc["cves"])
+    kev_doc = parse_kev_payload(load_json("kev.json"), fetched_at=stamp)
+    cache.write_kev(kev_doc)
+    checked_ids.update(kev_doc["vulnerabilities"])
     entries = parse_epss_payload(load_json("epss.json"), fetched_at=stamp)
-    cache.write_epss({
-        "source": "first_epss", "source_url": DEFAULT_EPSS_API,
-        "fetched_at": stamp, "entries": entries,
-    })
+    checked_ids.update(entries)
     if vendor:
         nginx_adv = parse_nginx_advisories(load_text("nginx_advisories.html"))
         cache.write_vendor("nginx", {
@@ -203,10 +204,19 @@ def prepare_cache(cache_dir, *, now: float = None,
             "fetched_at": stamp, "count": len(nginx_adv),
             "advisories": nginx_adv,
         })
+        checked_ids.update(nginx_adv)
         apache_adv = parse_apache_advisories(load_json("apache_advisories.json"))
         cache.write_vendor("apache_httpd", {
             "source": "vendor_apache_httpd", "source_url": "fixture://apache",
             "fetched_at": stamp, "count": len(apache_adv),
             "advisories": apache_adv,
         })
+        checked_ids.update(apache_adv)
+    # Simulate a cache written after EPSS was checked for all known CVEs,
+    # including CVEs without an EPSS row (e.g. CVE-2026-99999).
+    checked = {cve: stamp for cve in sorted(checked_ids)}
+    cache.write_epss({
+        "source": "first_epss", "source_url": DEFAULT_EPSS_API,
+        "fetched_at": stamp, "entries": entries, "checked": checked,
+    })
     return cache
