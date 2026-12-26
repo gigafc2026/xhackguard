@@ -152,7 +152,8 @@ class HttpClient:
         """Narrow the budget to ``requests`` more requests, keeping the old one."""
         with self._lock:
             self._budget_stack.append(self.max_requests)
-            self.max_requests = self.count + max(1, int(requests))
+            self.max_requests = min(
+                self.max_requests, self.count + max(1, int(requests)))
 
     def pop_budget(self) -> None:
         with self._lock:

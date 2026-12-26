@@ -6,6 +6,16 @@ captcha boleh diulang karena tidak mengunci.
 
 Semua kegagalan bersifat lunak: fungsi mengembalikan Session dengan catatan,
 tidak pernah melempar, sehingga PoC tetap bisa jalan sebagai tamu.
+
+Scope dan budget
+----------------
+Bila ``scope`` diberikan, setiap URL (browser, token, login, PIN, captcha,
+dan redirect) diperiksa lebih dulu; URL di luar scope tidak pernah dikirim.
+Bila ``budget`` diberikan (objek dengan ``take() -> bool``), setiap request
+memakai satu unit. ``Session.requests`` mencatat request yang benar-benar
+dicoba, ``blocked`` catat yang ditolak scope, dan ``limit_reached`` menandai
+budget yang habis. ``plan_requests`` membuat daftar langkah yang sama untuk
+ringkasan rencana tanpa mengirim apa pun.
 """
 from __future__ import annotations
 
@@ -49,11 +59,37 @@ class Session:
     pin_ok: bool = False
     pin_len: int = gate_mod.DEFAULT_PIN_LEN
     gate_url: str = ""
+    requests: int = 0
+    blocked: int = 0
+    limit_reached: bool = False
 
     def track(self, url: str) -> None:
         netloc = urlsplit(url).netloc.lower()
         if netloc and netloc not in self.hosts:
             self.hosts.append(netloc)
+
+
+def plan_requests(url: str, account: str = "", scope=None) -> list:
+    """Deterministic bootstrap requests in the order prepare() makes them.
+
+    Browser warm sends one navigation to the target. With an account, the
+    token fetch and the conventional login POST paths follow. Gate steps
+    (PIN and captcha) depend on the live response and are not listed here;
+    they still pass the same scope check and budget during the run.
+    """
+    text = str(url or "").strip()
+    if not text:
+        return []
+    base = text.rstrip("/")
+    steps = [{"method": "GET", "url": text, "step": "browser"}]
+    if account and ":" in account:
+        steps.append({"method": "GET", "url": base + "/", "step": "token"})
+        for path in LOGIN_PATHS:
+            steps.append({"method": "POST", "url": base + path,
+                          "step": "login"})
+    if scope is not None:
+        steps = [step for step in steps if scope.allows(step["url"])]
+    return steps
 
 
 def _ctx():
@@ -63,7 +99,33 @@ def _ctx():
     return ctx
 
 
-def _request(url, cookie="", ua=UA, body=None, headers=None):
+class _ScopeRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse a redirect whose target leaves the scope."""
+
+    def __init__(self, scope):
+        self.scope = scope
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if self.scope is not None and not self.scope.allows(newurl):
+            raise urllib.error.HTTPError(
+                newurl, code, "redirect out of scope", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _request(url, cookie="", ua=UA, body=None, headers=None, *,
+             scope=None, budget=None, session=None):
+    if scope is not None and not scope.allows(url):
+        if session is not None:
+            session.blocked += 1
+            session.note = "out of scope: " + url
+        return 0, {}, b""
+    if budget is not None and not budget.take():
+        if session is not None:
+            session.limit_reached = True
+            session.note = "request limit reached"
+        return 0, {}, b""
+    if session is not None:
+        session.requests += 1
     h = {"User-Agent": ua,
          "Accept": "text/html,application/json;q=0.9,*/*;q=0.8",
          "Accept-Language": "en-US,en;q=0.9",
@@ -73,8 +135,10 @@ def _request(url, cookie="", ua=UA, body=None, headers=None):
     h.update(headers or {})
     req = urllib.request.Request(url, data=body, headers=h,
                                  method="POST" if body else "GET")
-    opener = urllib.request.build_opener(
-        urllib.request.HTTPSHandler(context=_ctx()))
+    handlers = [urllib.request.HTTPSHandler(context=_ctx())]
+    if scope is not None:
+        handlers.append(_ScopeRedirect(scope))
+    opener = urllib.request.build_opener(*handlers)
     try:
         with opener.open(req, timeout=25) as resp:
             return resp.status, dict(resp.headers), resp.read(300_000)
@@ -103,25 +167,55 @@ def save_pin(host: str, pin: str) -> None:
         pass
 
 
-def _token(base: str, cookie: str, ua: str) -> str:
-    _, _, body = _request(base + "/", cookie, ua)
+def _token(base: str, cookie: str, ua: str, *, scope=None, budget=None,
+           session=None) -> str:
+    _, _, body = _request(base + "/", cookie, ua, scope=scope,
+                          budget=budget, session=session)
     match = re.search(rb'name="csrf-token" content="([^"]+)"', body)
     return match.group(1).decode() if match else ""
 
 
-def warm(url: str, headless: bool = True) -> Session:
+def warm(url: str, headless: bool = True, *, scope=None, budget=None) -> Session:
     """Buka target di browser, tunggu challenge, baca gerbang dari DOM."""
     session = Session()
+    if scope is not None and not scope.allows(url):
+        session.blocked += 1
+        session.note = "target out of scope: " + url
+        return session
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
         session.note = "playwright tidak terpasang"
         return session
+    if budget is not None and not budget.take():
+        session.limit_reached = True
+        session.note = "request limit reached"
+        return session
+    session.requests += 1
 
     pw = sync_playwright().start()
     browser = pw.chromium.launch(headless=headless)
     try:
         context = browser.new_context(viewport={"width": 1366, "height": 900})
+        if scope is not None:
+            def _route(route):
+                target_url = route.request.url
+                if (target_url.startswith(("http://", "https://"))
+                        and not scope.allows(target_url)):
+                    session.blocked += 1
+                    try:
+                        route.abort()
+                    except Exception:
+                        pass
+                    return
+                try:
+                    route.continue_()
+                except Exception:
+                    pass
+            try:
+                context.route("**/*", _route)
+            except Exception:
+                pass
         page = context.new_page()
         page.goto(url, wait_until="domcontentloaded", timeout=60000)
         for _ in range(40):
@@ -170,14 +264,18 @@ def _login_headers(base: str, token: str) -> dict:
 
 
 def _try_login(base: str, session: Session, user: str, password: str,
-               token: str) -> str:
+               token: str, *, scope=None, budget=None) -> str:
     """Kirim kredensial. Kembalikan path yang menjawab, atau string kosong."""
     for path in LOGIN_PATHS:
+        if session.limit_reached:
+            break
         body = json.dumps({"entered_login": user,
                            "entered_password": password}).encode()
         status, headers, resp = _request(base + path, session.cookie,
                                          session.user_agent, body,
-                                         _login_headers(base, token))
+                                         _login_headers(base, token),
+                                         scope=scope, budget=budget,
+                                         session=session)
         gate = gate_mod.from_json(status, resp)
         if gate.kind == gate_mod.UNKNOWN and any(b in resp.lower() for b in BAD_MARKERS):
             continue
@@ -189,13 +287,14 @@ def _try_login(base: str, session: Session, user: str, password: str,
 
 
 def _submit_pin(base: str, session: Session, login_path: str,
-                pin: str) -> bool:
+                pin: str, *, scope=None, budget=None) -> bool:
     if not gate_mod.valid_pin(pin, session.pin_len):
         session.note = (f"PIN harus {session.pin_len} digit angka, "
                         f"tidak dikirim supaya percobaan tidak terbuang")
         return False
 
-    token = _token(base, session.cookie, session.user_agent)
+    token = _token(base, session.cookie, session.user_agent, scope=scope,
+                   budget=budget, session=session)
     headers = _login_headers(base, token)
     paths = []
     if "ceklogin" in login_path:
@@ -204,9 +303,12 @@ def _submit_pin(base: str, session: Session, login_path: str,
 
     for path in paths:
         for key in PIN_KEYS[:2]:
+            if session.limit_reached:
+                break
             body = json.dumps({key: pin}).encode()
             status, resp_headers, resp = _request(
-                base + path, session.cookie, session.user_agent, body, headers)
+                base + path, session.cookie, session.user_agent, body, headers,
+                scope=scope, budget=budget, session=session)
             gate = gate_mod.from_json(status, resp)
             if gate.kind == gate_mod.NONE and gate.ok:
                 session.gate = gate
@@ -223,7 +325,8 @@ def _submit_pin(base: str, session: Session, login_path: str,
 
 
 def _solve_captcha(base: str, session: Session, login_path: str,
-                   user: str, password: str, token: str, ask) -> bool:
+                   user: str, password: str, token: str, ask, *,
+                   scope=None, budget=None) -> bool:
     if ask is None:
         session.note = "captcha dibutuhkan, tidak ada penjawab"
         return False
@@ -231,7 +334,11 @@ def _solve_captcha(base: str, session: Session, login_path: str,
     image_url = session.gate.captcha_image
     if not image_url:
         for path in CAPTCHA_PATHS:
-            status, _, blob = _request(base + path, session.cookie, session.user_agent)
+            if session.limit_reached:
+                break
+            status, _, blob = _request(base + path, session.cookie,
+                                       session.user_agent, scope=scope,
+                                       budget=budget, session=session)
             if status == 200 and blob[:4] not in (b"<!DO", b"<htm"):
                 image_url = base + path
                 break
@@ -240,7 +347,12 @@ def _solve_captcha(base: str, session: Session, login_path: str,
         return False
 
     _, _, blob = _request(image_url, session.cookie, session.user_agent,
-                          headers={"Accept": "image/*"})
+                          headers={"Accept": "image/*"}, scope=scope,
+                          budget=budget, session=session)
+    if not blob and (session.blocked or session.limit_reached):
+        session.note = ("request limit reached" if session.limit_reached
+                        else "captcha image out of scope")
+        return False
     answer = (ask(image_url, blob) or "").strip()
     if not answer:
         session.note = "captcha kosong"
@@ -251,7 +363,9 @@ def _solve_captcha(base: str, session: Session, login_path: str,
     body = json.dumps(payload).encode()
     status, headers, resp = _request(base + login_path, session.cookie,
                                      session.user_agent, body,
-                                     _login_headers(base, token))
+                                     _login_headers(base, token),
+                                     scope=scope, budget=budget,
+                                     session=session)
     gate = gate_mod.from_json(status, resp)
     session.gate = gate
     session.track(headers.get("Location", "") or base)
@@ -263,19 +377,34 @@ def _solve_captcha(base: str, session: Session, login_path: str,
 
 
 def prepare(url: str, account: str = "", pin: str = "",
-            ask=None, headless: bool = True) -> Session:
+            ask=None, headless: bool = True, *, scope=None,
+            budget=None) -> Session:
     """Sesi siap pakai: cookie dari browser, login, lalu gerbang apa pun."""
     base = url.rstrip("/")
-    session = warm(base, headless=headless)
+    if scope is not None and not scope.allows(url):
+        session = Session()
+        session.blocked += 1
+        session.note = "target out of scope: " + url
+        return session
+    session = warm(url, headless=headless, scope=scope, budget=budget)
     if not account or ":" not in account:
+        return session
+    if session.note.startswith("target out of scope"):
         return session
 
     user, _, password = account.partition(":")
-    token = _token(base, session.cookie, session.user_agent)
-    login_path = _try_login(base, session, user, password, token)
+    token = _token(base, session.cookie, session.user_agent, scope=scope,
+                   budget=budget, session=session)
+    login_path = _try_login(base, session, user, password, token,
+                            scope=scope, budget=budget)
 
     if not login_path:
-        session.note = session.note or "semua percobaan login gagal"
+        if session.limit_reached:
+            session.note = "request limit reached"
+        elif session.blocked:
+            session.note = f"blocked by scope: {session.blocked} request(s)"
+        else:
+            session.note = session.note or "semua percobaan login gagal"
         return session
 
     if session.gate.kind == gate_mod.NONE and session.gate.ok:
@@ -287,11 +416,13 @@ def prepare(url: str, account: str = "", pin: str = "",
         session.pin_len = session.gate.pin_len
         if not pin:
             pin = load_pin(urlsplit(base).netloc)
-        _submit_pin(base, session, login_path, pin)
+        _submit_pin(base, session, login_path, pin, scope=scope,
+                    budget=budget)
         return session
 
     if session.gate.kind == gate_mod.CAPTCHA:
-        _solve_captcha(base, session, login_path, user, password, token, ask)
+        _solve_captcha(base, session, login_path, user, password, token, ask,
+                       scope=scope, budget=budget)
         return session
 
     session.note = "gerbang tidak dikenal: " + session.gate.detail

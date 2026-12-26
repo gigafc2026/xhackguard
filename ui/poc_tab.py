@@ -43,7 +43,7 @@ from core.http_client import HttpClient
 from core.scope import Scope, ScopeError
 from poc import profiles
 from poc.safety import (DEFAULT_MAX_REQUESTS, HARD_MAX_REQUESTS, GuardError,
-                        load_guard, plan_active, plan_replay)
+                        RequestBudget, load_guard, plan_active, plan_replay)
 from .poc_ext import PocExt
 from poc.engine import PocEngine, PocOptions
 from poc.registry import PocRegistry
@@ -601,6 +601,7 @@ class PocTab(PocExt, ttk.Frame):
             login_url=login_url or None,
             login_fields=fields,
             auto_login=auto,
+            browser_bootstrap=True,
             account_a=as_a,
             account_b=as_b,
             artifacts_dir=artifacts_dir,
@@ -648,11 +649,29 @@ class PocTab(PocExt, ttk.Frame):
             self.queue.put(("log", "bootstrap tidak tersedia: " + str(exc)))
             return
         self.queue.put(("log", "menyiapkan sesi..."))
+        budget = None
+        if getattr(options, "max_requests", None) is not None:
+            budget = RequestBudget(options.max_requests)
         try:
-            session = bootstrap.prepare(options.url, options.account_a)
+            session = bootstrap.prepare(
+                options.url, options.account_a,
+                scope=getattr(options, "scope", None), budget=budget)
         except Exception as exc:
             self.queue.put(("log", "bootstrap gagal: " + str(exc)))
             return
+        used = max(int(getattr(budget, "used", 0) or 0),
+                   int(getattr(session, "requests", 0) or 0))
+        if budget is not None:
+            options.max_requests = max(0, budget.limit - used)
+            self.queue.put(("log", f"bootstrap requests: {used}, remaining "
+                                   f"{options.max_requests}"))
+        else:
+            self.queue.put(("log", f"bootstrap requests: {used}"))
+        if getattr(session, "blocked", 0):
+            self.queue.put(("log", "bootstrap blocked by scope: "
+                                   + str(session.blocked)))
+        if getattr(session, "limit_reached", False):
+            self.queue.put(("log", "bootstrap request limit reached"))
         if session.user_agent:
             options.headers = {"User-Agent": session.user_agent}
         if session.cookie:

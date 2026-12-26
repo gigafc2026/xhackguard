@@ -125,6 +125,7 @@ class PocOptions:
     login_fail: str = ""
     login_json: bool = False
     auto_login: bool = False
+    browser_bootstrap: bool = False
     account_a: str = ""
     account_b: str = ""
     require_login: bool = True
@@ -228,9 +229,13 @@ class PocEngine:
             return [Endpoint(url=options.url)]
 
         log("Crawling endpoints inside scope...")
-        endpoints = crawl(self.client, options.url,
-                          max_pages=int(options.max_pages or 40),
-                          allow_external=options.allow_external, scope=scope)
+        try:
+            endpoints = crawl(self.client, options.url,
+                              max_pages=int(options.max_pages or 40),
+                              allow_external=options.allow_external, scope=scope)
+        except BudgetExceeded:
+            log("crawl stopped: request budget exhausted")
+            endpoints = [Endpoint(url=options.url)]
         log(f"{len(endpoints)} endpoint(s) collected")
         return endpoints
 
@@ -344,12 +349,63 @@ class PocEngine:
         report.login_source = "discovered"
         return self._spec_from_form(form, options)
 
+    def _plan_http_steps(self, http: HttpClient, scope: Scope, steps,
+                         log: Callable[[str], None], label: str) -> int:
+        """Record planned GET/POST steps, honoring scope and the budget."""
+        planned = 0
+        for step in steps or []:
+            method = str(step.get("method") or "GET").upper()
+            url = str(step.get("url") or "")
+            if not url:
+                continue
+            if not scope.allows(url):
+                log(f"Dry run: {label} request out of scope skipped: "
+                    f"{method} {url}")
+                continue
+            try:
+                if method == "POST":
+                    http.post(url, data=b"")
+                else:
+                    http.get(url)
+            except BudgetExceeded:
+                log(f"Dry run: request limit reached while planning {label}")
+                break
+            planned += 1
+        return planned
+
     def _plan_login(self, options: PocOptions, http: HttpClient,
                     scope: Scope, log: Callable[[str], None],
                     report: PocReport) -> None:
-        """Record the login page and submit as planned requests only."""
+        """Record bootstrap, discovery and login traffic as planned only."""
+        if getattr(options, "browser_bootstrap", False):
+            from . import bootstrap as bootstrap_mod
+
+            steps = bootstrap_mod.plan_requests(options.url,
+                                                options.account_a)
+            planned = self._plan_http_steps(
+                http, scope, steps, log, "bootstrap")
+            if planned:
+                report.login_source = report.login_source or "bootstrap"
+                log(f"Dry run: bootstrap planned {planned} request(s); "
+                    "browser warm, token and login candidates")
+            else:
+                log("Dry run: bootstrap has no in-scope request to plan")
         if not options.login_url:
-            log("Dry run: auto-login discovery skipped (needs a live page)")
+            if not options.auto_login:
+                return
+            steps = login_form.plan_discovery(options.url)
+            planned = self._plan_http_steps(
+                http, scope, steps, log, "auto-login discovery")
+            if planned:
+                report.login_source = report.login_source or "discovered"
+                if options.account_a:
+                    report.login = "planned"
+                log(f"Dry run: auto-login discovery planned {planned} "
+                    "request(s); login submit and gate steps follow the "
+                    "live form and share the same limit")
+            else:
+                log("Dry run: auto-login discovery has no in-scope "
+                    "request to plan")
             return
         spec = auth.LoginSpec(
             url=options.login_url, fields=list(options.login_fields),
@@ -358,7 +414,11 @@ class PocEngine:
         if not scope.allows(spec.url):
             log("Dry run: login URL is out of scope; no login request planned")
             return
-        http.get(spec.url)
+        try:
+            http.get(spec.url)
+        except BudgetExceeded:
+            log("Dry run: request limit reached while planning login page")
+            return
         if not options.account_a:
             log("Dry run: no account A; login submit not planned")
             return
@@ -368,8 +428,12 @@ class PocEngine:
         except auth.AuthError as exc:
             log(f"Dry run: login fields invalid: {exc}")
             return
-        http.request(spec.method or "POST", spec.url, data=body,
-                     headers={"Content-Type": content_type})
+        try:
+            http.request(spec.method or "POST", spec.url, data=body,
+                         headers={"Content-Type": content_type})
+        except BudgetExceeded:
+            log("Dry run: request limit reached while planning login submit")
+            return
         report.login = "planned"
         log("Dry run: login submit planned; request body and hidden "
             "fields are not shown")
@@ -387,11 +451,13 @@ class PocEngine:
             return True, None, ""
 
         user_b, pass_b = auth.split_credentials(options.account_b)
+        total = (options.max_requests if options.max_requests is not None
+                 else 400)
         session_b = HttpClient(
             timeout=options.timeout or 10.0,
             verify_tls=options.verify_tls,
             rate=options.rate or 0.0,
-            max_requests=min(120, (options.max_requests or 400) // 3),
+            max_requests=min(120, max(0, int(total) // 3)),
             headers=options.headers,
             scope=scope,
             retries=options.retries,
@@ -458,7 +524,8 @@ class PocEngine:
             verify_tls=options.verify_tls,
             follow_redirects=bool(options.follow_redirects),
             rate=options.rate or 0.0,
-            max_requests=options.max_requests or 400,
+            max_requests=(options.max_requests if options.max_requests is not None
+                          else 400),
             headers=options.headers,
             cookie=options.cookie,
             scope=scope,
@@ -535,12 +602,16 @@ class PocEngine:
                         log(f"OOB failed: {type(exc).__name__}: {exc}")
                         oob = None
 
-            if options.login_url or options.auto_login:
+            needs_login = bool(options.login_url or options.auto_login
+                               or getattr(options, "browser_bootstrap", False))
+            if needs_login:
                 if options.dry_run:
                     self._plan_login(options, http, scope, log, report)
                 else:
-                    spec = self._resolve_login(options, http, scope, log,
-                                               report)
+                    spec = None
+                    if options.login_url or options.auto_login:
+                        spec = self._resolve_login(options, http, scope, log,
+                                                   report)
                     if spec is not None:
                         ok_a, session_b, reason = self._login(
                             spec, options, http, scope, log, config)
@@ -614,6 +685,11 @@ class PocEngine:
             log(f"login aborted: {exc}")
             report.results.append(PocResult(
                 plugin_id="auth", plugin_name="auth", ok=False, error=str(exc)))
+        except BudgetExceeded as exc:
+            log(f"request budget exhausted: {exc}")
+            report.results.append(PocResult(
+                plugin_id="engine", plugin_name="engine", ok=False,
+                error=f"request budget exhausted: {exc}"))
         finally:
             report.requests = http.count
             report.blocked = http.blocked

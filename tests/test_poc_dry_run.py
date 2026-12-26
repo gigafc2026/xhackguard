@@ -12,6 +12,7 @@ import threading
 import unittest
 from pathlib import Path
 from unittest import mock
+from urllib.parse import urlsplit
 
 BASE = Path(__file__).resolve().parents[1]
 if str(BASE) not in sys.path:
@@ -218,7 +219,7 @@ class EngineDryRunTests(unittest.TestCase):
         self.assertNotIn("secret123", "\n".join(logs))
         self.assertIn("plan", "\n".join(logs))
 
-    def test_engine_dry_run_auto_login_is_not_discovered(self):
+    def test_engine_dry_run_auto_login_plans_discovery_without_network(self):
         registry = _registry()
         with _CountingServer() as (server, url):
             logs = []
@@ -229,12 +230,102 @@ class EngineDryRunTests(unittest.TestCase):
                     auto_login=True, account_a="alice:secret123"),
                 on_log=logs.append)
             self.assertEqual(server.hits, [])
-            self.assertIn("auto-login discovery skipped",
-                          "\n".join(logs))
-            planned_urls = [item["url"] for item in report.planned_requests]
-            self.assertIn(url, planned_urls)
-            self.assertFalse(any("login" in plan for plan in planned_urls))
-            self.assertNotIn("secret123", json.dumps(report.to_dict()))
+        joined = "\n".join(logs)
+        self.assertIn("auto-login discovery planned", joined)
+        planned = [(item["method"], item["url"])
+                   for item in report.planned_requests]
+        origin = url.rstrip("/")
+        self.assertIn(("GET", url), planned)
+        self.assertIn(("GET", origin + "/login"), planned)
+        self.assertIn(("GET", origin + "/signin"), planned)
+        self.assertIn(("GET", origin + "/sign-in"), planned)
+        self.assertEqual(report.login_source, "discovered")
+        self.assertEqual(report.login, "planned")
+        dumped = json.dumps(report.to_dict())
+        self.assertNotIn("secret123", dumped)
+        self.assertNotIn("secret123", joined)
+
+    def test_engine_dry_run_auto_login_respects_scope(self):
+        registry = _registry()
+        with _CountingServer() as (server, url):
+            host = urlsplit(url).netloc
+            scope = Scope.parse([host, "!re:login"], target=url)
+            logs = []
+            report = PocEngine(registry).run(
+                PocOptions(
+                    url=url, rate=0, max_requests=20, dry_run=True,
+                    scope=scope, plugin_ids=["poc.headers"],
+                    soft404=False, crawl=False, auto_login=True,
+                    account_a="alice:secret123"),
+                on_log=logs.append)
+            self.assertEqual(server.hits, [])
+        planned = [item["url"] for item in report.planned_requests]
+        self.assertNotIn(url + "login", planned)
+        self.assertIn(url + "signin", planned)
+        self.assertIn("auto-login discovery request out of scope skipped: "
+                      "GET " + url + "login", "\n".join(logs))
+
+    def test_engine_dry_run_auto_login_respects_request_limit(self):
+        registry = _registry()
+        with _CountingServer() as (server, url):
+            logs = []
+            report = PocEngine(registry).run(
+                PocOptions(
+                    url=url, rate=0, max_requests=2, dry_run=True,
+                    plugin_ids=["poc.headers"], soft404=False, crawl=False,
+                    auto_login=True, account_a="alice:secret123"),
+                on_log=logs.append)
+            self.assertEqual(server.hits, [])
+        planned = [item["url"] for item in report.planned_requests]
+        self.assertEqual(planned, [url, url + "login"])
+        self.assertIn("request limit reached while planning auto-login "
+                      "discovery", "\n".join(logs))
+
+    def test_engine_dry_run_bootstrap_plans_steps_and_respects_scope(self):
+        registry = _registry()
+        with _CountingServer() as (server, url):
+            host = urlsplit(url).netloc
+            scope = Scope.parse([host, "!re:/login$"], target=url)
+            logs = []
+            report = PocEngine(registry).run(
+                PocOptions(
+                    url=url, rate=0, max_requests=20, dry_run=True,
+                    scope=scope, plugin_ids=["poc.headers"],
+                    soft404=False, crawl=False, browser_bootstrap=True,
+                    account_a="alice:secret123"),
+                on_log=logs.append)
+            self.assertEqual(server.hits, [])
+        origin = url.rstrip("/")
+        planned = [(item["method"], item["url"])
+                   for item in report.planned_requests]
+        self.assertIn(("GET", url), planned)
+        self.assertIn(("POST", origin + "/json/post/ceklogin"), planned)
+        self.assertIn(("POST", origin + "/ceklogin"), planned)
+        self.assertNotIn(("POST", origin + "/login"), planned)
+        self.assertNotIn(("POST", origin + "/auth/login"), planned)
+        self.assertEqual(report.login_source, "bootstrap")
+        self.assertIn("bootstrap planned", "\n".join(logs))
+        self.assertIn("bootstrap request out of scope skipped: POST "
+                      + origin + "/login", "\n".join(logs))
+        self.assertNotIn("secret123", json.dumps(report.to_dict()))
+
+    def test_engine_dry_run_bootstrap_respects_request_limit(self):
+        registry = _registry()
+        with _CountingServer() as (server, url):
+            logs = []
+            report = PocEngine(registry).run(
+                PocOptions(
+                    url=url, rate=0, max_requests=2, dry_run=True,
+                    plugin_ids=["poc.headers"], soft404=False, crawl=False,
+                    browser_bootstrap=True, account_a="alice:secret123"),
+                on_log=logs.append)
+            self.assertEqual(server.hits, [])
+        planned = [(item["method"], item["url"])
+                   for item in report.planned_requests]
+        self.assertEqual(len(planned), 2)
+        self.assertEqual(planned, [("GET", url), ("GET", url)])
+        self.assertIn("request limit reached while planning bootstrap",
+                      "\n".join(logs))
 
     def test_engine_dry_run_reports_out_of_scope_target_without_network(self):
         registry = _registry()
@@ -302,6 +393,34 @@ class PocDryRunCliTests(unittest.TestCase):
         self.assertIn(f"GET     {url}login", printed)
         self.assertIn(f"POST    {url}login", printed)
         self.assertIn("login submit planned", printed)
+        self.assertNotIn("secret123", printed)
+        self.assertNotIn("secret123", errors)
+
+    def test_cli_dry_run_auto_login_plans_scope_and_limit(self):
+        with _CountingServer() as (server, url):
+            with tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                host = urlsplit(url).netloc
+                scope = folder / "scope.txt"
+                scope.write_text(host + "\n!re:login\n", encoding="utf-8")
+                out = folder / "poc-out"
+                code, printed, errors = self._run([
+                    "--poc", url, "--poc-dry-run",
+                    "--poc-only", "poc.headers", "--no-soft404",
+                    "--no-crawl", "--rate", "0",
+                    "--max-requests", "2", "--scope", str(scope),
+                    "--auto-login", "--as-a", "alice:secret123",
+                    "--poc-out", str(out),
+                ])
+                self.assertEqual(code, 0, errors)
+                self.assertEqual(server.hits, [])
+                self.assertFalse(out.exists())
+        self.assertIn("auto-login discovery planned", printed)
+        self.assertIn("GET     " + url, printed)
+        self.assertIn("GET     " + url + "signin", printed)
+        self.assertNotIn("GET     " + url + "login", printed)
+        self.assertIn("request limit reached while planning auto-login "
+                      "discovery", printed)
         self.assertNotIn("secret123", printed)
         self.assertNotIn("secret123", errors)
 

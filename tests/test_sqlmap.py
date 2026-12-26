@@ -2606,6 +2606,10 @@ class UiPickerTests(unittest.TestCase):
         ext.var_confirm = _FakeVar(True)
         ext.var_scope = _FakeVar(str(self.scope))
         ext.var_max = _FakeVar("")
+        ext.var_pin = _FakeVar("")
+        ext.var_pin_b = _FakeVar("")
+        ext.var_headed = _FakeVar(False)
+        ext._ask_captcha = lambda *a, **k: ""
         ext.cmb_follow_pick = _FakeCombo()
         ext.btn_run = _FakeWidget()
         ext.btn_follow = _FakeWidget()
@@ -2946,6 +2950,72 @@ class UiPickerTests(unittest.TestCase):
         err.assert_called_once()
         self.assertIn("ownership confirmation is required",
                       err.call_args[0][1])
+
+    def test_bootstrap_passes_scope_budget_and_reduces_limit(self):
+        import queue
+        from core.scope import Scope
+        from poc import bootstrap
+        ext = self.ext
+        ext.queue = queue.Queue()
+        scope = Scope.for_target(self.URL)
+        options = SimpleNamespace(
+            url=self.URL, account_a="alice:secret", max_requests=5,
+            scope=scope, headers={}, cookie="", dry_run=False)
+
+        def fake_prepare(url, account="", **kw):
+            budget = kw.get("budget")
+            self.assertEqual(url, self.URL)
+            self.assertEqual(account, "alice:secret")
+            self.assertIs(kw.get("scope"), scope)
+            self.assertIsNotNone(budget)
+            self.assertEqual(budget.limit, 5)
+            budget.take()
+            budget.take()
+            return bootstrap.Session(cookie="sid=1", count=1, requests=2,
+                                     note="ok")
+
+        with mock.patch.object(bootstrap, "prepare",
+                               side_effect=fake_prepare) as called:
+            ext._bootstrap_ext(options)
+        called.assert_called_once()
+        self.assertEqual(options.max_requests, 3)
+        self.assertEqual(options.cookie, "sid=1")
+        self.assertFalse(options.require_login)
+        logs = []
+        while not ext.queue.empty():
+            logs.append(ext.queue.get_nowait())
+        self.assertTrue(any("bootstrap requests: 2, remaining 3" in str(item)
+                            for item in logs), logs)
+
+    def test_bootstrap_logs_scope_block_and_zero_budget(self):
+        import queue
+        from core.scope import Scope
+        from poc import bootstrap
+        ext = self.ext
+        ext.queue = queue.Queue()
+        scope = Scope.for_target(self.URL)
+        options = SimpleNamespace(
+            url=self.URL, account_a="alice:secret", max_requests=1,
+            scope=scope, headers={}, cookie="", dry_run=False)
+
+        def fake_prepare(url, account="", **kw):
+            budget = kw.get("budget")
+            budget.take()
+            return bootstrap.Session(requests=1, blocked=2,
+                                     limit_reached=True, note="limit")
+
+        with mock.patch.object(bootstrap, "prepare",
+                               side_effect=fake_prepare):
+            ext._bootstrap_ext(options)
+        self.assertEqual(options.max_requests, 0)
+        logs = []
+        while not ext.queue.empty():
+            _kind, payload = ext.queue.get_nowait()
+            logs.append(payload)
+        joined = "\n".join(str(item) for item in logs)
+        self.assertIn("bootstrap blocked by scope: 2", joined)
+        self.assertIn("bootstrap request limit reached", joined)
+        self.assertIn("bootstrap requests: 1, remaining 0", joined)
 
     def test_follow_work_passes_budget_to_sqlmap(self):
         import queue

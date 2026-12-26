@@ -584,16 +584,36 @@ class PocExt:
             self.queue.put(("log", "bootstrap tidak tersedia: " + str(exc)))
             return
         self.queue.put(("log", "menyiapkan sesi..."))
+        budget = None
+        if getattr(options, "max_requests", None) is not None:
+            budget = RequestBudget(options.max_requests)
         try:
             session = bootstrap.prepare(
                 options.url, options.account_a,
                 pin=self.var_pin.get().strip(),
                 ask=self._ask_captcha,
-                headless=not self.var_headed.get())
+                headless=not self.var_headed.get(),
+                scope=getattr(options, "scope", None), budget=budget)
         except Exception as exc:
             self._dbg("BOOT fail " + repr(exc))
             self.queue.put(("log", "bootstrap gagal: " + str(exc)))
             return
+        used = max(int(getattr(budget, "used", 0) or 0),
+                   int(getattr(session, "requests", 0) or 0))
+        if budget is not None:
+            options.max_requests = max(0, budget.limit - used)
+            self.queue.put(("log", f"bootstrap requests: {used}, remaining "
+                                   f"{options.max_requests}"))
+        else:
+            self.queue.put(("log", f"bootstrap requests: {used}"))
+        if getattr(session, "blocked", 0):
+            self.queue.put(("log", "bootstrap blocked by scope: "
+                                   + str(session.blocked)))
+        if getattr(session, "limit_reached", False):
+            self.queue.put(("log", "bootstrap request limit reached"))
+        self._dbg("BOOT requests used=%s remaining=%s blocked=%s" % (
+            used, options.max_requests if budget is not None else "-",
+            getattr(session, "blocked", 0)))
         if session.user_agent:
             options.headers = {"User-Agent": session.user_agent}
         if session.cookie:

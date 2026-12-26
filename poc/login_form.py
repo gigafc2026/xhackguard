@@ -25,8 +25,8 @@ from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from urllib.parse import urldefrag, urljoin, urlsplit
 
-__all__ = ["LoginForm", "discover", "login_links", "parse", "MAX_PAGES",
-           "MAX_GUESSES"]
+__all__ = ["LoginForm", "discover", "login_links", "parse", "plan_discovery",
+           "MAX_PAGES", "MAX_GUESSES"]
 
 MAX_PAGES = 3
 MAX_GUESSES = 3
@@ -416,3 +416,26 @@ def discover(fetch: Callable[[str], str], base_url: str) -> LoginForm | None:
         if found:
             return found[0]
     return None
+
+
+def plan_discovery(base_url: str, scope=None) -> list[dict]:
+    """Deterministic GET requests a dry-run auto-login discovery plans.
+
+    The landing page comes first, then the conventional guess paths up to
+    ``MAX_GUESSES``. Link pages are not listed because they depend on the live
+    HTML; the run still applies the same scope check and request budget.
+    """
+    steps = [{"method": "GET", "url": base_url}]
+    seen = {base_url}
+    guesses = 0
+    for url in _guess_urls(base_url):
+        if guesses >= MAX_GUESSES:
+            break
+        if url in seen:
+            continue
+        seen.add(url)
+        steps.append({"method": "GET", "url": url})
+        guesses += 1
+    if scope is not None:
+        steps = [step for step in steps if scope.allows(step["url"])]
+    return steps

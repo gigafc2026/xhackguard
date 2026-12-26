@@ -204,8 +204,15 @@ def plan_summary(guard: ActiveGuard, report, plugin_ids=None,
         f"  Request limit   : {guard.max_requests} "
         f"(safety max {HARD_MAX_REQUESTS})",
         f"  Modules         : {describe_modules(plugin_ids, total_modules)}",
-        f"  Planned requests: {len(planned)} (dry-run planning sent 0)",
     ]
+    login_source = text_of(getattr(report, "login_source", ""))
+    login_state = text_of(getattr(report, "login", ""))
+    if login_source or login_state:
+        lines.append(
+            f"  Login/bootstrap : {login_source or '-'} "
+            f"({login_state or 'planned'})")
+    lines.append(
+        f"  Planned requests: {len(planned)} (dry-run planning sent 0)")
     for index, item in enumerate(planned[:PLAN_PREVIEW], start=1):
         method = str(item.get("method") or "GET")
         url = str(item.get("url") or "-")

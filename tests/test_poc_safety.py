@@ -19,8 +19,9 @@ if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
 import main  # noqa: E402
+from core.scope import Scope  # noqa: E402
 from poc import safety  # noqa: E402
-from poc.engine import PocOptions  # noqa: E402
+from poc.engine import PocEngine, PocOptions  # noqa: E402
 from poc.registry import PocRegistry  # noqa: E402
 from poc.safety import (ActiveGuard, GuardError, HARD_MAX_REQUESTS,  # noqa: E402
                         DEFAULT_MAX_REQUESTS, RequestBudget, bare_candidates,
@@ -248,6 +249,56 @@ class ActivePlanTests(unittest.TestCase):
         self.assertIn("Planned requests:", summary)
         self.assertIn("GET     " + url, summary)
 
+    def test_plan_active_includes_bootstrap_and_login_in_summary(self):
+        with _CountingServer() as (server, url):
+            with tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                scope = _write_scope(folder, urlsplit(url).netloc + "\n")
+                guard = load_guard(
+                    confirmed=True, scope_path=str(scope), max_requests=10,
+                    target=url)
+                registry = PocRegistry()
+                registry.discover()
+                options = PocOptions(
+                    url=url, rate=0, max_requests=guard.max_requests,
+                    scope=guard.scope, soft404=False, crawl=False,
+                    plugin_ids=["poc.headers"], dry_run=False,
+                    artifacts_dir=folder / "artifacts",
+                    browser_bootstrap=True, auto_login=True,
+                    account_a="alice:secret123")
+                report, summary = plan_active(
+                    registry, options, guard, options.plugin_ids,
+                    len(registry.plugins))
+                self.assertEqual(server.hits, [])
+                self.assertFalse((folder / "artifacts").exists())
+                self.assertTrue(report.dry_run)
+        origin = url.rstrip("/")
+        self.assertIn("Login/bootstrap : bootstrap (planned)", summary)
+        self.assertIn("Request limit   : 10 (safety max 500)", summary)
+        self.assertIn("GET     " + url, summary)
+        self.assertIn("POST    " + origin + "/login", summary)
+        self.assertIn("Planned requests:", summary)
+        self.assertNotIn("secret123", summary)
+
+    def test_bootstrap_plan_respects_scope_and_limit(self):
+        registry = PocRegistry()
+        registry.discover()
+        with _CountingServer() as (server, url):
+            host = urlsplit(url).netloc
+            scope = Scope.parse([host, "!re:/login$"], target=url)
+            report = PocEngine(registry).run(PocOptions(
+                url=url, rate=0, max_requests=20, dry_run=True, scope=scope,
+                plugin_ids=["poc.headers"], soft404=False, crawl=False,
+                browser_bootstrap=True, account_a="alice:secret123"))
+            self.assertEqual(server.hits, [])
+        origin = url.rstrip("/")
+        planned = [(item["method"], item["url"])
+                   for item in report.planned_requests]
+        self.assertIn(("POST", origin + "/json/post/ceklogin"), planned)
+        self.assertIn(("POST", origin + "/ceklogin"), planned)
+        self.assertNotIn(("POST", origin + "/login"), planned)
+        self.assertNotIn(("POST", origin + "/auth/login"), planned)
+
 
 class PocActiveCliGuardTests(unittest.TestCase):
     def _run(self, argv):
@@ -397,6 +448,73 @@ class PocActiveCliGuardTests(unittest.TestCase):
         profile_at = printed.index("Profile: normal")
         self.assertLess(plan_at, guard_at)
         self.assertLess(guard_at, profile_at)
+
+    def test_active_auto_login_blocks_out_of_scope_guesses(self):
+        with _CountingServer() as (server, url):
+            with tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                scope = _write_scope(folder,
+                                     urlsplit(url).netloc + "\n!re:login\n")
+                out = folder / "out"
+                code, printed, errors = self._run([
+                    "--poc", url, "--poc-confirm-owned",
+                    "--scope", str(scope), "--poc-only", "poc.headers",
+                    "--no-soft404", "--no-crawl", "--rate", "0",
+                    "--max-requests", "20", "--poc-out", str(out),
+                    "--auto-login", "--as-a", "alice:secret123",
+                ])
+                hits = list(server.hits)
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(errors, "")
+        self.assertTrue(hits)
+        self.assertFalse(any("login" in path for _method, path in hits),
+                         hits)
+        self.assertIn("Login/bootstrap : discovered (planned)", printed)
+        self.assertNotIn("GET     " + url + "login", printed)
+        self.assertNotIn("secret123", printed)
+
+    def test_active_auto_login_requests_count_against_limit(self):
+        with _CountingServer() as (server, url):
+            with tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                scope = _write_scope(folder, urlsplit(url).netloc + "\n")
+                out = folder / "out"
+                code, printed, errors = self._run([
+                    "--poc", url, "--poc-confirm-owned",
+                    "--scope", str(scope), "--poc-only", "poc.headers",
+                    "--no-soft404", "--no-crawl", "--rate", "0",
+                    "--max-requests", "2", "--poc-out", str(out),
+                    "--auto-login", "--as-a", "alice:secret123",
+                ])
+                hits = list(server.hits)
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(len(hits), 2, hits)
+        self.assertIn("Request limit   : 2 (safety max 500)", printed)
+        self.assertIn("Guard ok: starting active run.", printed)
+
+    def test_active_plan_summary_includes_auto_login_traffic(self):
+        with _CountingServer() as (server, url):
+            with tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                scope = _write_scope(folder, urlsplit(url).netloc + "\n")
+                out = folder / "out"
+                code, printed, errors = self._run([
+                    "--poc", url, "--poc-confirm-owned",
+                    "--scope", str(scope), "--poc-only", "poc.headers",
+                    "--no-soft404", "--no-crawl", "--rate", "0",
+                    "--max-requests", "5", "--poc-out", str(out),
+                    "--auto-login", "--as-a", "alice:secret123",
+                ])
+                hits = list(server.hits)
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(errors, "")
+        self.assertLessEqual(len(hits), 5)
+        self.assertIn("Login/bootstrap : discovered (planned)", printed)
+        self.assertIn("Request limit   : 5 (safety max 500)", printed)
+        self.assertIn("GET     " + url, printed)
+        self.assertIn("GET     " + url + "login", printed)
+        self.assertNotIn("secret123", printed)
+        self.assertIn("Guard ok: starting active run.", printed)
 
     def test_active_default_request_limit_is_200(self):
         with _CountingServer() as (server, url):

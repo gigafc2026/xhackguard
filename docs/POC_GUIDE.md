@@ -77,6 +77,19 @@ resolution probe. The limit defaults to 200 even for profiles with a higher
 budget, and 500 is the hard maximum. `--poc-dry-run` does not need the guard
 flags.
 
+Bootstrap and auto-login traffic use the same checks. In the GUI, the browser
+warm-up, token fetch, login submit, PIN/captcha steps and redirects pass the
+scope check (the browser route filter also blocks out-of-scope subresources)
+and consume the same request budget; after bootstrap, the remaining budget is
+passed to the PoC modules. In the CLI, auto-login discovery GETs and the login
+submit use the engine HTTP client with the same scope and request limit; an
+exhausted budget stops discovery or aborts login with an error instead of
+sending more requests. The dry-run plan lists the deterministic bootstrap and
+auto-login discovery requests, skips out-of-scope steps, stops at the limit,
+and adds a `Login/bootstrap: <source> (<state>)` line to the summary. Steps
+that depend on the live page (hidden fields, PIN, captcha, link pages) follow
+the same scope check and limit when they are sent.
+
 The guard also covers the other active senders:
 
 - **GUI `Replay`** uses the same ownership checkbox, `Scope file` and `Max req`
@@ -143,7 +156,9 @@ snippet, together with any other flags shown. Dry-run mode needs neither.
 Each line has the form `plan N  METHOD  URL`. The run opens no connection:
 
 - no request, login page, login submit, soft-404 probe or crawler fetch is sent
-- the OOB listener is not started and auto-login discovery is skipped
+- the OOB listener is not started; bootstrap and auto-login discovery requests
+  are planned only (method and URL, never the body). Out-of-scope steps are
+  skipped and the request limit caps the plan
 - no artifact, report, state or HAR file is written, and state files are ignored
 - no finding is reported, because no response was seen
 
@@ -416,7 +431,10 @@ login-ish links, then at most three conventional paths (`login`, `signin`,
 `sign-in`, `masuk`, `admin`, `wp-login.php`). Six fetches at most. The target
 page wins over a link, a link wins over a guessed path, and nothing is fetched
 twice. Links whose href or text say register, logout, forgot or reset are
-skipped.
+skipped. Discovery, login submit and gate requests pass the scope check and
+count against `--max-requests`; in dry-run mode the landing page and up to
+three guess paths appear as planned requests, with out-of-scope steps skipped
+and the plan stopping at the limit.
 
 Guessing exists because plenty of sites keep the form on a path nothing links
 to. It is still a guess: a site that renames the path, or hides the form behind
@@ -539,7 +557,12 @@ The PoC tab mirrors the flags above and adds a Requests pane:
   outside 1-500 with an error dialog and sends nothing
 - when the guard passes, a dry-run plan summary opens in a `Confirm active PoC`
   dialog. OK starts the active run; Cancel stops before any request is sent and
-  keeps the previous results
+  keeps the previous results. The summary includes bootstrap and auto-login
+  steps and the `Login/bootstrap` line
+- bootstrap and auto-login traffic in an active GUI run uses the same scope and
+  `Max req` limit: out-of-scope URLs and redirects are refused, the browser
+  route filter blocks out-of-scope subresources, and the leftover budget after
+  bootstrap becomes the module request limit
 
 - `Auto` next to the login fields replaces the Login URL box; it still needs
   account A, and the manual URL wins if both are filled
