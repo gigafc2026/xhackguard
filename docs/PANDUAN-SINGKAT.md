@@ -45,7 +45,7 @@ standar (`tkinter` sudah termasuk di Python untuk Windows).
 2. Isi **Target** (hostname, IP, atau CIDR milik Anda). **Scope file** opsional.
 3. Kosongkan **Ports** untuk port TCP umum, atau isi daftar seperti `21,445,3389,3306`.
 4. Atur **Output folder** bila perlu. Kosong berarti `host_out/`.
-5. Centang **Match CVEs** untuk kartu CVE. **Offline cache only** memakai cache lokal tanpa unduhan. Kartu paparan (RDP, SMB, FTP, Telnet, database) tetap dibuat tanpa CVE.
+5. Centang **Match CVEs** untuk kartu CVE. **Offline cache only** memakai cache lokal tanpa unduhan. Kartu paparan (mis. RDP, SMB, FTP, Telnet, VNC) tetap dibuat tanpa CVE.
 6. Klik **Run Host Scan**. Tombol **Stop** menghentikan scan dan menyimpan hasil sebagian.
 7. Lihat hasil di sub-tab **Open Ports** dan **Jalur Masuk**. Pilih baris untuk detail.
 8. Klik **Open output folder** atau **Open Markdown** untuk membuka `host-report.json` dan `host-report.md`.

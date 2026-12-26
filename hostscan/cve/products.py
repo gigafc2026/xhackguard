@@ -60,6 +60,22 @@ GUNICORN = ProductRef(
 TORNADO = ProductRef(
     key="tornadoweb:tornado", vendor="tornadoweb", product="tornado",
     display="Tornado")
+MYSQL = ProductRef(
+    key="oracle:mysql", vendor="oracle", product="mysql", display="MySQL")
+MYSQL_LEGACY = ProductRef(
+    key="mysql:mysql", vendor="mysql", product="mysql",
+    display="MySQL (legacy CPE)")
+MARIADB = ProductRef(
+    key="mariadb:mariadb", vendor="mariadb", product="mariadb",
+    display="MariaDB")
+POSTGRESQL = ProductRef(
+    key="postgresql:postgresql", vendor="postgresql", product="postgresql",
+    display="PostgreSQL")
+REDIS = ProductRef(
+    key="redis:redis", vendor="redis", product="redis", display="Redis")
+MONGODB = ProductRef(
+    key="mongodb:mongodb", vendor="mongodb", product="mongodb",
+    display="MongoDB")
 
 _DISTRO_HINTS = (
     "ubuntu", "debian", "centos", "rhel", "red hat", "redhat", "fedora",
@@ -83,6 +99,18 @@ def products_for(service: ServiceInfo) -> List[ProductRef]:
     product = str(service.product or "").strip().lower()
     if name == "ssh" and product == "openssh":
         return [OPENSSH]
+    if name == "mysql":
+        if product == "mysql":
+            return [MYSQL, MYSQL_LEGACY]
+        if product == "mariadb":
+            return [MARIADB]
+        return []
+    if name == "postgresql" and product in ("postgresql", "postgres"):
+        return [POSTGRESQL]
+    if name == "redis" and product == "redis":
+        return [REDIS]
+    if name == "mongodb" and product == "mongodb":
+        return [MONGODB]
     if name not in ("http", "https"):
         return []
     if product == "nginx":
@@ -139,6 +167,10 @@ def unmatchable_reason(service: ServiceInfo) -> str:
         return (f"{label}: {name} probe only discloses a protocol or "
                 "negotiation value, not a software build version; "
                 "version-based CVE matching skipped")
+    if name == "vnc":
+        return (f"{label}: vnc probe only discloses the RFB protocol "
+                "version, not a server software version; version-based CVE "
+                "matching skipped")
     if product == "microsoft-httpapi":
         return (f"{label}: Microsoft-HTTPAPI version is not a Windows "
                 "build version; version-based CVE matching skipped")

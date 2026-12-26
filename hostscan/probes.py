@@ -36,8 +36,15 @@ HTTP_PORTS = frozenset({
 HTTPS_PORTS = frozenset({443, 4443, 8443, 9443, 10443})
 WINRM_PORTS = frozenset({5985})
 WINRM_TLS_PORTS = frozenset({5986})
+MYSQL_PORTS = frozenset({3306})
+POSTGRESQL_PORTS = frozenset({5432})
+REDIS_PORTS = frozenset({6379})
+MONGODB_PORTS = frozenset({27017})
+VNC_PORTS = frozenset({5900})
 SMB_PORTS = frozenset({445})
 RDP_PORTS = frozenset({3389})
+MAX_MONGODB_BYTES = 262144
+MAX_RESP_BYTES = 65536
 
 PORT_HINTS = {
     21: "ftp",
@@ -83,6 +90,11 @@ ROLE_NAMES = {
     "ssh": "ssh",
     "http": "http",
     "https": "https",
+    "mysql": "mysql",
+    "postgresql": "postgresql",
+    "redis": "redis",
+    "mongodb": "mongodb",
+    "vnc": "vnc",
     "smb": "smb",
     "rdp": "rdp",
     "winrm": "winrm",
@@ -110,6 +122,16 @@ def role_for_port(port: int) -> str:
         return "https"
     if port in HTTP_PORTS:
         return "http"
+    if port in MYSQL_PORTS:
+        return "mysql"
+    if port in POSTGRESQL_PORTS:
+        return "postgresql"
+    if port in REDIS_PORTS:
+        return "redis"
+    if port in MONGODB_PORTS:
+        return "mongodb"
+    if port in VNC_PORTS:
+        return "vnc"
     return ""
 
 
@@ -180,6 +202,35 @@ def _read_banner(sock, limit: int = MAX_BANNER_BYTES) -> bytes:
         if b"\n" in data:
             break
     return b"".join(chunks)[:limit]
+
+
+def _recv_line(sock, limit: int = 512) -> bytes:
+    """Read one newline-terminated protocol line (byte budget capped)."""
+    data = bytearray()
+    while len(data) < max(1, int(limit)):
+        try:
+            chunk = sock.recv(1)
+        except (socket.timeout, TimeoutError, OSError, ssl.SSLError):
+            break
+        if not chunk:
+            break
+        data += chunk
+        if chunk == b"\n":
+            break
+    return bytes(data)
+
+
+_LEADING_VERSION_RE = re.compile(r"^(\d+(?:\.\d+){1,2})(.*)$")
+
+
+def _split_leading_version(raw: str):
+    """Split ``8.0.36-0ubuntu...`` into ``('8.0.36', '0ubuntu...')``."""
+    text = str(raw or "").strip()
+    match = _LEADING_VERSION_RE.match(text)
+    if not match:
+        return "", text
+    suffix = match.group(2).lstrip("-_+ ").strip()
+    return match.group(1), suffix
 
 
 def _read_http(sock) -> bytes:
@@ -544,6 +595,12 @@ def probe_banner(ip: str, port: int, timeout: float = 2.0,
         _close(sock)
     if not raw:
         return None
+    mysql = parse_mysql_greeting(raw)
+    if mysql is not None:
+        return mysql
+    vnc = parse_vnc_banner(raw)
+    if vnc is not None:
+        return vnc
     ssh = parse_ssh_banner(raw)
     if ssh is not None:
         return ssh
@@ -560,6 +617,605 @@ def probe_banner(ip: str, port: int, timeout: float = 2.0,
         reason="banner read; protocol not recognised by stage 1",
         evidence=" ".join(text.split())[:240],
     )
+
+
+# --------------------------------------------------------------------------- #
+# MySQL / MariaDB
+# --------------------------------------------------------------------------- #
+def parse_mysql_greeting(data: bytes) -> Optional[ServiceInfo]:
+    """Parse an unsolicited MySQL protocol-10 greeting (read-only)."""
+    if not isinstance(data, (bytes, bytearray)):
+        return None
+    raw = bytes(data)
+    if len(raw) < 5:
+        return None
+    length = int.from_bytes(raw[0:3], "little")
+    if length < 1 or len(raw) < 4 + length:
+        return None
+    payload = raw[4:4 + length]
+    protocol = payload[0]
+    if protocol != 10:
+        return None
+    nul = payload.find(b"\x00", 1)
+    if nul <= 1:
+        return None
+    version_bytes = payload[1:nul]
+    if len(version_bytes) > 128:
+        return None
+    try:
+        version_raw = version_bytes.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    if not re.match(r"^[0-9][0-9A-Za-z.+~_-]*$", version_raw):
+        return None
+    is_mariadb = "mariadb" in version_raw.lower()
+    product = "MariaDB" if is_mariadb else "MySQL"
+    work = version_raw
+    if is_mariadb and work.startswith("5.5.5-"):
+        rest = work[len("5.5.5-"):]
+        if re.match(r"^\d+\.\d+", rest):
+            work = rest
+    version, suffix = _split_leading_version(work)
+    base = nul + 1
+    details: Dict[str, Any] = {
+        "mysql_protocol": protocol,
+        "mysql_version_raw": version_raw,
+    }
+    evidence = (f"{product} greeting: protocol {protocol}, "
+                f"server version {version_raw}")
+    if len(payload) >= base + 21:
+        cap_low = struct.unpack_from("<H", payload, base + 13)[0]
+        charset = payload[base + 15]
+        cap_high = struct.unpack_from("<H", payload, base + 18)[0]
+        auth_len = payload[base + 20]
+        details["mysql_capabilities"] = f"0x{((cap_high << 16) | cap_low):08X}"
+        details["mysql_charset"] = charset
+        part2_len = max(13, max(0, auth_len - 8))
+        plugin_off = base + 31 + part2_len
+        if plugin_off < len(payload):
+            end = payload.find(b"\x00", plugin_off)
+            if end > plugin_off:
+                plugin_bytes = payload[plugin_off:end]
+                if len(plugin_bytes) <= 64:
+                    try:
+                        plugin = plugin_bytes.decode("ascii")
+                    except UnicodeDecodeError:
+                        plugin = ""
+                    if plugin and re.match(r"^[A-Za-z0-9_]+$", plugin):
+                        details["mysql_auth_plugin"] = plugin
+                        evidence += f", auth plugin {plugin}"
+    if suffix:
+        details["comment"] = suffix
+    version_confidence = CONFIDENCE_HIGH if version else CONFIDENCE_NONE
+    return ServiceInfo(
+        name="mysql",
+        product=product,
+        version=version,
+        confidence=CONFIDENCE_HIGH,
+        version_confidence=version_confidence,
+        reason=(f"{product} protocol {protocol} greeting read "
+                f"(server version {version_raw}); no login attempted"),
+        evidence=evidence[:240],
+        details=details,
+    )
+
+
+def probe_mysql(ip: str, port: int, timeout: float = 2.0,
+                limiter=None) -> Optional[ServiceInfo]:
+    sock = None
+    try:
+        sock = _connect(ip, port, timeout, limiter)
+        head = _recv_exact(sock, 4)
+        if len(head) < 4:
+            return None
+        length = int.from_bytes(head[0:3], "little")
+        if length < 1 or length > 4096:
+            return None
+        payload = _recv_exact(sock, length)
+        if len(payload) < length:
+            return None
+        data = head + payload
+    except (OSError, ssl.SSLError, ValueError):
+        return None
+    finally:
+        _close(sock)
+    return parse_mysql_greeting(data)
+
+
+# --------------------------------------------------------------------------- #
+# PostgreSQL
+# --------------------------------------------------------------------------- #
+POSTGRES_SSL_REQUEST = struct.pack("!II", 8, 80877103)
+
+
+def parse_postgres_response(data: bytes) -> Optional[ServiceInfo]:
+    if data not in (b"S", b"N"):
+        return None
+    ssl_supported = data == b"S"
+    label = "S (SSL supported)" if ssl_supported else "N (SSL not supported)"
+    return ServiceInfo(
+        name="postgresql",
+        product="PostgreSQL",
+        version="",
+        confidence=CONFIDENCE_HIGH,
+        version_confidence=CONFIDENCE_NONE,
+        reason=("PostgreSQL SSLRequest probe: server replied "
+                f"{label}; server version is not disclosed without "
+                "authentication and no login was attempted"),
+        evidence=f"PostgreSQL SSLRequest -> {data.decode('ascii')}",
+        details={"postgres_probe": "SSLRequest",
+                 "postgres_ssl_supported": ssl_supported},
+    )
+
+
+def probe_postgres(ip: str, port: int, timeout: float = 2.0,
+                   limiter=None) -> Optional[ServiceInfo]:
+    sock = None
+    try:
+        sock = _connect(ip, port, timeout, limiter)
+        sock.sendall(POSTGRES_SSL_REQUEST)
+        sock.settimeout(timeout)
+        data = sock.recv(16)
+        if data not in (b"S", b"N"):
+            return None
+        # A real PostgreSQL reply is exactly one byte. Reject banner-style
+        # services whose first byte happens to be S (for example SSH).
+        sock.settimeout(max(0.05, min(0.15, float(timeout) * 0.25)))
+        try:
+            extra = sock.recv(1)
+        except (socket.timeout, TimeoutError):
+            extra = b""
+        if extra:
+            return None
+    except (OSError, ssl.SSLError, ValueError):
+        return None
+    finally:
+        _close(sock)
+    return parse_postgres_response(data)
+
+
+# --------------------------------------------------------------------------- #
+# Redis
+# --------------------------------------------------------------------------- #
+def build_redis_info_command(section: str = "server") -> bytes:
+    """RESP command for read-only INFO; no auth or write command."""
+    data = str(section or "server").encode("ascii", errors="ignore")
+    return (b"*2\r\n$4\r\nINFO\r\n$" + str(len(data)).encode("ascii")
+            + b"\r\n" + data + b"\r\n")
+
+
+def parse_redis_response(raw: bytes) -> Optional[ServiceInfo]:
+    if not isinstance(raw, (bytes, bytearray)) or not raw:
+        return None
+    text = bytes(raw).decode("latin-1", errors="replace")
+    if text.startswith("-"):
+        first = text.splitlines()[0].strip()
+        upper = first.upper()
+        auth_required = ("NOAUTH" in upper
+                         or "AUTHENTICATION REQUIRED" in upper)
+        protected = "PROTECTED MODE" in upper
+        if (auth_required or protected or "NOPERM" in upper
+                or upper.startswith("-DENIED REDIS")):
+            return ServiceInfo(
+                name="redis",
+                product="Redis",
+                confidence=CONFIDENCE_HIGH,
+                version_confidence=CONFIDENCE_NONE,
+                reason=("Redis INFO server was rejected: "
+                        f"{first[:160]}; no login attempted"),
+                evidence=first[:240],
+                details={"redis_probe": "INFO server",
+                         "redis_auth_required": auth_required,
+                         "redis_protected_mode": protected},
+            )
+        return None
+    if not text.startswith("$"):
+        return None
+    first, _, rest = text.partition("\r\n")
+    try:
+        length = int(first[1:].strip())
+    except ValueError:
+        return None
+    if length < 0 or length > MAX_RESP_BYTES:
+        return None
+    body = rest[:length]
+    info: Dict[str, str] = {}
+    for line in body.replace("\r\n", "\n").split("\n"):
+        if ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        key = key.strip()
+        if key:
+            info[key] = value.strip()
+    version_raw = info.get("redis_version", "")
+    version, suffix = _split_leading_version(version_raw)
+    if not version:
+        return ServiceInfo(
+            name="redis",
+            product="Redis",
+            confidence=CONFIDENCE_MEDIUM,
+            version_confidence=CONFIDENCE_NONE,
+            reason=("Redis INFO server response read; redis_version was "
+                    "not found"),
+            evidence="Redis INFO server response (redis_version missing)",
+            details={"redis_probe": "INFO server"},
+        )
+    details: Dict[str, Any] = {
+        "redis_probe": "INFO server",
+        "redis_version": version,
+        "redis_version_raw": version_raw,
+    }
+    mode = info.get("redis_mode")
+    if mode:
+        details["redis_mode"] = mode
+    if suffix:
+        details["comment"] = suffix
+    evidence = f"INFO server: redis_version={version_raw}"
+    if mode:
+        evidence += f", redis_mode={mode}"
+    return ServiceInfo(
+        name="redis",
+        product="Redis",
+        version=version,
+        confidence=CONFIDENCE_HIGH,
+        version_confidence=CONFIDENCE_HIGH,
+        reason=("Redis INFO server response read "
+                f"(redis_version {version_raw}); no login or write command"),
+        evidence=evidence[:240],
+        details=details,
+    )
+
+
+def probe_redis(ip: str, port: int, timeout: float = 2.0,
+                limiter=None) -> Optional[ServiceInfo]:
+    sock = None
+    try:
+        sock = _connect(ip, port, timeout, limiter)
+        sock.sendall(build_redis_info_command("server"))
+        line = _recv_line(sock, 256)
+        if not line:
+            return None
+        raw = line
+        if line.startswith(b"$"):
+            try:
+                length = int(line[1:].strip())
+            except ValueError:
+                length = -1
+            if 0 <= length <= MAX_RESP_BYTES:
+                raw = line + _recv_exact(sock, length + 2)
+    except (OSError, ssl.SSLError, ValueError):
+        return None
+    finally:
+        _close(sock)
+    return parse_redis_response(raw)
+
+
+# --------------------------------------------------------------------------- #
+# MongoDB
+# --------------------------------------------------------------------------- #
+def _bson_cstring(value: str) -> bytes:
+    return str(value).encode("utf-8") + b"\x00"
+
+
+def build_bson_document(fields: Dict[str, Any]) -> bytes:
+    """Minimal BSON encoder for simple BSON documents."""
+    elements = []
+    for key, value in fields.items():
+        if isinstance(value, bool):
+            elements.append(b"\x08" + _bson_cstring(key)
+                            + (b"\x01" if value else b"\x00"))
+        elif isinstance(value, int):
+            elements.append(b"\x10" + _bson_cstring(key)
+                            + struct.pack("<i", value))
+        elif isinstance(value, float):
+            elements.append(b"\x01" + _bson_cstring(key)
+                            + struct.pack("<d", value))
+        elif isinstance(value, str):
+            raw = value.encode("utf-8")
+            elements.append(b"\x02" + _bson_cstring(key)
+                            + struct.pack("<i", len(raw) + 1)
+                            + raw + b"\x00")
+        elif value is None:
+            elements.append(b"\x0A" + _bson_cstring(key))
+        elif isinstance(value, dict):
+            elements.append(b"\x03" + _bson_cstring(key)
+                            + build_bson_document(value))
+        elif isinstance(value, (list, tuple)):
+            elements.append(b"\x04" + _bson_cstring(key)
+                            + build_bson_document(
+                                {str(i): item
+                                 for i, item in enumerate(value)}))
+        else:
+            raise TypeError(f"unsupported BSON value for {key!r}")
+    body = b"".join(elements) + b"\x00"
+    return struct.pack("<i", len(body) + 4) + body
+
+
+def build_mongodb_buildinfo(request_id: int = 1) -> bytes:
+    """OP_MSG buildInfo command; read-only and no authentication."""
+    doc = build_bson_document({"buildInfo": 1, "$db": "admin"})
+    body = struct.pack("<i", 0) + b"\x00" + doc
+    header = struct.pack("<iiii", 16 + len(body), request_id, 0, 2013)
+    return header + body
+
+
+def _bson_cstring_at(data: bytes, offset: int):
+    end = data.find(b"\x00", offset)
+    if end == -1:
+        return None
+    return data[offset:end].decode("utf-8", errors="replace"), end + 1
+
+
+def parse_bson_document(data: bytes, offset: int = 0) -> Optional[Dict[str, Any]]:
+    if not isinstance(data, (bytes, bytearray)) or not data:
+        return None
+    raw = bytes(data)
+    if offset < 0 or offset + 5 > len(raw):
+        return None
+    size = struct.unpack_from("<i", raw, offset)[0]
+    if size < 5 or offset + size > len(raw):
+        return None
+    end = offset + size - 1
+    if raw[end] != 0:
+        return None
+    pos = offset + 4
+    result: Dict[str, Any] = {}
+    while pos < end:
+        etype = raw[pos]
+        pos += 1
+        item = _bson_cstring_at(raw, pos)
+        if item is None:
+            return None
+        key, pos = item
+        if etype == 0x01:
+            if pos + 8 > end:
+                return None
+            result[key] = struct.unpack_from("<d", raw, pos)[0]
+            pos += 8
+        elif etype == 0x02:
+            if pos + 4 > end:
+                return None
+            slen = struct.unpack_from("<i", raw, pos)[0]
+            pos += 4
+            if slen < 1 or pos + slen > end:
+                return None
+            result[key] = raw[pos:pos + slen - 1].decode(
+                "utf-8", errors="replace")
+            pos += slen
+        elif etype in (0x03, 0x04):
+            if pos + 4 > end:
+                return None
+            dlen = struct.unpack_from("<i", raw, pos)[0]
+            if dlen < 5 or pos + dlen > end:
+                return None
+            pos += dlen
+        elif etype == 0x05:
+            if pos + 5 > end:
+                return None
+            blen = struct.unpack_from("<i", raw, pos)[0]
+            pos += 5
+            if blen < 0 or pos + blen > end:
+                return None
+            pos += blen
+        elif etype == 0x07:
+            if pos + 12 > end:
+                return None
+            pos += 12
+        elif etype == 0x08:
+            if pos + 1 > end:
+                return None
+            result[key] = bool(raw[pos])
+            pos += 1
+        elif etype in (0x09, 0x11, 0x12):
+            if pos + 8 > end:
+                return None
+            pos += 8
+        elif etype == 0x0A:
+            result[key] = None
+        elif etype == 0x10:
+            if pos + 4 > end:
+                return None
+            result[key] = struct.unpack_from("<i", raw, pos)[0]
+            pos += 4
+        elif etype == 0x13:
+            if pos + 16 > end:
+                return None
+            pos += 16
+        elif etype in (0x06, 0xFF, 0x7F):
+            pass
+        elif etype == 0x0B:
+            for _ in range(2):
+                part = _bson_cstring_at(raw, pos)
+                if part is None:
+                    return None
+                _, pos = part
+        elif etype in (0x0D, 0x0E):
+            if pos + 4 > end:
+                return None
+            slen = struct.unpack_from("<i", raw, pos)[0]
+            pos += 4
+            if slen < 1 or pos + slen > end:
+                return None
+            pos += slen
+        elif etype == 0x0F:
+            if pos + 4 > end:
+                return None
+            total = struct.unpack_from("<i", raw, pos)[0]
+            if total < 4 or pos + total > end:
+                return None
+            pos += total
+        else:
+            return None
+        if pos > end:
+            return None
+    if pos != end:
+        return None
+    return result
+
+
+def parse_mongodb_response(data: bytes) -> Optional[ServiceInfo]:
+    if not isinstance(data, (bytes, bytearray)) or len(data) < 21:
+        return None
+    raw = bytes(data)
+    length, _request_id, _response_to, opcode = struct.unpack_from(
+        "<iiii", raw, 0)
+    if length < 21 or length > len(raw):
+        return None
+    body = raw[16:length]
+    if opcode == 2013:
+        if len(body) < 5 or body[4] != 0:
+            return None
+        doc = parse_bson_document(body, 5)
+        wire = "OP_MSG"
+    elif opcode == 1:
+        if len(body) < 20:
+            return None
+        number_returned = struct.unpack_from("<i", body, 16)[0]
+        if number_returned < 1:
+            return None
+        doc = parse_bson_document(body, 20)
+        wire = "OP_REPLY"
+    else:
+        return None
+    if not isinstance(doc, dict):
+        return None
+    if "ok" not in doc and "errmsg" not in doc and "version" not in doc:
+        return None
+    ok_raw = doc.get("ok")
+    if isinstance(ok_raw, bool):
+        ok = ok_raw
+    else:
+        try:
+            ok = bool(float(ok_raw))
+        except (TypeError, ValueError):
+            ok = False
+    version_raw = (doc.get("version")
+                   if isinstance(doc.get("version"), str) else "")
+    errmsg = str(doc.get("errmsg") or "").strip()
+    code = doc.get("code")
+    if not ok:
+        detail = errmsg or f"error code {code}"
+        auth_required = bool(code == 13
+                             or "authentication" in detail.lower()
+                             or "unauthorized" in detail.lower())
+        reason = "MongoDB buildInfo was rejected"
+        if auth_required:
+            reason += " (authentication required; no login attempted)"
+        reason += f": {detail[:160]}"
+        return ServiceInfo(
+            name="mongodb",
+            product="MongoDB",
+            confidence=CONFIDENCE_HIGH,
+            version_confidence=CONFIDENCE_NONE,
+            reason=reason,
+            evidence=(f"MongoDB {wire} buildInfo -> ok=0, code={code}, "
+                      f"errmsg={detail[:160]}")[:240],
+            details={
+                "mongodb_wire": wire,
+                "mongodb_auth_required": auth_required,
+                "mongodb_error_code": code if isinstance(code, int) else None,
+                "mongodb_error": detail[:200],
+            },
+        )
+    version, suffix = (_split_leading_version(version_raw)
+                       if version_raw else ("", ""))
+    if not version:
+        return ServiceInfo(
+            name="mongodb",
+            product="MongoDB",
+            confidence=CONFIDENCE_MEDIUM,
+            version_confidence=CONFIDENCE_NONE,
+            reason="MongoDB buildInfo response read; version field missing",
+            evidence=f"MongoDB {wire} buildInfo -> ok=1",
+            details={"mongodb_wire": wire},
+        )
+    details: Dict[str, Any] = {
+        "mongodb_wire": wire,
+        "mongodb_version_raw": version_raw,
+    }
+    if suffix:
+        details["comment"] = suffix
+    return ServiceInfo(
+        name="mongodb",
+        product="MongoDB",
+        version=version,
+        confidence=CONFIDENCE_HIGH,
+        version_confidence=CONFIDENCE_HIGH,
+        reason=f"MongoDB buildInfo response read (version {version_raw})",
+        evidence=f"MongoDB {wire} buildInfo -> version={version_raw}",
+        details=details,
+    )
+
+
+def probe_mongodb(ip: str, port: int, timeout: float = 2.0,
+                  limiter=None) -> Optional[ServiceInfo]:
+    sock = None
+    try:
+        sock = _connect(ip, port, timeout, limiter)
+        sock.sendall(build_mongodb_buildinfo())
+        head = _recv_exact(sock, 16)
+        if len(head) < 16:
+            return None
+        length = struct.unpack_from("<i", head, 0)[0]
+        if length < 21 or length > MAX_MONGODB_BYTES:
+            return None
+        body = _recv_exact(sock, length - 16)
+        if len(body) < length - 16:
+            return None
+        data = head + body
+    except (OSError, ssl.SSLError, ValueError):
+        return None
+    finally:
+        _close(sock)
+    return parse_mongodb_response(data)
+
+
+# --------------------------------------------------------------------------- #
+# VNC (RFB)
+# --------------------------------------------------------------------------- #
+_VNC_RFB_RE = re.compile(rb"^RFB\s+(\d{3})\.(\d{3})[ \t]*\r?\n")
+
+
+def parse_vnc_banner(raw) -> Optional[ServiceInfo]:
+    if isinstance(raw, bytes):
+        data = raw
+    else:
+        data = str(raw or "").encode("latin-1", errors="replace")
+    match = _VNC_RFB_RE.match(data)
+    if not match:
+        return None
+    major = int(match.group(1))
+    minor = int(match.group(2))
+    if major != 3:
+        return None
+    known = (major, minor) in ((3, 3), (3, 5), (3, 7), (3, 8))
+    proto = f"{major}.{minor}"
+    banner = f"RFB {major:03d}.{minor:03d}"
+    return ServiceInfo(
+        name="vnc",
+        product="",
+        version=f"RFB {proto}",
+        confidence=CONFIDENCE_HIGH if known else CONFIDENCE_MEDIUM,
+        version_confidence=CONFIDENCE_NONE,
+        reason=(f"VNC RFB banner read (protocol {proto}); server software "
+                "and version are not disclosed by the RFB banner"),
+        evidence=banner,
+        details={"vnc_probe": "banner", "vnc_rfb_version": proto,
+                 "vnc_rfb_banner": banner, "vnc_protocol_known": known},
+    )
+
+
+def probe_vnc(ip: str, port: int, timeout: float = 2.0,
+              limiter=None) -> Optional[ServiceInfo]:
+    sock = None
+    try:
+        sock = _connect(ip, port, timeout, limiter)
+        raw = _read_banner(sock, 64)
+    except (OSError, ssl.SSLError, ValueError):
+        return None
+    finally:
+        _close(sock)
+    return parse_vnc_banner(raw)
 
 
 # --------------------------------------------------------------------------- #
@@ -989,6 +1645,16 @@ def detect_service(ip: str, port: int, hostname: str = "",
             if info is None:
                 info = probe_http(ip, port, hostname=hostname, timeout=timeout,
                                   limiter=limiter)
+        elif selected_role == "mysql":
+            info = probe_mysql(ip, port, timeout=timeout, limiter=limiter)
+        elif selected_role == "postgresql":
+            info = probe_postgres(ip, port, timeout=timeout, limiter=limiter)
+        elif selected_role == "redis":
+            info = probe_redis(ip, port, timeout=timeout, limiter=limiter)
+        elif selected_role == "mongodb":
+            info = probe_mongodb(ip, port, timeout=timeout, limiter=limiter)
+        elif selected_role == "vnc":
+            info = probe_vnc(ip, port, timeout=timeout, limiter=limiter)
         elif selected_role == "smb":
             info = probe_smb(ip, port, timeout=timeout, limiter=limiter)
         elif selected_role == "rdp":

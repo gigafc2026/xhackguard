@@ -207,3 +207,106 @@ def rdp_response(neg_type=None, value: int = 0) -> bytes:
     else:
         payload = x224 + struct.pack("<BBHI", neg_type, 0, 8, value)
     return b"\x03\x00" + struct.pack(">H", len(payload) + 4) + payload
+
+
+def mysql_greeting_packet(version: str = "8.0.36", protocol: int = 10,
+                          auth_plugin: str = "mysql_native_password",
+                          capabilities: int = 0x0000FFFF) -> bytes:
+    payload = bytearray()
+    payload.append(protocol)
+    payload += version.encode("ascii") + b"\x00"
+    payload += struct.pack("<I", 7)
+    payload += b"12345678"
+    payload += b"\x00"
+    payload += struct.pack("<H", capabilities & 0xFFFF)
+    payload += bytes([45])
+    payload += struct.pack("<H", 0x0002)
+    payload += struct.pack("<H", (capabilities >> 16) & 0xFFFF)
+    payload += bytes([21])
+    payload += b"\x00" * 10
+    payload += b"123456789012\x00"
+    payload += auth_plugin.encode("ascii") + b"\x00"
+    return len(payload).to_bytes(3, "little") + b"\x00" + bytes(payload)
+
+
+def redis_bulk_response(payload: bytes) -> bytes:
+    return b"$" + str(len(payload)).encode("ascii") + b"\r\n" + payload + b"\r\n"
+
+
+def bson_document(fields: dict) -> bytes:
+    elements = []
+    for key, value in fields.items():
+        name = key.encode("utf-8") + b"\x00"
+        if isinstance(value, bool):
+            elements.append(b"\x08" + name + (b"\x01" if value else b"\x00"))
+        elif isinstance(value, int):
+            elements.append(b"\x10" + name + struct.pack("<i", value))
+        elif isinstance(value, float):
+            elements.append(b"\x01" + name + struct.pack("<d", value))
+        elif isinstance(value, str):
+            raw = value.encode("utf-8")
+            elements.append(b"\x02" + name + struct.pack("<i", len(raw) + 1)
+                            + raw + b"\x00")
+        elif value is None:
+            elements.append(b"\x0A" + name)
+        else:
+            raise TypeError(f"unsupported BSON test value: {value!r}")
+    body = b"".join(elements) + b"\x00"
+    return struct.pack("<i", len(body) + 4) + body
+
+
+def mongodb_reply(fields: dict, *, opcode: int = 2013,
+                  response_to: int = 1) -> bytes:
+    doc = bson_document(fields)
+    if opcode == 2013:
+        body = struct.pack("<i", 0) + b"\x00" + doc
+    elif opcode == 1:
+        body = struct.pack("<iqii", 0, 0, 0, 1) + doc
+    else:
+        raise ValueError(f"unsupported MongoDB opcode: {opcode}")
+    return struct.pack("<iiii", 16 + len(body), 10, response_to, opcode) + body
+
+
+def mysql_handler(packet: bytes):
+    def handler(conn):
+        conn.sendall(packet)
+    return handler
+
+
+def postgres_handler(reply: bytes, requests=None):
+    def handler(conn):
+        request = read_exact(conn, 8)
+        if requests is not None:
+            requests.append(request)
+        if request:
+            conn.sendall(reply)
+    return handler
+
+
+def redis_handler(response: bytes, requests=None):
+    def handler(conn):
+        data = b""
+        expected = b"*2\r\n$4\r\nINFO\r\n$6\r\nserver\r\n"
+        while len(data) < len(expected):
+            chunk = read_exact(conn, len(expected) - len(data))
+            if not chunk:
+                break
+            data += chunk
+        if requests is not None:
+            requests.append(data)
+        if data:
+            conn.sendall(response)
+    return handler
+
+
+def mongodb_handler(reply: bytes, requests=None):
+    def handler(conn):
+        head = read_exact(conn, 16)
+        if len(head) < 16:
+            return
+        length = struct.unpack_from("<i", head, 0)[0]
+        body = read_exact(conn, max(0, length - 16))
+        if requests is not None:
+            requests.append(head + body)
+        conn.sendall(reply)
+    return handler

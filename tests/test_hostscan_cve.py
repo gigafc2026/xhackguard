@@ -21,14 +21,21 @@ from hostscan.cve.products import (  # noqa: E402
     GUNICORN,
     JETTY_ECLIPSE,
     JETTY_LEGACY,
+    MARIADB,
+    MONGODB,
+    MYSQL,
+    MYSQL_LEGACY,
     NGINX,
     OPENRESTY,
     OPENSSH,
+    POSTGRESQL,
+    REDIS,
     TOMCAT,
     TORNADO,
     WERKZEUG,
     has_distro_suffix,
     products_for,
+    unmatchable_reason,
 )
 from hostscan.models import (  # noqa: E402
     CONFIDENCE_HIGH,
@@ -466,6 +473,14 @@ class EngineOfflineTests(unittest.TestCase):
             (ServiceInfo(name="mysql", confidence=CONFIDENCE_LOW,
                          version_confidence="none"),
              "no software version was disclosed"),
+            (ServiceInfo(name="postgresql", product="PostgreSQL",
+                         version="", confidence=CONFIDENCE_HIGH,
+                         version_confidence="none"),
+             "no software version was disclosed"),
+            (ServiceInfo(name="vnc", version="RFB 3.8",
+                         confidence=CONFIDENCE_HIGH,
+                         version_confidence="none"),
+             "RFB protocol version"),
             (ServiceInfo(name="http", product="nginx", version="1.24.0",
                          confidence=CONFIDENCE_LOW,
                          version_confidence=CONFIDENCE_HIGH),
@@ -617,6 +632,162 @@ class ExpandedProductMapTests(unittest.TestCase):
                          "cache")
         self.assertEqual(engine.feed_status["nvd:mortbay:jetty"]["status"],
                          "cache")
+
+    def test_products_for_maps_database_services(self):
+        cases = [
+            (ServiceInfo(name="mysql", product="MySQL", version="8.0.36",
+                         confidence=CONFIDENCE_HIGH,
+                         version_confidence=CONFIDENCE_HIGH),
+             [MYSQL, MYSQL_LEGACY]),
+            (ServiceInfo(name="mysql", product="MariaDB", version="10.11.6",
+                         confidence=CONFIDENCE_HIGH,
+                         version_confidence=CONFIDENCE_HIGH),
+             [MARIADB]),
+            (ServiceInfo(name="postgresql", product="PostgreSQL",
+                         version="16.2", confidence=CONFIDENCE_HIGH,
+                         version_confidence=CONFIDENCE_HIGH),
+             [POSTGRESQL]),
+            (ServiceInfo(name="redis", product="Redis", version="7.0.15",
+                         confidence=CONFIDENCE_HIGH,
+                         version_confidence=CONFIDENCE_HIGH),
+             [REDIS]),
+            (ServiceInfo(name="mongodb", product="MongoDB", version="7.0.5",
+                         confidence=CONFIDENCE_HIGH,
+                         version_confidence=CONFIDENCE_HIGH),
+             [MONGODB]),
+        ]
+        for service, expected in cases:
+            with self.subTest(service=service.label):
+                self.assertEqual(products_for(service), expected)
+        unmapped = [
+            ServiceInfo(name="mysql", product="MySQL", version="8.0.36",
+                        confidence=CONFIDENCE_HIGH,
+                        version_confidence="none"),
+            ServiceInfo(name="mysql", product="MySQL", version="8.0.36",
+                        confidence=CONFIDENCE_LOW,
+                        version_confidence=CONFIDENCE_HIGH),
+            ServiceInfo(name="postgresql", product="PostgreSQL",
+                        version="16.2", confidence=CONFIDENCE_HIGH,
+                        version_confidence="none"),
+            ServiceInfo(name="redis", product="Redis", version="7.0.15",
+                        confidence=CONFIDENCE_MEDIUM,
+                        version_confidence="none"),
+            ServiceInfo(name="mongodb", product="MongoDB", version="7.0.5",
+                        confidence=CONFIDENCE_HIGH,
+                        version_confidence="none"),
+            ServiceInfo(name="mysql", product="Percona", version="8.0.36",
+                        confidence=CONFIDENCE_HIGH,
+                        version_confidence=CONFIDENCE_HIGH),
+            ServiceInfo(name="vnc", version="RFB 3.8",
+                        confidence=CONFIDENCE_HIGH,
+                        version_confidence="none"),
+        ]
+        for service in unmapped:
+            with self.subTest(unmapped=service.label):
+                self.assertEqual(products_for(service), [])
+
+    def test_probe_parsers_feed_database_product_map(self):
+        from hostscan import probes  # noqa: F401
+        from tests.hostscan_support import (  # noqa: F401
+            mongodb_reply,
+            mysql_greeting_packet,
+            redis_bulk_response,
+        )
+        mysql = probes.parse_mysql_greeting(
+            mysql_greeting_packet("8.0.36-0ubuntu0.22.04.1"))
+        self.assertEqual(mysql.label, "mysql MySQL 8.0.36")
+        self.assertEqual(products_for(mysql), [MYSQL, MYSQL_LEGACY])
+        self.assertTrue(has_distro_suffix(mysql))
+        mariadb = probes.parse_mysql_greeting(
+            mysql_greeting_packet("5.5.5-10.11.6-MariaDB-0+deb12u1"))
+        self.assertIn(MARIADB, products_for(mariadb))
+        redis = probes.parse_redis_response(redis_bulk_response(
+            b"redis_version:7.0.15\r\nredis_mode:standalone\r\n"))
+        self.assertEqual(products_for(redis), [REDIS])
+        mongo = probes.parse_mongodb_response(
+            mongodb_reply({"version": "7.0.5", "ok": 1.0}))
+        self.assertEqual(products_for(mongo), [MONGODB])
+        postgres = probes.parse_postgres_response(b"S")
+        self.assertEqual(products_for(postgres), [])
+        self.assertIn("no software version was disclosed",
+                      unmatchable_reason(postgres))
+        vnc = probes.parse_vnc_banner(b"RFB 003.008\n")
+        self.assertEqual(products_for(vnc), [])
+        self.assertIn("RFB protocol version", unmatchable_reason(vnc))
+
+    def test_engine_matches_database_services_from_cache(self):
+        cache_dir = self.tmp / "db-cache"
+        cache = CveCache(cache_dir)
+
+        def doc_for(ref, cve_id, start, end):
+            entry = {
+                "criteria": (f"cpe:2.3:a:{ref.vendor}:{ref.product}:*"
+                             ":*:*:*:*:*:*:*"),
+                "version": "*",
+                "version_start_including": start,
+                "version_start_excluding": "",
+                "version_end_including": "",
+                "version_end_excluding": end,
+                "conditional": False,
+            }
+            return {
+                "source": "nvd", "vendor": ref.vendor,
+                "product": ref.product, "fetched_at": 1000.0,
+                "count": 1,
+                "cves": [{
+                    "id": cve_id,
+                    "description": f"{ref.display} fixture",
+                    "affected": [entry], "references": [],
+                    "vendor_advisories": [],
+                }],
+            }
+
+        cache.write_product(
+            MYSQL, doc_for(MYSQL, "CVE-2099-2001", "8.0.0", "8.0.40"))
+        cache.write_product(
+            MYSQL_LEGACY,
+            doc_for(MYSQL_LEGACY, "CVE-2099-2006", "5.0.0", "5.7.99"))
+        cache.write_product(
+            MARIADB, doc_for(MARIADB, "CVE-2099-2002", "10.11.0", "10.11.10"))
+        cache.write_product(
+            POSTGRESQL,
+            doc_for(POSTGRESQL, "CVE-2099-2003", "16.0", "16.4"))
+        cache.write_product(
+            REDIS, doc_for(REDIS, "CVE-2099-2004", "7.0.0", "7.0.16"))
+        cache.write_product(
+            MONGODB, doc_for(MONGODB, "CVE-2099-2005", "7.0.0", "7.0.8"))
+        engine = CveEngine(cache_dir, offline=True, now=1010.0,
+                           fetcher=boom_fetcher, nvd_min_interval=0)
+        mysql = engine.assess_service(ServiceInfo(
+            name="mysql", product="MySQL", version="8.0.36",
+            confidence=CONFIDENCE_HIGH, version_confidence=CONFIDENCE_HIGH))
+        self.assertTrue(mysql.checked)
+        self.assertEqual(mysql.product, "oracle:mysql, mysql:mysql")
+        self.assertEqual(match_ids(mysql), ["CVE-2099-2001"])
+        mariadb = engine.assess_service(ServiceInfo(
+            name="mysql", product="MariaDB", version="10.11.6",
+            confidence=CONFIDENCE_HIGH, version_confidence=CONFIDENCE_HIGH))
+        self.assertEqual(mariadb.product, "mariadb:mariadb")
+        self.assertEqual(match_ids(mariadb), ["CVE-2099-2002"])
+        postgres = engine.assess_service(ServiceInfo(
+            name="postgresql", product="PostgreSQL", version="16.2",
+            confidence=CONFIDENCE_HIGH, version_confidence=CONFIDENCE_HIGH))
+        self.assertEqual(postgres.product, "postgresql:postgresql")
+        self.assertEqual(match_ids(postgres), ["CVE-2099-2003"])
+        redis = engine.assess_service(ServiceInfo(
+            name="redis", product="Redis", version="7.0.15",
+            confidence=CONFIDENCE_HIGH, version_confidence=CONFIDENCE_HIGH))
+        self.assertEqual(redis.product, "redis:redis")
+        self.assertEqual(match_ids(redis), ["CVE-2099-2004"])
+        mongo = engine.assess_service(ServiceInfo(
+            name="mongodb", product="MongoDB", version="7.0.5",
+            confidence=CONFIDENCE_HIGH, version_confidence=CONFIDENCE_HIGH))
+        self.assertEqual(mongo.product, "mongodb:mongodb")
+        self.assertEqual(match_ids(mongo), ["CVE-2099-2005"])
+        for key in ("nvd:oracle:mysql", "nvd:mysql:mysql",
+                    "nvd:mariadb:mariadb", "nvd:postgresql:postgresql",
+                    "nvd:redis:redis", "nvd:mongodb:mongodb"):
+            self.assertEqual(engine.feed_status[key]["status"], "cache")
 
 
 class ReportCveTests(unittest.TestCase):
