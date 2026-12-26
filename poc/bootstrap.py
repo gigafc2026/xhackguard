@@ -73,7 +73,8 @@ def plan_requests(url: str, account: str = "", scope=None) -> list:
     """Deterministic bootstrap requests in the order prepare() makes them.
 
     Browser warm sends one navigation to the target. With an account, the
-    token fetch and the conventional login POST paths follow. Gate steps
+    token fetch and the conventional login POST paths follow. The browser can
+    also fetch subresources; warm() counts each of them at runtime. Gate steps
     (PIN and captcha) depend on the live response and are not listed here;
     they still pass the same scope check and budget during the run.
     """
@@ -187,27 +188,41 @@ def warm(url: str, headless: bool = True, *, scope=None, budget=None) -> Session
     except ImportError:
         session.note = "playwright tidak terpasang"
         return session
-    if budget is not None and not budget.take():
+    remaining = getattr(budget, "remaining", None)
+    if remaining is not None and remaining <= 0:
         session.limit_reached = True
         session.note = "request limit reached"
         return session
-    session.requests += 1
 
     pw = sync_playwright().start()
     browser = pw.chromium.launch(headless=headless)
     try:
         context = browser.new_context(viewport={"width": 1366, "height": 900})
-        if scope is not None:
+        if scope is not None or budget is not None:
             def _route(route):
                 target_url = route.request.url
-                if (target_url.startswith(("http://", "https://"))
-                        and not scope.allows(target_url)):
+                if not target_url.startswith(("http://", "https://")):
+                    try:
+                        route.continue_()
+                    except Exception:
+                        pass
+                    return
+                if scope is not None and not scope.allows(target_url):
                     session.blocked += 1
                     try:
                         route.abort()
                     except Exception:
                         pass
                     return
+                if budget is not None and not budget.take():
+                    session.limit_reached = True
+                    session.note = "request limit reached"
+                    try:
+                        route.abort()
+                    except Exception:
+                        pass
+                    return
+                session.requests += 1
                 try:
                     route.continue_()
                 except Exception:
@@ -215,7 +230,13 @@ def warm(url: str, headless: bool = True, *, scope=None, budget=None) -> Session
             try:
                 context.route("**/*", _route)
             except Exception:
-                pass
+                if budget is not None and not budget.take():
+                    session.limit_reached = True
+                    session.note = "request limit reached"
+                    return session
+                session.requests += 1
+        else:
+            session.requests += 1
         page = context.new_page()
         page.goto(url, wait_until="domcontentloaded", timeout=60000)
         for _ in range(40):
@@ -243,7 +264,8 @@ def warm(url: str, headless: bool = True, *, scope=None, budget=None) -> Session
         session.count = len(jar)
         session.cookie = "; ".join(f"{c['name']}={c['value']}" for c in jar)
     except Exception as exc:
-        session.note = f"browser gagal: {exc}"
+        if not session.limit_reached:
+            session.note = f"browser gagal: {exc}"
     finally:
         try:
             browser.close()

@@ -20,6 +20,70 @@ from poc.safety import RequestBudget  # noqa: E402
 from tests.test_poc_dry_run import _CountingServer  # noqa: E402
 
 
+def _fake_playwright(subresources=(), route_error=False):
+    aborted = []
+    continued = []
+    state = {"launches": 0, "goto": []}
+
+    class FakeRoute:
+        def __init__(self, url):
+            self.request = types.SimpleNamespace(url=url)
+
+        def abort(self):
+            aborted.append(self.request.url)
+
+        def continue_(self):
+            continued.append(self.request.url)
+
+    class FakeContext:
+        def __init__(self):
+            self.routes = []
+            self.page = types.SimpleNamespace(
+                url="", title=lambda: "Fake",
+                wait_for_timeout=mock.Mock(), click=mock.Mock())
+            self.page.goto = self._goto
+            self.page.evaluate = self._evaluate
+
+        def _evaluate(self, script):
+            if "querySelector" in script:
+                return {}
+            return "FakeUA"
+
+        def _goto(self, url, **kw):
+            self.page.url = url
+            state["goto"].append(url)
+            if self.routes:
+                for target in [url] + list(subresources):
+                    self.routes[0](FakeRoute(target))
+
+        def route(self, pattern, handler):
+            if route_error:
+                raise RuntimeError("route unsupported")
+            self.routes.append(handler)
+
+        def new_page(self):
+            return self.page
+
+        def cookies(self):
+            return [{"name": "sid", "value": "1"}]
+
+    context = FakeContext()
+
+    def launch(**kw):
+        state["launches"] += 1
+        return types.SimpleNamespace(
+            new_context=lambda **kw: context, close=lambda: None)
+
+    playwright = types.SimpleNamespace(
+        chromium=types.SimpleNamespace(launch=launch), stop=lambda: None)
+    fake_sync = types.ModuleType("playwright.sync_api")
+    fake_sync.sync_playwright = lambda: types.SimpleNamespace(
+        start=lambda: playwright)
+    fake_pkg = types.ModuleType("playwright")
+    fake_pkg.sync_api = fake_sync
+    return fake_pkg, fake_sync, context, aborted, continued, state
+
+
 class BootstrapPlanTests(unittest.TestCase):
     def test_plan_requests_lists_warm_token_and_login_paths(self):
         steps = bootstrap.plan_requests("http://target/", "alice:secret")
@@ -117,65 +181,99 @@ class BootstrapScopeBudgetTests(unittest.TestCase):
         self.assertIn("target out of scope", session.note)
 
     def test_warm_counts_target_and_filters_browser_route(self):
-        aborted = []
-        continued = []
-
-        class FakeRoute:
-            def __init__(self, url):
-                self.request = types.SimpleNamespace(url=url)
-            def abort(self):
-                aborted.append(self.request.url)
-            def continue_(self):
-                continued.append(self.request.url)
-
-        class FakeContext:
-            def __init__(self):
-                page = types.SimpleNamespace(
-                    url="", title=lambda: "Fake",
-                    wait_for_timeout=mock.Mock(), click=mock.Mock())
-                def goto(url, **kw):
-                    page.url = url
-                def evaluate(script):
-                    if "querySelector" in script:
-                        return {}
-                    return "FakeUA"
-                page.goto = goto
-                page.evaluate = evaluate
-                self.page = page
-                self.routes = []
-            def route(self, pattern, handler):
-                self.routes.append(handler)
-            def new_page(self):
-                return self.page
-            def cookies(self):
-                return [{"name": "sid", "value": "1"}]
-
-        context = FakeContext()
-        browser = types.SimpleNamespace(
-            new_context=lambda **kw: context, close=lambda: None)
-        playwright = types.SimpleNamespace(
-            chromium=types.SimpleNamespace(launch=lambda **kw: browser),
-            stop=lambda: None)
-        fake_sync = types.ModuleType("playwright.sync_api")
-        fake_sync.sync_playwright = lambda: types.SimpleNamespace(
-            start=lambda: playwright)
-        fake_pkg = types.ModuleType("playwright")
-        fake_pkg.sync_api = fake_sync
+        subresources = (self.url + "login", "http://other.example/api")
+        fake_pkg, fake_sync, context, aborted, continued, state = _fake_playwright(
+            subresources)
         scope = Scope.parse([self.host], target=self.url)
-        budget = RequestBudget(1)
+        budget = RequestBudget(5)
         with mock.patch.dict(sys.modules, {
                 "playwright": fake_pkg, "playwright.sync_api": fake_sync}):
             session = bootstrap.warm(self.url, scope=scope, budget=budget)
-        self.assertEqual(budget.used, 1)
-        self.assertEqual(session.requests, 1)
+        self.assertEqual(state["launches"], 1)
+        self.assertEqual(budget.used, 2)
+        self.assertEqual(session.requests, 2)
         self.assertEqual(session.cookie, "sid=1")
         self.assertEqual(len(context.routes), 1)
-        handler = context.routes[0]
-        handler(FakeRoute("http://other.example/api"))
-        handler(FakeRoute(self.url + "login"))
         self.assertEqual(aborted, ["http://other.example/api"])
-        self.assertEqual(continued, [self.url + "login"])
+        self.assertEqual(continued, [self.url, self.url + "login"])
         self.assertEqual(session.blocked, 1)
+        self.assertFalse(session.limit_reached)
+
+    def test_warm_counts_subresources_against_budget_until_limit(self):
+        first = self.url + "a.js"
+        second = self.url + "b.js"
+        third = self.url + "c.js"
+        fake_pkg, fake_sync, context, aborted, continued, state = _fake_playwright(
+            (first, second, third))
+        scope = Scope.parse([self.host], target=self.url)
+        budget = RequestBudget(2)
+        with mock.patch.dict(sys.modules, {
+                "playwright": fake_pkg, "playwright.sync_api": fake_sync}):
+            session = bootstrap.warm(self.url, scope=scope, budget=budget)
+        self.assertEqual(state["launches"], 1)
+        self.assertEqual(budget.used, 2)
+        self.assertEqual(session.requests, 2)
+        self.assertTrue(session.limit_reached)
+        self.assertEqual(session.note, "request limit reached")
+        self.assertEqual(continued, [self.url, first])
+        self.assertEqual(aborted, [second, third])
+        self.assertEqual(session.blocked, 0)
+        self.assertEqual(session.cookie, "sid=1")
+
+    def test_warm_blocked_subresource_does_not_use_budget(self):
+        outside = "http://other.example/api"
+        asset = self.url + "app.js"
+        fake_pkg, fake_sync, context, aborted, continued, state = _fake_playwright(
+            (outside, asset))
+        scope = Scope.parse([self.host], target=self.url)
+        budget = RequestBudget(2)
+        with mock.patch.dict(sys.modules, {
+                "playwright": fake_pkg, "playwright.sync_api": fake_sync}):
+            session = bootstrap.warm(self.url, scope=scope, budget=budget)
+        self.assertEqual(budget.used, 2)
+        self.assertEqual(session.requests, 2)
+        self.assertEqual(session.blocked, 1)
+        self.assertFalse(session.limit_reached)
+        self.assertEqual(aborted, [outside])
+        self.assertEqual(continued, [self.url, asset])
+        self.assertEqual(state["goto"], [self.url])
+
+    def test_warm_route_install_failure_counts_one_request(self):
+        fake_pkg, fake_sync, context, aborted, continued, state = _fake_playwright(
+            (self.url + "app.js",), route_error=True)
+        scope = Scope.parse([self.host], target=self.url)
+        budget = RequestBudget(5)
+        with mock.patch.dict(sys.modules, {
+                "playwright": fake_pkg, "playwright.sync_api": fake_sync}):
+            session = bootstrap.warm(self.url, scope=scope, budget=budget)
+        self.assertEqual(state["goto"], [self.url])
+        self.assertEqual(context.routes, [])
+        self.assertEqual(budget.used, 1)
+        self.assertEqual(session.requests, 1)
+        self.assertFalse(session.limit_reached)
+        self.assertEqual(aborted, [])
+        self.assertEqual(continued, [])
+        self.assertEqual(session.cookie, "sid=1")
+
+    def test_warm_route_fallback_stops_when_budget_take_fails(self):
+        class RefusingBudget:
+            remaining = 1
+
+            def take(self, count=1):
+                return False
+
+        fake_pkg, fake_sync, context, aborted, continued, state = _fake_playwright(
+            route_error=True)
+        scope = Scope.parse([self.host], target=self.url)
+        with mock.patch.dict(sys.modules, {
+                "playwright": fake_pkg, "playwright.sync_api": fake_sync}):
+            session = bootstrap.warm(self.url, scope=scope,
+                                     budget=RefusingBudget())
+        self.assertTrue(session.limit_reached)
+        self.assertEqual(session.note, "request limit reached")
+        self.assertEqual(state["goto"], [])
+        self.assertEqual(session.requests, 0)
+        self.assertEqual(context.routes, [])
 
     def test_warm_limit_reached_does_not_launch_browser(self):
         budget = RequestBudget(1)
@@ -190,6 +288,7 @@ class BootstrapScopeBudgetTests(unittest.TestCase):
             session = bootstrap.warm(self.url, scope=scope, budget=budget)
         fake_sync.sync_playwright.assert_not_called()
         self.assertTrue(session.limit_reached)
+        self.assertEqual(budget.used, 1)
         self.assertEqual(session.requests, 0)
         self.assertEqual(self.server.hits, [])
 
