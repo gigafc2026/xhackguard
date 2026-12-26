@@ -28,7 +28,9 @@ from hostscan.models import (  # noqa: E402
     ServiceInfo,
 )
 from hostscan.ratelimit import RateLimiter  # noqa: E402
+from hostscan.probes import role_for_port  # noqa: E402
 from hostscan.scanner import (  # noqa: E402
+    DEFAULT_PORTS,
     HostScanner,
     PortSpecError,
     _probe_port,
@@ -249,6 +251,14 @@ class PortSpecTests(unittest.TestCase):
 
 
 class ScannerTests(unittest.TestCase):
+    def test_default_ports_include_smtp_submission_and_docker(self):
+        self.assertEqual(len(DEFAULT_PORTS), len(set(DEFAULT_PORTS)))
+        self.assertEqual(list(DEFAULT_PORTS), sorted(DEFAULT_PORTS))
+        self.assertIn(587, DEFAULT_PORTS)
+        self.assertIn(2375, DEFAULT_PORTS)
+        self.assertEqual(role_for_port(587), "smtp")
+        self.assertEqual(role_for_port(2375), "docker")
+
     def test_scan_finds_open_port_and_counts_closed(self):
         sock, port = listening_socket()
         self.addCleanup(sock.close)

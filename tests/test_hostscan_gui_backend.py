@@ -181,6 +181,8 @@ class ParseScanRequestTests(unittest.TestCase):
         self.assertEqual(request.target, "127.0.0.1")
         self.assertEqual(request.ports, list(DEFAULT_PORTS))
         self.assertIn(445, request.ports)
+        self.assertIn(587, request.ports)
+        self.assertIn(2375, request.ports)
         self.assertEqual(request.rate, 10.0)
         self.assertEqual(request.jitter, 0.0)
         self.assertEqual(request.timeout, 2.0)
